@@ -476,34 +476,45 @@ class SQLiteLifecycleRepository:
             if duplicate:
                 return self._replay(conn, duplicate, checkpoint.target.owner, request_digest,
                                     mutation_digest)
-            prior = _state(conn, conversation)
-            revision = (prior.revision if prior else 0)
-            check(revision == expected_revision, 'stale lifecycle revision')
-            if prior:
-                check((prior.binding.authority, prior.binding.edge_digest) ==
-                      (binding.authority, binding.edge_digest), 'stored authority or version changed')
-                check(binding.message_cursor >= prior.binding.message_cursor and
-                      set(prior.binding.message_refs).issubset(binding.message_refs),
-                      'message references regressed')
-            _next_checkpoint(prior.checkpoint if prior else None, checkpoint)
-            self._check_binding(conn, binding)
-            revision = integer(revision + 1)
-            if prior:
-                updated = conn.execute("""UPDATE main.gm02b_lifecycle_state
-                    SET revision=?,binding=?,checkpoint=?,checksum=? WHERE conversation=? AND revision=?""",
-                                       (revision, bound, raw, checksum, conversation, expected_revision))
-                check(updated.rowcount == 1, 'stale lifecycle revision')
-            else:
-                conn.execute('INSERT INTO main.gm02b_lifecycle_state VALUES (?,?,?,?,?)',
-                             (conversation, revision, bound, raw, checksum))
-            fault('after_state')
-            conn.execute('INSERT INTO main.gm02b_lifecycle_receipts VALUES (?,?,?,?,?,?)',
-                         (conversation, request_id, request_digest, mutation_digest, revision, checksum))
-            fault('before_final_observation')
-            self._check_json(binding)
-            fault('after_final_observation')
-        receipt = Receipt(conversation, request_id, request_digest, revision, checksum)
+            receipt = self._save_on(conn, checkpoint, binding, expected_revision,
+                                    request_id, request_digest, fault=fault)
         fault('after_commit')
         result = self._read_status(binding, receipt)
         fault('after_post_commit_observation')
         return result
+
+    def _save_on(self, conn, checkpoint, binding, expected_revision, request_id, request_digest, *,
+                 fault=noop):
+        """Stage validated state and receipt on the caller's existing write transaction."""
+        check(conn.in_transaction, 'lifecycle write transaction required')
+        raw, bound = encode_checkpoint(checkpoint), _binding_bytes(binding)
+        conversation = checkpoint.target.conversation
+        checksum = _checksum(bound, raw)
+        mutation_digest = digest([expected_revision, checksum])
+        prior = _state(conn, conversation)
+        revision = (prior.revision if prior else 0)
+        check(revision == expected_revision, 'stale lifecycle revision')
+        if prior:
+            check((prior.binding.authority, prior.binding.edge_digest) ==
+                  (binding.authority, binding.edge_digest), 'stored authority or version changed')
+            check(binding.message_cursor >= prior.binding.message_cursor and
+                  set(prior.binding.message_refs).issubset(binding.message_refs),
+                  'message references regressed')
+        _next_checkpoint(prior.checkpoint if prior else None, checkpoint)
+        self._check_binding(conn, binding)
+        revision = integer(revision + 1)
+        if prior:
+            updated = conn.execute("""UPDATE main.gm02b_lifecycle_state
+                SET revision=?,binding=?,checkpoint=?,checksum=? WHERE conversation=? AND revision=?""",
+                                   (revision, bound, raw, checksum, conversation, expected_revision))
+            check(updated.rowcount == 1, 'stale lifecycle revision')
+        else:
+            conn.execute('INSERT INTO main.gm02b_lifecycle_state VALUES (?,?,?,?,?)',
+                         (conversation, revision, bound, raw, checksum))
+        fault('after_state')
+        conn.execute('INSERT INTO main.gm02b_lifecycle_receipts VALUES (?,?,?,?,?,?)',
+                     (conversation, request_id, request_digest, mutation_digest, revision, checksum))
+        fault('before_final_observation')
+        self._check_json(binding)
+        fault('after_final_observation')
+        return Receipt(conversation, request_id, request_digest, revision, checksum)
