@@ -17,6 +17,34 @@ def error_response(error):
     return JSONResponse({"ok": False, "error": error.category}, status_code=error.status_code)
 
 
+STEER_ERRORS = frozenset({
+    "generation_disabled", "generation_not_found", "generation_not_steerable",
+    "generation_provider_mismatch", "generation_request_invalid", "generation_steer_conflict",
+    "generation_steer_limit", "generation_steer_uncertain",
+})
+
+
+def steer_fields(body):
+    if (not isinstance(body, dict) or set(body) != {"generation_id", "request_id", "text"}
+            or not safe_id(body["generation_id"]) or not isinstance(body["request_id"], str)
+            or len(body["request_id"]) != 36 or not isinstance(body["text"], str)
+            or len(body["text"]) > 800):
+        raise GenerationControlError("generation_request_invalid", 400)
+    return body
+
+
+async def read_steer_body(request):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 10240:
+            raise GenerationControlError("generation_request_invalid", 400)
+        raw.extend(chunk)
+    try:
+        return steer_fields(json.loads(raw))
+    except (ValueError, RecursionError):
+        raise GenerationControlError("generation_request_invalid", 400) from None
+
+
 def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
     def check(session_id):
         if not safe_id(session_id):
@@ -52,6 +80,21 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
                 raise GenerationControlError("generation_request_invalid", 400)
             return await controls.stop(session_id, body["generation_id"])
         except (GenerationControlError, ApiGenerationError) as error:
+            return error_response(error)
+        except Exception:
+            return error_response(GenerationControlError("generation_unavailable", 503))
+
+
+    @app.post("/loop/sessions/{session_id}/generation/steer")
+    async def steer(session_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        try:
+            body = await read_steer_body(request)
+            controls = check(session_id)
+            if controls is not runtime.controls:
+                raise GenerationControlError("generation_provider_mismatch")
+            return await controls.steer(session_id, **body)
+        except GenerationControlError as error:
             return error_response(error)
         except Exception:
             return error_response(GenerationControlError("generation_unavailable", 503))
@@ -136,6 +179,33 @@ def install_relay(relay):
             if body is None:
                 raise GenerationControlError("generation_request_invalid", 400)
             return await forward(session_id, body)
+        except GenerationControlError as error:
+            return error_response(error)
+
+    @relay.app.post("/app/sessions/{session_id}/generation/steer")
+    async def steer(session_id: str, request: Request):
+        relay.check_auth(request)
+        try:
+            if not safe_id(session_id):
+                raise GenerationControlError("generation_request_invalid", 400)
+            body = await read_steer_body(request)
+            path = f"/loop/sessions/{quote(session_id, safe='')}/generation/steer"
+            try:
+                payload = await asyncio.to_thread(relay.loop_json, path, method="POST", body=body)
+            except HTTPException as error:
+                try:
+                    candidate = json.loads(error.detail).get("error")
+                    if isinstance(candidate, str) and candidate in STEER_ERRORS:
+                        raise GenerationControlError(candidate, error.status_code) from None
+                except (TypeError, ValueError, AttributeError):
+                    pass
+                raise GenerationControlError("generation_steer_uncertain", 502) from None
+            if (not isinstance(payload, dict) or payload.get("ok") is not True
+                    or payload.get("api_session") != session_id
+                    or payload.get("state") != "acknowledged"
+                    or any(payload.get(key) != body[key] for key in ("generation_id", "request_id"))):
+                raise GenerationControlError("generation_steer_uncertain", 502)
+            return payload
         except GenerationControlError as error:
             return error_response(error)
 

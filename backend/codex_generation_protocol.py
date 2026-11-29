@@ -44,6 +44,7 @@ GENERATION_RPC_METHODS = frozenset({
     "thread/unsubscribe",
     "turn/start",
     "turn/interrupt",
+    "turn/steer",
 })
 
 GENERATION_NOTIFICATIONS = frozenset({
@@ -602,6 +603,18 @@ class CodexGenerationProtocol:
         if status != "inProgress":
             raise CodexGenerationError("codex_generation_turn_contract_mismatch")
         return TurnStartResult(turn_id, status)
+
+    async def steer(self, *, thread_id: str, turn_id: str, request_id: str, text: str) -> None:
+        turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
+        input_digest(text)
+        result = _mapping(await self._request("turn/steer", {
+            "threadId": _safe_id(thread_id, "codex_generation_thread_invalid"),
+            "expectedTurnId": turn_id,
+            "clientUserMessageId": _safe_id(request_id, "codex_generation_client_id_invalid"),
+            "input": [{"type": "text", "text": text}],
+        }), "codex_generation_steer_invalid")
+        if result.get("turnId") != turn_id:
+            raise CodexGenerationError("codex_generation_turn_contract_mismatch")
 
     async def interrupt(self, *, thread_id: str, turn_id: str) -> None:
         await self._request(
