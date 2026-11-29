@@ -110,8 +110,8 @@ class WebSessionProviderAuthority:
         self.legacy = legacy
         self._historical_provider = historical_provider
 
-    def _raw_rows(self) -> list[Mapping[str, object]]:
-        rows = self.legacy.load_config().get("sessions")
+    def _raw_rows(self, config=None) -> list[Mapping[str, object]]:
+        rows = (self.legacy.load_config() if config is None else config).get("sessions")
         if rows is None:
             return []
         if not isinstance(rows, list):
@@ -123,8 +123,8 @@ class WebSessionProviderAuthority:
             out.append(item)
         return out
 
-    def _raw_tombstones(self) -> list[Mapping[str, object]]:
-        rows = self.legacy.load_config().get(DELETED_SESSIONS_KEY, [])
+    def _raw_tombstones(self, config=None) -> list[Mapping[str, object]]:
+        rows = (self.legacy.load_config() if config is None else config).get(DELETED_SESSIONS_KEY, [])
         if rows is None:
             return []
         if not isinstance(rows, list):
@@ -180,28 +180,28 @@ class WebSessionProviderAuthority:
             "deleted_at": _safe_deleted_at(item.get("deleted_at")),
         }
 
-    def tombstones(self) -> list[dict[str, str]]:
-        rows = [self.normalize_tombstone(item) for item in self._raw_tombstones()]
+    def tombstones(self, config=None) -> list[dict[str, str]]:
+        rows = [self.normalize_tombstone(item) for item in self._raw_tombstones(config)]
         ids = [row["id"] for row in rows]
         if len(ids) != len(set(ids)):
             raise WebSessionProviderAuthorityError("web_session_tombstone_invalid")
         return rows
 
-    def tombstone_for_session(self, session_id: str) -> dict[str, str] | None:
+    def tombstone_for_session(self, session_id: str, config=None) -> dict[str, str] | None:
         if not session_id:
             return None
         session_id = _safe_session_id(session_id)
-        matches = [item for item in self.tombstones() if item["id"] == session_id]
+        matches = [item for item in self.tombstones(config) if item["id"] == session_id]
         if len(matches) > 1:
             raise WebSessionProviderAuthorityError("web_session_tombstone_invalid")
         return matches[0] if matches else None
 
-    def session_rows(self) -> list[dict[str, Any]]:
-        rows = [self.normalize_row(item) for item in self._raw_rows()]
+    def session_rows(self, config=None) -> list[dict[str, Any]]:
+        rows = [self.normalize_row(item) for item in self._raw_rows(config)]
         ids = [row["id"] for row in rows]
         if len(ids) != len(set(ids)):
             raise WebSessionProviderAuthorityError("web_session_authority_invalid")
-        tombstone_ids = {row["id"] for row in self.tombstones()}
+        tombstone_ids = {row["id"] for row in self.tombstones(config)}
         if tombstone_ids.intersection(ids):
             raise WebSessionProviderAuthorityError("web_session_authority_invalid")
         return rows
@@ -227,19 +227,19 @@ class WebSessionProviderAuthority:
         row = self.row_for_session(session_id)
         return str(row["provider"]) if row is not None else API_PROVIDER
 
-    def active_session_id(self) -> str:
-        cfg = self.legacy.load_config()
+    def active_session_id(self, config=None) -> str:
+        cfg = self.legacy.load_config() if config is None else config
         active = str(cfg.get("active_session") or "").strip()
-        rows = self.session_rows()
+        rows = self.session_rows(config)
         ids = {row["id"] for row in rows}
         if active in ids:
             return active
         return rows[-1]["id"] if rows else ""
 
-    def sessions_public(self) -> dict[str, Any]:
+    def sessions_public(self, config=None) -> dict[str, Any]:
         return {
-            "active_session": self.active_session_id(),
-            "sessions": self.session_rows(),
+            "active_session": self.active_session_id(config),
+            "sessions": self.session_rows(config),
         }
 
     def save_sessions(
@@ -247,23 +247,31 @@ class WebSessionProviderAuthority:
         rows: list[Mapping[str, object]],
         active: str | None = None,
     ) -> dict[str, Any]:
+        normalized = self._prepare_session_rows(rows, active)
+        cfg = self.legacy.load_config()
+        self._put_session_rows(cfg, normalized, active)
+        self.legacy.save_config(cfg)
+        return self.sessions_public()
+
+    def _prepare_session_rows(self, rows, active, config=None):
         normalized = [self.normalize_row(item) for item in rows]
         ids = [row["id"] for row in normalized]
         if len(ids) != len(set(ids)):
             raise WebSessionProviderAuthorityError("web_session_authority_invalid")
-        tombstone_ids = {row["id"] for row in self.tombstones()}
+        tombstone_ids = {row["id"] for row in self.tombstones(config)}
         if tombstone_ids.intersection(ids):
             raise WebSessionProviderAuthorityError("web_session_authority_invalid")
         if active is not None:
             active = _safe_session_id(active)
             if active not in set(ids):
                 raise WebSessionProviderAuthorityError("web_session_active_invalid")
-        cfg = self.legacy.load_config()
+        return normalized
+
+    @staticmethod
+    def _put_session_rows(cfg, normalized, active):
         cfg["sessions"] = normalized
         if active is not None:
             cfg["active_session"] = active
-        self.legacy.save_config(cfg)
-        return self.sessions_public()
 
     def new_row(
         self,
@@ -327,9 +335,21 @@ class WebSessionProviderAuthority:
         self,
         session_id: str,
         body: Mapping[str, object],
+        *,
+        command=None,
+        bindings=None,
+        recover=False,
     ) -> dict[str, Any]:
+        if command is not None or bindings is not None or recover:
+            return self._patch_command(session_id, body, command, bindings, recover, 'web-session-patch')
         session_id = _safe_session_id(session_id)
-        if self.tombstone_for_session(session_id) is not None:
+        self._validate_patch_request(session_id, body)
+        rows = self.session_rows()
+        self._patch_rows(rows, session_id, body)
+        return self.save_sessions(rows, session_id if body.get("active") else None)
+
+    def _validate_patch_request(self, session_id, body, config=None):
+        if self.tombstone_for_session(session_id, config) is not None:
             raise WebSessionProviderAuthorityError("web_session_deleted")
         if not isinstance(body, dict):
             raise WebSessionProviderAuthorityError("web_session_patch_invalid")
@@ -337,7 +357,9 @@ class WebSessionProviderAuthority:
             raise WebSessionProviderAuthorityError("web_session_provider_immutable")
         if set(body) - {"title", "pinned", "active"}:
             raise WebSessionProviderAuthorityError("web_session_patch_invalid")
-        rows = self.session_rows()
+
+    @staticmethod
+    def _patch_rows(rows, session_id, body):
         found = False
         for item in rows:
             if item["id"] != session_id:
@@ -349,4 +371,33 @@ class WebSessionProviderAuthority:
                 item["pinned"] = bool(body.get("pinned"))
         if not found:
             raise WebSessionProviderAuthorityError("web_session_not_found")
-        return self.save_sessions(rows, session_id if body.get("active") else None)
+
+    def _patch_command(self, session_id, body, command, bindings, recover, action):
+        from .deployment_config import validate_loop_config_payload
+        from .session_lifecycle_codec import check
+        from .session_lifecycle_command_bindings import ConfigCommandBindings
+
+        check(type(bindings) is ConfigCommandBindings, 'explicit config bindings required')
+        session_id = _safe_session_id(session_id)
+        render_mvp = bool(getattr(self.legacy, 'RENDER_TELEGRAM_MVP', False))
+
+        def validate(cfg, provider, parameters):
+            self._validate_patch_request(session_id, parameters, cfg)
+            row = next((row for row in self.session_rows(cfg) if row['id'] == session_id), None)
+            if row is None:
+                raise WebSessionProviderAuthorityError('web_session_not_found')
+            if row['provider'] != provider:
+                raise WebSessionProviderAuthorityError('web_session_provider_authority_conflict')
+
+        def transform(cfg, parameters, provider, context):
+            rows = self.session_rows(cfg)
+            self._patch_rows(rows, session_id, parameters)
+            active = session_id if parameters.get('active') else None
+            self._put_session_rows(cfg, self._prepare_session_rows(rows, active, cfg), active)
+            validate_loop_config_payload(cfg, render_mvp=render_mvp)
+            return cfg, self.sessions_public(cfg)
+
+        return bindings.run(command, action=action, target=session_id, provider=None, body=body,
+                            policy=f'web-session-v1:{"render" if render_mvp else "local"}',
+                            path=self.legacy.LOOP_CONFIG, transform=transform, validate=validate,
+                            context=lambda: None, recover=recover)

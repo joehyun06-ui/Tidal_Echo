@@ -1,0 +1,340 @@
+{
+  "baseline": "6d3d85b26f86da6d91ea72c5c68cd9b09921863c",
+  "baseline_pr": 257,
+  "all_writers_integrated": false,
+  "scan": {
+    "universe": "tracked non-test Python at baseline",
+    "method": [
+      "git grep for LOOP_CONFIG, save_config, save_sessions, publish_row, update_config",
+      "git grep for atomic_write_text, os.replace, write_text, write_bytes, unlink and direct writer calls",
+      "manual tracing of provider, route, creation, delete, migration and native entrypoints"
+    ],
+    "limitations": "Static inventory of relevant and adjacent code, not proof that every dynamic alias or handwritten writer was enumerated."
+  },
+  "integrated_explicitly": [
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "update_config",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "history_n only",
+      "lock": "common gate → intent SQLite",
+      "integration_status": "integrated_explicitly",
+      "reason": "Opt-in candidate; existing route/credential changes remain legacy."
+    },
+    {
+      "path": "backend/web_session_provider_authority.py",
+      "symbol": "WebSessionProviderAuthority.patch_session",
+      "baseline_blob_sha": "c4cef0dfa5e58e511262fdb3195a7c5726eace61",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "title, pinned, active on existing session",
+      "lock": "common gate → intent SQLite",
+      "integration_status": "integrated_explicitly",
+      "reason": "Opt-in candidate; provider used to validate target, never reassigned."
+    },
+    {
+      "path": "backend/codex_canary_loop_integration.py",
+      "symbol": "CodexCanaryLoopIntegration.install_legacy_globals.patch_session",
+      "baseline_blob_sha": "2f2e9d61badbed621e22eee0657a0a5a4828fe6f",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "existing metadata patch",
+      "lock": "existing local RLock → common gate → intent SQLite",
+      "integration_status": "integrated_explicitly",
+      "reason": "Opt-in candidate uses the original wrapper lock and separate read-only historical pin lookup."
+    }
+  ],
+  "known_not_integrated": [
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "update_config main_chain branch",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "routes and credentials",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Sensitive route/credential mutation outside the history-only binding."
+    },
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "save_config",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "whole object publication",
+      "lock": "atomic replace only",
+      "integration_status": "known_not_integrated",
+      "reason": "Primitive shared by legacy routes and writers; cannot authenticate command at this layer."
+    },
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "save_sessions",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "bulk list and active row",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Bulk writer excluded."
+    },
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "create_session",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "new session through save_sessions",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Creation excluded."
+    },
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "patch_session",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "legacy non-provider-aware metadata patch",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Separate pre-authority path deliberately left unchanged."
+    },
+    {
+      "path": "backend/provider_settings.py",
+      "symbol": "save_api_config",
+      "baseline_blob_sha": "90f0e31cc2a3880a3f2b5c12a38370329ebff36f",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "validated model, URL and credential settings via update_config",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Credential-bearing settings and direct HTTP callers remain legacy."
+    },
+    {
+      "path": "backend/web_session_provider_authority.py",
+      "symbol": "WebSessionProviderAuthority.save_sessions",
+      "baseline_blob_sha": "c4cef0dfa5e58e511262fdb3195a7c5726eace61",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "normalized bulk save",
+      "lock": "caller-owned local lock where supplied",
+      "integration_status": "known_not_integrated",
+      "reason": "Bulk and creation consumers excluded."
+    },
+    {
+      "path": "backend/web_session_provider_authority.py",
+      "symbol": "WebSessionProviderAuthority.create_api_session",
+      "baseline_blob_sha": "c4cef0dfa5e58e511262fdb3195a7c5726eace61",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "create and bulk save",
+      "lock": "caller-owned local lock where supplied",
+      "integration_status": "known_not_integrated",
+      "reason": "Creation is a separate compound command."
+    },
+    {
+      "path": "backend/web_session_provider_authority.py",
+      "symbol": "WebSessionProviderAuthority.publish_row",
+      "baseline_blob_sha": "c4cef0dfa5e58e511262fdb3195a7c5726eace61",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "publishes newly created or forked row",
+      "lock": "caller-owned local lock where supplied",
+      "integration_status": "known_not_integrated",
+      "reason": "Publish excluded."
+    },
+    {
+      "path": "backend/codex_canary_loop_integration.py",
+      "symbol": "CodexCanaryLoopIntegration.create_web_session",
+      "baseline_blob_sha": "2f2e9d61badbed621e22eee0657a0a5a4828fe6f",
+      "store": "LOOP_CONFIG JSON + native DB",
+      "mutation": "pin and publish / allocate row",
+      "lock": "instance RLock around local phases",
+      "integration_status": "known_not_integrated",
+      "reason": "Native compound operation and creation excluded."
+    },
+    {
+      "path": "backend/codex_canary_loop_integration.py",
+      "symbol": "CodexCanaryLoopIntegration.install_legacy_globals.save_sessions",
+      "baseline_blob_sha": "2f2e9d61badbed621e22eee0657a0a5a4828fe6f",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "bulk writer wrapper",
+      "lock": "instance RLock",
+      "integration_status": "known_not_integrated",
+      "reason": "Bulk excluded."
+    },
+    {
+      "path": "examples/api_loop_provider_guard.py",
+      "symbol": "loop_sessions_create / loop_sessions_patch / loop_sessions_delete",
+      "baseline_blob_sha": "627c21055b41f8c759d73059c015d5d6b99cf98b",
+      "store": "LOOP_CONFIG JSON and relay DB on delete",
+      "mutation": "route calls legacy authority or compound delete",
+      "lock": "module _SESSION_LOCK",
+      "integration_status": "known_not_integrated",
+      "reason": "HTTP command binding excluded; routes supply no optional command."
+    },
+    {
+      "path": "backend/web_session_fork.py",
+      "symbol": "fork_conversation",
+      "baseline_blob_sha": "6043e3808e7cb7ceef477364369d685b4746c919",
+      "store": "LOOP_CONFIG JSON + relay SQLite",
+      "mutation": "copy and publish",
+      "lock": "caller lock / SQLite",
+      "integration_status": "known_not_integrated",
+      "reason": "Fork is a multi-store action."
+    },
+    {
+      "path": "backend/web_codex_fork.py",
+      "symbol": "fork_codex_conversation",
+      "baseline_blob_sha": "06096fe8204065e11f990ee9b7a1fc87085a27ea",
+      "store": "LOOP_CONFIG JSON + relay/native SQLite + native RPC",
+      "mutation": "fork and publish",
+      "lock": "caller local/activity locks",
+      "integration_status": "known_not_integrated",
+      "reason": "Fork and native work excluded."
+    },
+    {
+      "path": "backend/web_session_delete.py",
+      "symbol": "delete_conversation / _delete_conversation",
+      "baseline_blob_sha": "a63f7a64c58e30a9746617a6e4f9131f27e63986",
+      "store": "LOOP_CONFIG JSON + relay/native/ledger/upload state",
+      "mutation": "purge, tombstone, active fallback",
+      "lock": "caller locks and local transactions",
+      "integration_status": "known_not_integrated",
+      "reason": "Atomic JSON binding is insufficient for compound deletion."
+    },
+    {
+      "path": "backend/web_message_versions.py",
+      "symbol": "delete_versions",
+      "baseline_blob_sha": "edb8c7995a9e03140b728e54ebbf549cf0749719",
+      "store": "LOOP_CONFIG JSON + relay SQLite",
+      "mutation": "deletes a version group through delete_conversation",
+      "lock": "caller lock",
+      "integration_status": "known_not_integrated",
+      "reason": "Compound group delete."
+    },
+    {
+      "path": "backend/usage_ledger_creation.py",
+      "symbol": "ContinuationCreation.create",
+      "baseline_blob_sha": "18a3c285eb7b28617bdc34b620459daa928a2065",
+      "store": "LOOP_CONFIG JSON + usage ledger",
+      "mutation": "reserve then call create_session / publish",
+      "lock": "async gate and session-local lock",
+      "integration_status": "known_not_integrated",
+      "reason": "Continuation creation excluded."
+    },
+    {
+      "path": "backend/provider_model_migration.py",
+      "symbol": "migrate_primary_provider_model",
+      "baseline_blob_sha": "4bfbe92896fddba5948a7ca9f0c0a2bc1a8b22c8",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "model migration with verify-and-restore",
+      "lock": "atomic replacement per write, no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Migration excluded."
+    },
+    {
+      "path": "backend/provider_model_migration.py",
+      "symbol": "_restore_original",
+      "baseline_blob_sha": "4bfbe92896fddba5948a7ca9f0c0a2bc1a8b22c8",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "restore bytes or remove newly created file",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Rollback excluded."
+    },
+    {
+      "path": "backend/p3_relay_app.py",
+      "symbol": "_install_provider_model_migration_route.app_provider_model_migration",
+      "baseline_blob_sha": "f2d03ca82acd58a6ddfa6d2e06599984d7988324",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "direct migration route",
+      "lock": "delegates to migration helper",
+      "integration_status": "known_not_integrated",
+      "reason": "HTTP and migration excluded."
+    },
+    {
+      "path": "backend/session_lifecycle_config_writer.py",
+      "symbol": "ConfigWriter.write / recover",
+      "baseline_blob_sha": "437c51d6d26d6d2a238151c7bfbc22b8da7a4cd3",
+      "store": "LOOP_CONFIG JSON + fixture journal",
+      "mutation": "staging and publication primitive",
+      "lock": "common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Primitive is not an application writer. GM-02D adds a guarded intent variant while retaining the GM-02C format."
+    },
+    {
+      "path": "backend/app.py",
+      "symbol": "set_brain",
+      "baseline_blob_sha": "27599ace3be8a57145fdb2c5f39b8be3bfa30fda",
+      "store": "brain target file",
+      "mutation": "atomic text write",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Separate direct file writer outside session config."
+    },
+    {
+      "path": "backend/deployment_config.py",
+      "symbol": "initialize_brain_target",
+      "baseline_blob_sha": "0a7746d35f3e888ea6cfb10d4faa94e2816d4d16",
+      "store": "brain target file",
+      "mutation": "startup atomic text write",
+      "lock": "no common gate",
+      "integration_status": "known_not_integrated",
+      "reason": "Startup excluded."
+    },
+    {
+      "path": "backend/codex_session_model.py",
+      "symbol": "save_selection",
+      "baseline_blob_sha": "18acfa2cd38425547306a7d7bdccc177e8f93fa0",
+      "store": "native DB",
+      "mutation": "session model selection",
+      "lock": "native SQLite transaction",
+      "integration_status": "known_not_integrated",
+      "reason": "Native store writer excluded."
+    },
+    {
+      "path": "backend/codex_canary_loop_integration.py",
+      "symbol": "CodexCanaryLoopIntegration.handle_ingest",
+      "baseline_blob_sha": "2f2e9d61badbed621e22eee0657a0a5a4828fe6f",
+      "store": "native DB/controller",
+      "mutation": "admit and enqueue",
+      "lock": "native transaction",
+      "integration_status": "known_not_integrated",
+      "reason": "Runtime admission/dispatch excluded."
+    }
+  ],
+  "read_only_or_not_writer": [
+    {
+      "path": "examples/api_loop.py",
+      "symbol": "load_config / main_chain / public_config",
+      "baseline_blob_sha": "baa6fcf624d025cdc97cfaab5d6d8c15d8fa8c75",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "reads and renders values",
+      "lock": "none",
+      "integration_status": "read_only_or_not_writer",
+      "reason": "No config mutation."
+    },
+    {
+      "path": "backend/provider_settings.py",
+      "symbol": "api_config",
+      "baseline_blob_sha": "90f0e31cc2a3880a3f2b5c12a38370329ebff36f",
+      "store": "LOOP_CONFIG JSON",
+      "mutation": "renders one route without key",
+      "lock": "none",
+      "integration_status": "read_only_or_not_writer",
+      "reason": "Read-only; network model enumeration is separate."
+    },
+    {
+      "path": "backend/web_session_provider_authority.py",
+      "symbol": "WebSessionProviderAuthority.session_rows / provider_for_session",
+      "baseline_blob_sha": "c4cef0dfa5e58e511262fdb3195a7c5726eace61",
+      "store": "LOOP_CONFIG JSON + historical pin evidence",
+      "mutation": "validate and return session metadata",
+      "lock": "caller-local lock where supplied",
+      "integration_status": "read_only_or_not_writer",
+      "reason": "Read-only validation, including legacy fallback on eligible existing rows."
+    },
+    {
+      "path": "backend/session_lifecycle_runtime_store_observation.py",
+      "symbol": "RuntimeStoreReader.observe_api / observe_codex",
+      "baseline_blob_sha": "fe393f94aa17f270435ad333817f662361c8a016",
+      "store": "relay/native/usage SQLite",
+      "mutation": "read named receipts and local job rows",
+      "lock": "SQLite mode=ro and query_only",
+      "integration_status": "read_only_or_not_writer",
+      "reason": "No publisher or runtime-consumption proof."
+    }
+  ]
+}
