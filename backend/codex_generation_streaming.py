@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import uuid
 from collections import OrderedDict
 from contextlib import closing
 
@@ -68,6 +70,55 @@ class GenerationControls:
             "generation": generation,
             "snapshot": self.progress.snapshot(job) if not terminal else None,
         }
+
+    async def steer(self, api_session, generation_id, request_id, text):
+        if not isinstance(text, str) or not 0 < len(text) <= 800 or not text.strip() or "\0" in text:
+            raise GenerationControlError("generation_request_invalid", 400)
+        try:
+            if str(uuid.UUID(request_id)) != request_id:
+                raise ValueError()
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        except (ValueError, AttributeError, TypeError, UnicodeError):
+            raise GenerationControlError("generation_request_invalid", 400) from None
+        job = find_job(self.path, api_session, generation_id)
+        result = {"ok": True, "api_session": api_session, "generation_id": generation_id, "request_id": request_id}
+        with closing(store.connect(self.path, timeout_seconds=2)) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS codex_steer_receipts (
+                job_id INTEGER NOT NULL REFERENCES codex_generation_jobs(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL, text_sha256 TEXT NOT NULL, state TEXT NOT NULL,
+                PRIMARY KEY(job_id, request_id))""")
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT text_sha256,state FROM codex_steer_receipts WHERE job_id=? AND request_id=?",
+                                  (job["id"], request_id)).fetchone()
+            if previous:
+                if previous["text_sha256"] != digest:
+                    raise GenerationControlError("generation_steer_conflict")
+                if previous["state"] == "acknowledged":
+                    return {**result, "state": "acknowledged"}
+                raise GenerationControlError("generation_steer_uncertain")
+            current = db.execute("""SELECT j.status,j.thread_id,j.turn_id FROM codex_generation_jobs j
+                JOIN codex_sessions s ON s.api_session=j.api_session AND s.thread_id=j.thread_id
+                WHERE j.id=? AND s.status='active'""", (job["id"],)).fetchone()
+            if (not current or current["status"] != "in_progress" or not current["turn_id"]
+                    or generation_id in self.stops):
+                raise GenerationControlError("generation_not_steerable")
+            count, pending = db.execute("""SELECT count(*),sum(state='dispatching') FROM codex_steer_receipts
+                                         WHERE job_id=?""", (job["id"],)).fetchone()
+            if pending:
+                raise GenerationControlError("generation_steer_uncertain")
+            if count >= 8:
+                raise GenerationControlError("generation_steer_limit")
+            db.execute("INSERT INTO codex_steer_receipts VALUES (?,?,?,'dispatching')", (job["id"], request_id, digest))
+            db.commit()
+        try:
+            await self.protocol.steer(thread_id=current["thread_id"], turn_id=current["turn_id"],
+                                      request_id=request_id, text=text)
+            with closing(store.connect(self.path, timeout_seconds=2)) as db:
+                db.execute("UPDATE codex_steer_receipts SET state='acknowledged' WHERE job_id=? AND request_id=?",
+                           (job["id"], request_id))
+        except Exception:
+            raise GenerationControlError("generation_steer_uncertain") from None
+        return {**result, "state": "acknowledged"}
 
     async def stop(self, api_session, generation_id):
         job = find_job(self.path, api_session, generation_id)
