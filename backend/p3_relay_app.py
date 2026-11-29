@@ -167,7 +167,7 @@ def _install_capability_route() -> None:
             payload = web_provider_capabilities.public_capabilities()
             if getattr(relay_app, "_API_GENERATION_CONTROLS_INSTALLED", False):
                 payload["web_sessions"]["providers"]["api"]["generation_controls"] = relay_app.brain_target() == "loop"
-                payload["web_sessions"]["providers"]["api"]["steer"] = False
+                payload["web_sessions"]["providers"]["api"]["steer"] = relay_app.brain_target() == "loop"
                 payload["web_sessions"]["providers"]["api"]["message_rewrite"] = relay_app.brain_target() == "loop"
             if getattr(relay_app, "_CODEX_GENERATION_CONTROLS_INSTALLED", False):
                 codex = payload["web_sessions"]["providers"]["codex"]
