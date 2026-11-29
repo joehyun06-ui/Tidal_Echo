@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from .session_lifecycle import noop
@@ -9,7 +10,7 @@ from .session_lifecycle_codec import check, strictly_load
 from .session_lifecycle_commands import (
     AuthorizationDecision, ConfigMutationCommand, PARAMETER_LIMIT, canonical_parameters,
 )
-from .session_lifecycle_config_writer import ConfigWriter
+from .session_lifecycle_config_writer import ConfigProof, ConfigWriter
 from .session_lifecycle_coordination import _GATE, _SQLITE
 
 
@@ -40,7 +41,7 @@ class ConfigCommandBindings:
         return hmac.digest(self._identity_key, b'gm02d-fallback-v1\0' + raw, 'sha256').hex()
 
     def run(self, command, *, action, target, provider, body, policy, path, transform, validate,
-            context, recover=False):
+            context, recover=False, proof=None):
         check(self.enabled is True and type(command) is ConfigMutationCommand, 'config command binding disabled')
         check(type(recover) is bool and Path(path).absolute() == self.writer.path, 'config authority path mismatch')
         check((command.action, command.target, command.validation_policy) == (action, target, policy)
@@ -71,9 +72,12 @@ class ConfigCommandBindings:
             validate(config, command.provider, parameters)
 
         request = command.write_request()
+        if proof is not None:
+            check(type(proof) is ConfigProof, 'invalid config proof hooks')
+            request = replace(request, attestation=proof.metadata)
         if recover:
             return self.writer.recover(request, authorization=verify_locked,
-                                       validate=validate_locked, fault=self._fault)
+                                       validate=validate_locked, fault=self._fault, proof=proof)
         result = None
         def apply(config):
             nonlocal result
@@ -81,6 +85,8 @@ class ConfigCommandBindings:
             return replacement
 
         receipt = self.writer.write(request, apply, authorization=verify_locked,
-                                    validate=validate_locked, fault=self._fault)
+                                    validate=validate_locked, fault=self._fault, proof=proof)
+        if proof is not None:
+            return receipt
         # Only freshly committed commands return the legacy business response. Recovery/replay is a receipt.
         return result if receipt.state == 'committed' and receipt.recovery is None else receipt
