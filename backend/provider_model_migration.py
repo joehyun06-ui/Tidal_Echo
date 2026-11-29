@@ -252,7 +252,10 @@ def migrate_primary_provider_model(
     payload: object,
     *,
     environ: Mapping[str, str] | None = None,
-) -> dict[str, object]:
+    command=None,
+    bindings=None,
+    recover=False,
+):
     """Atomically replace only the authoritative primary provider model.
 
     A materialized ``main_chain`` wins. If the config file is absent, or is
@@ -261,6 +264,11 @@ def migrate_primary_provider_model(
     the server. Verification failure restores exact prior bytes, or restores
     prior file absence when the migration created the file.
     """
+
+    if command is not None or bindings is not None or recover is not False:
+        from .session_lifecycle_model_migration import migrate_model
+
+        return migrate_model(loop_config, payload, command=command, bindings=bindings, recover=recover)
 
     model = validate_model_request(payload)
     path = Path(loop_config)

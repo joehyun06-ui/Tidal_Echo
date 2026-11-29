@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 from time import time_ns
+from typing import Callable
 
 from .session_lifecycle import noop
 from .session_lifecycle_codec import StorageError, check, integer, sha256, strictly_load, string
@@ -44,6 +45,24 @@ class WriteRequest:
     lifecycle_revision: int
     canonical_generation: int
     command_digest: str | None = None
+    attestation: str | None = None
+
+
+@dataclass(frozen=True)
+class CommittedWrite:
+    request: str
+    generation: int
+    identity: tuple
+    seal: str
+
+
+@dataclass(frozen=True)
+class ConfigProof:
+    metadata: str
+    source_id: str | None
+    encode: Callable[[bytes, dict], bytes]
+    verify: Callable[[Authority, dict, bool, CommittedWrite | None], None]
+    seal: Callable[[str, int, tuple], str]
 
 
 @dataclass(frozen=True)
@@ -52,6 +71,7 @@ class WriteReceipt:
     state: str
     generation: int | None = None
     recovery: str | None = None
+    committed: CommittedWrite | None = None
 
 
 def _json(value):
@@ -68,7 +88,7 @@ def _object(raw):
     return value
 
 
-def _read(path):
+def _read(path, *, retain_bytes=False):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
         before = os.fstat(handle.fileno())
         private_file(before)
@@ -79,7 +99,8 @@ def _read(path):
     current = path.lstat()
     private_file(current)
     check(stamp == _file_stamp(current) and len(raw) == before.st_size, 'config changed during read')
-    return (*stamp, hashlib.sha256(raw).hexdigest()), _object(raw)
+    result = ((*stamp, hashlib.sha256(raw).hexdigest()), _object(raw))
+    return (*result, raw) if retain_bytes else result
 
 
 def _identity(encoded):
@@ -104,6 +125,11 @@ def _request_bytes(request):
         del value['command_digest']  # Preserve GM-02C request identities.
     else:
         sha256(request.command_digest)
+    if request.attestation is None:
+        del value['attestation']
+    else:
+        check(request.command_digest is not None and type(request.attestation) is str
+              and type(strictly_load(request.attestation.encode(), 4096)) is dict, 'invalid write attestation')
     encoded = _json(value)
     check(request.expected.identity == _identity(_json(request.expected.identity)), 'invalid expected identity')
     return encoded
@@ -140,9 +166,9 @@ class ConfigWriter:
               'config journal lock or authority identity mismatch')
         return Authority(integer(rows[0][4]), _identity(rows[0][5]))
 
-    def _live(self):
+    def _live(self, *, retain_bytes=False):
         try:
-            return _read(self.path)
+            return _read(self.path, retain_bytes=retain_bytes)
         except OSError as exc:
             raise StorageError('config unavailable') from exc
 
@@ -165,13 +191,13 @@ class ConfigWriter:
                              (_VERSION, _json(lock), self.path.name, 0, _json(identity)))
             self.gate.sync_directory()
 
-    def _clean(self, conn, head):
+    def _clean(self, conn, head, *, retain_bytes=False):
         pending = conn.execute("""SELECT 1 FROM gm02c_intent
             WHERE state IN ('reserved','staged','reconcile_required') LIMIT 1""").fetchone()
         check(not pending, 'unresolved config intent requires reconciliation')
-        identity, value = self._live()
-        check(identity == head.identity, 'config authority changed outside the gate')
-        return value
+        snapshot = self._live(retain_bytes=True) if retain_bytes else self._live()
+        check(snapshot[0] == head.identity, 'config authority changed outside the gate')
+        return snapshot[1:] if retain_bytes else snapshot[1]
 
     def observe(self):
         with self.lifecycle_guard() as head:
@@ -212,6 +238,21 @@ class ConfigWriter:
             conn.execute('UPDATE gm02c_intent SET state=? WHERE request_id=?', (state, rid))
         return WriteReceipt(rid, state)
 
+    @staticmethod
+    def _committed(conn, rid):
+        if rid is None:
+            return None
+        row = conn.execute("SELECT request,committed_generation,stage_identity FROM gm02c_intent "
+                           "WHERE request_id=? AND state='committed'", (rid,)).fetchone()
+        if row is None:
+            return None
+        check(type(row[0]) is str and type(row[2]) is str, 'invalid committed write proof')
+        evidence = strictly_load(row[2].encode(), 512)
+        if type(evidence) is not dict or set(evidence) != {'identity', 'seal'}:
+            return None  # An older C/D receipt cannot authorize a model rollback.
+        return CommittedWrite(row[0], integer(row[1], 1), _identity(_json(evidence['identity'])),
+                              sha256(evidence['seal']))
+
     def _attest_recovered_stage(self, stage, recorded):
         mark = strictly_load(recorded.encode(), 512)
         check(type(mark) is dict and set(mark) == {'inode', 'output_digest'}, 'invalid stage reservation')
@@ -227,10 +268,17 @@ class ConfigWriter:
         return _json(identity)
 
     @contextmanager
-    def _command_connection(self, request, authorization, validate):
+    def _command_connection(self, request, authorization, validate, proof):
         bound = request.command_digest is not None
         check((bound and callable(authorization) and callable(validate)) or
               (not bound and authorization is None and validate is None), 'command authorization required')
+        check((request.attestation is None and proof is None) or
+              (type(proof) is ConfigProof and request.attestation == proof.metadata
+               and request.attestation is not None and callable(proof.verify) and callable(proof.encode)
+               and callable(proof.seal)),
+              'write attestation requires its precondition')
+        if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1'):
+            check(proof is not None, 'model action requires a committed proof contract')
         with self.gate.hold() as lock:
             if bound:
                 authorization()
@@ -238,12 +286,17 @@ class ConfigWriter:
                 yield lock, conn
 
     def _finish(self, conn, request, row, head, fault, *, recovering=True,
-                authorization=None, validate=None):
+                authorization=None, validate=None, proof=None):
         rid = request.request_id
         state, stage_name, staged, generation = row[1:]
         if authorization is not None:
             authorization()  # Reauthorize after matching the exact journal request.
         if state == 'committed':
+            if proof is not None:
+                # An authenticated historical statement, regardless of current config identity.
+                committed = self._committed(conn, rid)
+                check(committed is not None, 'committed write proof missing')
+                return WriteReceipt(rid, 'already_committed', committed.generation, committed=committed)
             try:
                 check(self._live()[0] == head.identity, 'config authority changed outside the gate')
             except StorageError:
@@ -287,8 +340,11 @@ class ConfigWriter:
                 fault('before_publish')
                 if authorization is not None:
                     authorization()
-                check(self._live()[0] == current and _read(stage)[0] == expected_stage,
+                latest_identity, latest = self._live()
+                check(latest_identity == current and _read(stage)[0] == expected_stage,
                       'publish precondition changed')
+                if proof is not None:
+                    proof.verify(head, latest, False, self._committed(conn, proof.source_id))
                 os.replace(stage, self.path)
                 fault('after_publish')
             self.gate.sync_directory()
@@ -302,42 +358,59 @@ class ConfigWriter:
         if authorization is not None:
             authorization()
         try:
-            check(self._live()[0] == published, 'publication changed before finalization')
+            latest_identity, latest = self._live()
+            check(latest_identity == published, 'publication changed before finalization')
+            if proof is not None:
+                proof.verify(head, latest, True, self._committed(conn, proof.source_id))
         except StorageError:
             return self._mark(conn, rid, 'reconcile_required')
         generation = integer(head.generation + 1)
+        if proof is not None:
+            evidence = _json({'identity': published, 'seal': sha256(proof.seal(row[0], generation, published))})
         with conn:
             conn.execute('UPDATE gm02c_head SET generation=?,identity=? WHERE singleton=1',
                          (generation, _json(published)))
             conn.execute("UPDATE gm02c_intent SET state='committed',committed_generation=? WHERE request_id=?",
                          (generation, rid))
+            if proof is not None:
+                conn.execute('UPDATE gm02c_intent SET stage_identity=? WHERE request_id=?', (evidence, rid))
         fault('after_finalize')
         recovery = ('resumed' if on_disk is not None else 'finalized_published') if recovering else None
-        return WriteReceipt(rid, 'committed', generation, recovery)
+        committed = self._committed(conn, rid) if proof is not None else None
+        return WriteReceipt(rid, 'committed', generation, recovery, committed)
 
-    def recover(self, request, *, fault=noop, authorization=None, validate=None):
+    def recover(self, request, *, fault=noop, authorization=None, validate=None, proof=None):
         encoded = _request_bytes(request)
-        with self._command_connection(request, authorization, validate) as (lock, conn):
+        with self._command_connection(request, authorization, validate, proof) as (lock, conn):
             head = self._head(conn, lock)
             row = self._row(conn, request, encoded)
             if row is None:
                 return WriteReceipt(request.request_id, 'absent')
-            return self._finish(conn, request, row, head, fault, authorization=authorization, validate=validate)
+            return self._finish(conn, request, row, head, fault, authorization=authorization,
+                                validate=validate, proof=proof)
 
-    def write(self, request, transform, *, fault=noop, authorization=None, validate=None):
+    def write(self, request, transform, *, fault=noop, authorization=None, validate=None, proof=None):
         """Transform private fixture data only. An existing attempt never calls transform."""
         encoded = _request_bytes(request)
-        with self._command_connection(request, authorization, validate) as (lock, conn):
+        with self._command_connection(request, authorization, validate, proof) as (lock, conn):
             head = self._head(conn, lock)
             row = self._row(conn, request, encoded)
             if row:
-                return self._finish(conn, request, row, head, fault, authorization=authorization, validate=validate)
+                return self._finish(conn, request, row, head, fault, authorization=authorization,
+                                    validate=validate, proof=proof)
             check(request.expected == head, 'stale config generation or identity')
-            current = self._clean(conn, head)
+            if proof is None:
+                current = self._clean(conn, head)
+            else:
+                current, raw = self._clean(conn, head, retain_bytes=True)
+                proof.verify(head, current, False, self._committed(conn, proof.source_id))
             if validate is not None:
                 validate(current)
                 # The bound transform is pure. Preserve business validation errors before reserving.
                 replacement = transform(current)
+            if proof is not None:
+                planned = proof.encode(raw, replacement)
+                check(_object(planned) == replacement, 'encoded stage differs from planned config')
             rid = request.request_id
             name = self._stage_name(rid)
             fault('before_intent')
@@ -346,7 +419,8 @@ class ConfigWriter:
                              (rid, encoded, time_ns(), name))
             fault('before_stage')
             try:
-                data = _json(replacement if validate is not None else transform(current)).encode('utf-8')
+                data = (planned if proof is not None else
+                        _json(replacement if validate is not None else transform(current)).encode('utf-8'))
                 _object(data)
                 output_digest = hashlib.sha256(data).hexdigest()
                 stage = self.gate.directory / name
@@ -372,4 +446,4 @@ class ConfigWriter:
                              (_json(identity), rid))
             fault('after_intent')
             return self._finish(conn, request, self._row(conn, request, encoded), head, fault,
-                                recovering=False, authorization=authorization, validate=validate)
+                                recovering=False, authorization=authorization, validate=validate, proof=proof)
