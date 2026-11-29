@@ -177,13 +177,16 @@ def save_config(cfg: dict[str, Any]) -> None:
 
 
 def main_chain() -> list[dict[str, str]]:
-    cfg = load_config()
+    return _configured_routes(load_config()) or env_routes()
+
+
+def _configured_routes(cfg):
     configured = cfg.get("main_chain")
     if isinstance(configured, list):
         rows = [r for r in configured if isinstance(r, dict) and r.get("url") and r.get("key") and r.get("model")]
         if rows:
             return rows
-    return env_routes()
+    return []
 
 
 def kelivo_primary_route(provider_model: str) -> dict[str, str] | None:
@@ -205,14 +208,22 @@ def kelivo_primary_route(provider_model: str) -> dict[str, str] | None:
 
 
 def history_n() -> int:
+    return _history_value(load_config, HISTORY_N)
+
+
+def _history_value(read_config, default):
     try:
-        return max(0, min(int(load_config().get("history_n", HISTORY_N)), 200))
+        return max(0, min(int(read_config().get("history_n", default)), 200))
     except Exception:
-        return HISTORY_N
+        return default
 
 
 def session_rows() -> list[dict[str, Any]]:
-    rows = load_config().get("sessions")
+    return _session_rows(load_config())
+
+
+def _session_rows(cfg):
+    rows = cfg.get("sessions")
     if not isinstance(rows, list):
         return []
     out = []
@@ -396,25 +407,75 @@ def build_ingest_messages(
 
 
 def public_config() -> dict[str, Any]:
+    return _public_config_parts(history_n(), active_session_id(), session_rows(), main_chain())
+
+
+def _public_config_parts(history, active, rows, routes):
     return {
-        "history_n": history_n(),
-        "active_session": active_session_id(),
-        "sessions": session_rows(),
+        "history_n": history,
+        "active_session": active,
+        "sessions": rows,
         "main_chain": [
             {"index": i, "model": r.get("model", ""), "url": r.get("url", ""), "key_masked": mask_key(r.get("key", ""))}
-            for i, r in enumerate(main_chain())
+            for i, r in enumerate(routes)
         ],
     }
 
 
-def update_config(body: dict[str, Any]) -> dict[str, Any]:
+def _validate_config_update(body, render_mvp):
     try:
-        deployment_config.validate_loop_config_update_request(body, render_mvp=RENDER_TELEGRAM_MVP)
+        deployment_config.validate_loop_config_update_request(body, render_mvp=render_mvp)
     except deployment_config.DeploymentConfigError as exc:
         raise HTTPException(status_code=400, detail=exc.category) from None
-    cfg = load_config()
+
+
+def _apply_history_update(cfg, body):
     if "history_n" in body:
         cfg["history_n"] = max(0, min(int(body.get("history_n") or 0), 200))
+
+
+def _validate_updated_config(cfg, render_mvp):
+    if render_mvp:
+        try:
+            deployment_config.validate_loop_config_payload(cfg, render_mvp=True)
+        except deployment_config.DeploymentConfigError as exc:
+            raise HTTPException(status_code=400, detail=exc.category) from None
+
+
+def _update_config_command(body, command, bindings, recover):
+    from backend.session_lifecycle_codec import check
+    from backend.session_lifecycle_command_bindings import ConfigCommandBindings
+
+    check(type(bindings) is ConfigCommandBindings, 'explicit config bindings required')
+    check(type(body) is dict and set(body) <= {'history_n'}, 'history-only config binding')
+    check(not globals().get('_CODEX_CANARY_SESSION_LOCK_INSTALLED'), 'unwrapped API config binding required')
+    render_mvp = RENDER_TELEGRAM_MVP
+
+    def transform(cfg, parameters, provider, context):
+        _validate_config_update(parameters, render_mvp)
+        _apply_history_update(cfg, parameters)
+        _validate_updated_config(cfg, render_mvp)
+        deployment_config.validate_loop_config_payload(cfg, render_mvp=render_mvp)
+        rows = _session_rows(cfg)
+        active = str(cfg.get('active_session') or '').strip()
+        if active not in {row['id'] for row in rows}:
+            active = rows[-1]['id'] if rows else ''
+        result = _public_config_parts(_history_value(lambda: cfg, context['history_default']), active, rows,
+                                      _configured_routes(cfg) or context['routes'])
+        return cfg, result
+
+    return bindings.run(command, action='api-history-update', target='api-config', provider='api', body=body,
+                        policy=f'api-history-v1:{"render" if render_mvp else "local"}', path=LOOP_CONFIG,
+                        transform=transform, validate=lambda cfg, _p, _body: _validate_updated_config(cfg, render_mvp),
+                        context=lambda: {'history_default': HISTORY_N, 'routes': env_routes()}, recover=recover)
+
+
+def update_config(body: dict[str, Any], *, command=None, bindings=None, recover=False) -> dict[str, Any]:
+    if command is not None or bindings is not None or recover:
+        return _update_config_command(body, command, bindings, recover)
+    _validate_config_update(body, RENDER_TELEGRAM_MVP)
+    cfg = load_config()
+    _apply_history_update(cfg, body)
     if isinstance(body.get("main_chain"), list):
         old = main_chain()
         new_chain = []
@@ -447,11 +508,7 @@ def update_config(body: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="invalid_loop_model_route")
     elif RENDER_TELEGRAM_MVP and "main_chain" in body:
         raise HTTPException(status_code=400, detail="invalid_loop_config_structure")
-    if RENDER_TELEGRAM_MVP:
-        try:
-            deployment_config.validate_loop_config_payload(cfg, render_mvp=True)
-        except deployment_config.DeploymentConfigError as exc:
-            raise HTTPException(status_code=400, detail=exc.category) from None
+    _validate_updated_config(cfg, RENDER_TELEGRAM_MVP)
     save_config(cfg)
     return public_config()
 

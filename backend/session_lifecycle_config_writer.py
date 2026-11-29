@@ -43,6 +43,7 @@ class WriteRequest:
     input_digest: str
     lifecycle_revision: int
     canonical_generation: int
+    command_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,12 @@ def _request_bytes(request):
     sha256(request.input_digest)
     check(type(request.expected.identity) is tuple and len(request.expected.identity) == 6,
           'invalid expected identity')
-    encoded = _json(asdict(request))
+    value = asdict(request)
+    if request.command_digest is None:
+        del value['command_digest']  # Preserve GM-02C request identities.
+    else:
+        sha256(request.command_digest)
+    encoded = _json(value)
     check(request.expected.identity == _identity(_json(request.expected.identity)), 'invalid expected identity')
     return encoded
 
@@ -206,9 +212,37 @@ class ConfigWriter:
             conn.execute('UPDATE gm02c_intent SET state=? WHERE request_id=?', (state, rid))
         return WriteReceipt(rid, state)
 
-    def _finish(self, conn, request, row, head, fault, *, recovering=True):
+    def _attest_recovered_stage(self, stage, recorded):
+        mark = strictly_load(recorded.encode(), 512)
+        check(type(mark) is dict and set(mark) == {'inode', 'output_digest'}, 'invalid stage reservation')
+        identity, _ = _read(stage)
+        check(list(identity[:2]) == mark['inode'] and identity[-1] == mark['output_digest'],
+              'reserved stage identity mismatch')
+        with os.fdopen(os.open(stage, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            private_file(info)
+            check(_file_stamp(info) == identity[:5], 'reserved stage changed')
+            os.fsync(handle.fileno())
+        self.gate.sync_directory()
+        return _json(identity)
+
+    @contextmanager
+    def _command_connection(self, request, authorization, validate):
+        bound = request.command_digest is not None
+        check((bound and callable(authorization) and callable(validate)) or
+              (not bound and authorization is None and validate is None), 'command authorization required')
+        with self.gate.hold() as lock:
+            if bound:
+                authorization()
+            with closing(self._connect()) as conn:
+                yield lock, conn
+
+    def _finish(self, conn, request, row, head, fault, *, recovering=True,
+                authorization=None, validate=None):
         rid = request.request_id
         state, stage_name, staged, generation = row[1:]
+        if authorization is not None:
+            authorization()  # Reauthorize after matching the exact journal request.
         if state == 'committed':
             try:
                 check(self._live()[0] == head.identity, 'config authority changed outside the gate')
@@ -219,15 +253,25 @@ class ConfigWriter:
             return WriteReceipt(rid, state)
         stage = self.gate.directory / stage_name
         if state == 'reserved':
-            # An unsealed stage may contain a partial write. Never reuse it or rerun the transform.
+            # GM-02D seals the reserved inode and output digest before writing bytes.
+            # Older unattested or partial stages remain unresolved.
             try:
                 stage.lstat()
             except FileNotFoundError:
                 return self._mark(conn, rid, 'rejected')
-            return self._mark(conn, rid, 'reconcile_required')
+            if authorization is None or staged is None or head != request.expected:
+                return self._mark(conn, rid, 'reconcile_required')
+            try:
+                check(self._live()[0] == head.identity, 'config authority changed')
+                staged = self._attest_recovered_stage(stage, staged)
+            except (OSError, StorageError):
+                return self._mark(conn, rid, 'reconcile_required')
+            with conn:
+                conn.execute("UPDATE gm02c_intent SET state='staged',stage_identity=? WHERE request_id=?",
+                             (staged, rid))
         expected_stage = _identity(staged)
         try:
-            current, _ = self._live()
+            current, current_config = self._live()
             try:
                 on_disk, _ = _read(stage)
             except FileNotFoundError:
@@ -235,10 +279,14 @@ class ConfigWriter:
             # Rename can change ctime. Inode, size, mtime and digest must all survive.
             if head != request.expected:
                 return self._mark(conn, rid, 'reconcile_required')
+            if validate is not None:
+                validate(current_config)
             if on_disk is not None:
                 if current != head.identity or on_disk != expected_stage:
                     return self._mark(conn, rid, 'reconcile_required')
                 fault('before_publish')
+                if authorization is not None:
+                    authorization()
                 check(self._live()[0] == current and _read(stage)[0] == expected_stage,
                       'publish precondition changed')
                 os.replace(stage, self.path)
@@ -251,6 +299,8 @@ class ConfigWriter:
             return self._mark(conn, rid, 'reconcile_required')
 
         fault('before_finalize')
+        if authorization is not None:
+            authorization()
         try:
             check(self._live()[0] == published, 'publication changed before finalization')
         except StorageError:
@@ -265,25 +315,29 @@ class ConfigWriter:
         recovery = ('resumed' if on_disk is not None else 'finalized_published') if recovering else None
         return WriteReceipt(rid, 'committed', generation, recovery)
 
-    def recover(self, request, *, fault=noop):
+    def recover(self, request, *, fault=noop, authorization=None, validate=None):
         encoded = _request_bytes(request)
-        with self.gate.hold() as lock, closing(self._connect()) as conn:
+        with self._command_connection(request, authorization, validate) as (lock, conn):
             head = self._head(conn, lock)
             row = self._row(conn, request, encoded)
             if row is None:
                 return WriteReceipt(request.request_id, 'absent')
-            return self._finish(conn, request, row, head, fault)
+            return self._finish(conn, request, row, head, fault, authorization=authorization, validate=validate)
 
-    def write(self, request, transform, *, fault=noop):
+    def write(self, request, transform, *, fault=noop, authorization=None, validate=None):
         """Transform private fixture data only. An existing attempt never calls transform."""
         encoded = _request_bytes(request)
-        with self.gate.hold() as lock, closing(self._connect()) as conn:
+        with self._command_connection(request, authorization, validate) as (lock, conn):
             head = self._head(conn, lock)
             row = self._row(conn, request, encoded)
             if row:
-                return self._finish(conn, request, row, head, fault)
+                return self._finish(conn, request, row, head, fault, authorization=authorization, validate=validate)
             check(request.expected == head, 'stale config generation or identity')
             current = self._clean(conn, head)
+            if validate is not None:
+                validate(current)
+                # The bound transform is pure. Preserve business validation errors before reserving.
+                replacement = transform(current)
             rid = request.request_id
             name = self._stage_name(rid)
             fault('before_intent')
@@ -292,16 +346,23 @@ class ConfigWriter:
                              (rid, encoded, time_ns(), name))
             fault('before_stage')
             try:
-                data = _json(transform(current)).encode('utf-8')
+                data = _json(replacement if validate is not None else transform(current)).encode('utf-8')
                 _object(data)
+                output_digest = hashlib.sha256(data).hexdigest()
                 stage = self.gate.directory / name
                 with os.fdopen(os.open(stage, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'wb') as handle:
+                    if authorization is not None:
+                        reservation = _json({'inode': inode(os.fstat(handle.fileno())),
+                                             'output_digest': output_digest})
+                        with conn:
+                            conn.execute('UPDATE gm02c_intent SET stage_identity=? WHERE request_id=?',
+                                         (reservation, rid))
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
                 self.gate.sync_directory()
                 identity, _ = _read(stage)
-                check(identity[-1] == hashlib.sha256(data).hexdigest(), 'stage changed during creation')
+                check(identity[-1] == output_digest, 'stage changed during creation')
             except (OSError, StorageError, ValueError, TypeError) as exc:
                 self._mark(conn, rid, 'reconcile_required')
                 raise StorageError('config stage unavailable') from exc
@@ -310,4 +371,5 @@ class ConfigWriter:
                 conn.execute("UPDATE gm02c_intent SET state='staged',stage_identity=? WHERE request_id=?",
                              (_json(identity), rid))
             fault('after_intent')
-            return self._finish(conn, request, self._row(conn, request, encoded), head, fault, recovering=False)
+            return self._finish(conn, request, self._row(conn, request, encoded), head, fault,
+                                recovering=False, authorization=authorization, validate=validate)

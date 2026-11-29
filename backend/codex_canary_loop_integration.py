@@ -150,6 +150,41 @@ class CodexCanaryLoopIntegration:
                 status_code=_authority_status(exc.category),
             ) from None
 
+    def _fixture_historical_provider(self, session_id):
+        # The opt-in binding must never use the legacy writable native connection.
+        from pathlib import Path
+        import sqlite3
+
+        from .session_lifecycle_runtime_store_observation import _store
+
+        controller = self.runtime.controller
+        path = getattr(controller, 'store_path', None)
+        failure = 'web_session_provider_authority_unavailable'
+        if path is None:
+            if callable(getattr(controller, 'historical_provider', None)):
+                raise web_session_provider_authority.WebSessionProviderAuthorityError(failure)
+            return None
+        path = Path(path).absolute()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise web_session_provider_authority.WebSessionProviderAuthorityError(failure) from None
+        try:
+            with _store(path) as conn:
+                if conn is None:
+                    raise web_session_provider_authority.WebSessionProviderAuthorityError(failure)
+                row = conn.execute('SELECT provider FROM main.codex_sessions WHERE api_session=?',
+                                   (session_id,)).fetchone()
+        except sqlite3.Error:
+            raise web_session_provider_authority.WebSessionProviderAuthorityError(failure) from None
+        if row is None:
+            return None
+        if row[0] != 'codex':
+            raise web_session_provider_authority.WebSessionProviderAuthorityError(failure)
+        return 'codex'
+
     def install_legacy_globals(self) -> None:
         """Use shared P1 control plus provider-aware serialized session mutations."""
         self.legacy.CODEX_CONTROL = LegacyControlAdapter(self.runtime.control)
@@ -187,7 +222,16 @@ class CodexCanaryLoopIntegration:
                     activate=activate,
                 )
 
-        def patch_session(session_id, body):
+        def patch_session(session_id, body, *, command=None, bindings=None, recover=False):
+            if command is not None or bindings is not None or recover:
+                from .session_lifecycle_command_bindings import check_lock_order
+
+                check_lock_order()  # Reject before trying the local lock in reverse order.
+                with self._session_lock:
+                    fixture_authority = web_session_provider_authority.WebSessionProviderAuthority(
+                        self.legacy, historical_provider=self._fixture_historical_provider)
+                    return self._authority_call(fixture_authority._patch_command, session_id,
+                                                body, command, bindings, recover, 'canary-session-patch')
             with self._session_lock:
                 return self._authority_call(
                     self.session_authority.patch_session,
