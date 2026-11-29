@@ -11,6 +11,7 @@ import stat
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,6 +82,37 @@ class Store:
             conn.execute("CREATE INDEX IF NOT EXISTS api_web_generation_session ON api_web_generations(session_id,message_id)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS api_web_generation_active ON api_web_generations(session_id) WHERE status IN ('queued','running','stopping')")
             conn.execute("CREATE TABLE IF NOT EXISTS api_web_closed_sessions (session_id TEXT PRIMARY KEY)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS api_web_steer_receipts (
+                message_id INTEGER NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                text_sha256 TEXT NOT NULL, PRIMARY KEY(message_id, request_id))""")
+
+    def accept_steer(self, sid, mid, request_id, text, revision, *, ready, check_only):
+        try:
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if str(uuid.UUID(request_id)) != request_id or not text.strip() or len(text) > 800 or "\0" in text:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise ApiGenerationError("generation_request_invalid", 400) from None
+        with self.db() as conn:
+            job = conn.execute("SELECT status FROM api_web_generations WHERE session_id=? AND message_id=?", (sid, mid)).fetchone()
+            if not job:
+                raise ApiGenerationError("generation_not_found", 404)
+            previous = conn.execute("""SELECT revision,text_sha256 FROM api_web_steer_receipts
+                                    WHERE message_id=? AND request_id=?""", (mid, request_id)).fetchone()
+            if previous:
+                if previous["revision"] != revision or previous["text_sha256"] != digest:
+                    raise ApiGenerationError("generation_steer_conflict")
+                return False
+            if check_only:
+                raise ApiGenerationError("generation_steer_not_received", 404)
+            if not ready or job["status"] != "running":
+                raise ApiGenerationError("generation_not_steerable")
+            current = conn.execute("SELECT count(*) FROM api_web_steer_receipts WHERE message_id=?", (mid,)).fetchone()[0]
+            if current != revision:
+                raise ApiGenerationError("generation_not_steerable")
+            conn.execute("INSERT INTO api_web_steer_receipts VALUES (?,?,?,?)", (mid, request_id, revision, digest))
+            conn.execute("UPDATE api_web_generations SET upstream_unknown=1 WHERE message_id=?", (mid,))
+            return True
 
     def recover(self):
         with self.db() as conn:
@@ -172,7 +204,7 @@ class Store:
                         "generation": {"started_at": stamp(row["started_at"]), "ended_at": stamp(now),
                                        "elapsed_ms": round(max(0, now - (row["started_at"] or now)) * 1000)}}
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
-            conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=? WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
+            conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
 
     def notification(self, sid, mid):
         with self.db() as conn:
@@ -193,17 +225,44 @@ def assert_idle(conn, session_id, *, deleting=False):
     if deleting:
         if has_api:
             conn.execute("INSERT OR IGNORE INTO api_web_closed_sessions VALUES (?)", (session_id,))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_web_steer_receipts'").fetchone():
+                conn.execute("""DELETE FROM api_web_steer_receipts WHERE message_id IN
+                             (SELECT message_id FROM api_web_generations WHERE session_id=?)""", (session_id,))
             conn.execute("DELETE FROM api_web_generations WHERE session_id=?", (session_id,))
         for table in ('web_mcp_actions', 'web_mcp_codex_actions', 'web_mcp_chat_settings'):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                 conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
 
 
+@dataclass
+class Correction:
+    route: dict | None = None
+    directions: list[str] = field(default_factory=list)
+    pending: bool = False
+
+    def eligible(self, task):
+        return self.route is not None and task is not None and not task.done() and not self.pending and sum(map(len, self.directions)) + 800 <= MAX_TEXT
+
+    def input(self, messages):
+        instruction = "Answer the original request, applying these corrections in order:\n" + "\n".join(self.directions)
+        return [*messages, {"role": "user", "content": instruction}]
+
+
+def generation_mid(generation_id):
+    try:
+        mid = int(generation_id.removeprefix("api-gen-"))
+    except (ValueError, AttributeError):
+        raise ApiGenerationError("generation_request_invalid", 400) from None
+    if not 0 < mid < 2**53 or generation_id != f"api-gen-{mid}":
+        raise ApiGenerationError("generation_request_invalid", 400)
+    return mid
+
+
 class ApiWebRuntime:
     def __init__(self, legacy, *, usage_collector=None):
         self.legacy, self.store = legacy, Store(legacy.RELAY_DB)
         self.usage_collector = usage_collector
-        self.tasks, self.providers, self.progress = {}, {}, {}
+        self.tasks, self.providers, self.progress, self.corrections = {}, {}, {}, {}
         self.epoch = uuid.uuid4().hex
         self.closing = False
 
@@ -230,18 +289,31 @@ class ApiWebRuntime:
                           "created_at": stamp(job["created_at"]), "started_at": stamp(job["started_at"]),
                           "ended_at": stamp(job["ended_at"]), "error": job["error"],
                           "cancel_scope": "local_request", "upstream_result_unknown": bool(job["upstream_unknown"])}
+            correction = self.corrections.get(mid)
+            if job["status"] == "running" and correction:
+                generation["can_steer"] = correction.eligible(self.providers.get(mid))
+                generation["steer_revision"] = len(correction.directions)
             if job["started_at"]:
                 generation["elapsed_ms"] = round(max(0, (job["ended_at"] or time.time()) - job["started_at"]) * 1000)
             if not terminal: snapshot = self.progress.get(mid)
         return {"ok": True, "contract_version": 1, "provider": "api", "api_session": sid, "generation": generation, "snapshot": snapshot}
 
-    async def stop(self, sid, generation_id):
-        try:
-            mid = int(generation_id.removeprefix("api-gen-"))
-        except (ValueError, AttributeError):
-            raise ApiGenerationError("generation_request_invalid", 400) from None
-        if mid <= 0 or generation_id != f"api-gen-{mid}":
+    async def steer(self, sid, generation_id, request_id, text, *, revision=None, check_only=False):
+        if type(revision) is not int or revision < 0:
             raise ApiGenerationError("generation_request_invalid", 400)
+        mid = generation_mid(generation_id)
+        correction = self.corrections.get(mid)
+        task = self.providers.get(mid)
+        ready = bool(not self.closing and correction and correction.eligible(task))
+        if self.store.accept_steer(sid, mid, request_id, text, revision, ready=ready, check_only=check_only):
+            correction.directions.append(text)
+            correction.pending = True
+            task.cancel()
+        return {"ok": True, "api_session": sid, "generation_id": generation_id, "request_id": request_id,
+                "state": "acknowledged", "revision": revision}
+
+    async def stop(self, sid, generation_id):
+        mid = generation_mid(generation_id)
         changed = self.store.stop(sid, mid)
         if changed:
             task = self.providers.get(mid)
@@ -269,15 +341,25 @@ class ApiWebRuntime:
     async def _run(self, sid, mid, text):
         gid = f"api-gen-{mid}"
         partial = ''
-        async def sink(chunk):
-            nonlocal partial
-            partial = (partial + chunk)[:MAX_TEXT]
+        correction = self.corrections[mid] = Correction()
+
+        async def publish(chunk):
             previous = self.progress.get(mid)
             self.progress[mid] = {"type": "reply_snapshot", "provider": "api", "api_session": sid,
                 "generation_id": gid, "stream_id": gid, "canonical_message_id": mid, "epoch": self.epoch,
                 "revision": (previous["revision"] if previous else 0) + 1, "text": partial,
                 "ts": previous["ts"] if previous else stamp(time.time())}
             await self.legacy.relay_out({**self.progress[mid], "type": "reply_delta", "snapshot": True, "delta": chunk})
+
+        async def sink(chunk):
+            nonlocal partial
+            partial = (partial + chunk)[:MAX_TEXT]
+            await publish(chunk)
+
+        def on_plain_route(route):
+            correction.route = dict(route)
+            self.store.route(mid, route.get("model"))
+
         try:
             # Stop can arrive after admission but before the worker has started.
             job = self.store.get(sid, mid)
@@ -287,21 +369,38 @@ class ApiWebRuntime:
             messages = input_messages(self.legacy, sid, mid, text)
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope
-            with capture_scope(self.usage_collector, sid, gid):
-                task = asyncio.create_task(generate(self.legacy, sid, mid, messages, sink,
-                    lambda route: self.store.route(mid, route.get('model'))))
-            self.providers[mid] = task
-            try:
-                out = await task
-            except asyncio.CancelledError:
-                self.store.finish(sid, mid, status="failed" if self.closing else "interrupted", text=partial,
-                                  error="api_process_restarted" if self.closing else None, unknown=True)
-            else:
-                success = out.get("outcome") == "success"
-                api = {"runtime": "api_loop", "model": out.get("model"), "usage": out.get("usage") or {}, "fallback_from": out.get("tried") or [], "session": sid, "usage_complete": out.get("usage_complete", True)}
-                self.store.finish(sid, mid, status="completed" if success else "failed",
-                    text=(out.get("text") or '') if success else partial, api=api,
-                    error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"), unknown=out.get("outcome") == "dispatch_uncertain")
+            while True:
+                with capture_scope(self.usage_collector, sid, gid):
+                    if correction.directions:
+                        provider = self.legacy.run_model(correction.input(messages), stream_id=gid,
+                            session_id=sid, emit_stream=True, progress_sink=sink, allow_fallback=False,
+                            selected_route=correction.route)
+                    else:
+                        provider = generate(self.legacy, sid, mid, messages, sink,
+                            lambda route: self.store.route(mid, route.get("model")), on_plain_route=on_plain_route)
+                    task = asyncio.create_task(provider)
+                self.providers[mid] = task
+                try:
+                    out = await task
+                except asyncio.CancelledError:
+                    if correction.pending and not self.closing and self.store.get(sid, mid)["status"] == "running":
+                        partial = ""
+                        await publish("")
+                        if not self.closing and self.store.get(sid, mid)["status"] == "running":
+                            correction.pending = False
+                            continue
+                    self.store.finish(sid, mid, status="failed" if self.closing else "interrupted", text=partial,
+                                      error="api_process_restarted" if self.closing else None, unknown=True)
+                else:
+                    success = out.get("outcome") == "success"
+                    api = {"runtime": "api_loop", "model": out.get("model"), "usage": out.get("usage") or {},
+                           "fallback_from": out.get("tried") or [], "session": sid,
+                           "usage_complete": not correction.directions and out.get("usage_complete", True)}
+                    self.store.finish(sid, mid, status="completed" if success else "failed",
+                        text=(out.get("text") or '') if success else partial, api=api,
+                        error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
+                        unknown=out.get("outcome") == "dispatch_uncertain")
+                break
             job = self.store.get(sid, mid)
             if job and job["reply_id"]:
                 # Persistence is authoritative. Failed/lost fan-out is repaired by history GET, never inference.
@@ -311,5 +410,5 @@ class ApiWebRuntime:
         finally:
             from .web_mcp_chat import Store as McpStore
             McpStore(self.legacy.RELAY_DB).end(sid, mid)
-            self.providers.pop(mid, None); self.progress.pop(mid, None)
+            self.providers.pop(mid, None); self.progress.pop(mid, None); self.corrections.pop(mid, None)
 

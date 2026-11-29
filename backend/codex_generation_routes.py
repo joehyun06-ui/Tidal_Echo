@@ -20,12 +20,15 @@ def error_response(error):
 STEER_ERRORS = frozenset({
     "generation_disabled", "generation_not_found", "generation_not_steerable",
     "generation_provider_mismatch", "generation_request_invalid", "generation_steer_conflict",
-    "generation_steer_limit", "generation_steer_uncertain",
+    "generation_steer_limit", "generation_steer_uncertain", "generation_steer_not_received",
 })
 
 
 def steer_fields(body):
-    if (not isinstance(body, dict) or set(body) != {"generation_id", "request_id", "text"}
+    if (not isinstance(body, dict) or set(body) - {"generation_id", "request_id", "text", "revision", "check_only"}
+            or not {"generation_id", "request_id", "text"} <= set(body)
+            or ("revision" in body and (type(body["revision"]) is not int or not 0 <= body["revision"] < 2**53))
+            or ("check_only" in body and (body["check_only"] is not True or "revision" not in body))
             or not safe_id(body["generation_id"]) or not isinstance(body["request_id"], str)
             or len(body["request_id"]) != 36 or not isinstance(body["text"], str)
             or len(body["text"]) > 800):
@@ -91,10 +94,13 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
         try:
             body = await read_steer_body(request)
             controls = check(session_id)
-            if controls is not runtime.controls:
+            if controls is runtime.controls:
+                if "revision" in body:
+                    raise GenerationControlError("generation_request_invalid", 400)
+            elif not hasattr(controls, "steer"):
                 raise GenerationControlError("generation_provider_mismatch")
             return await controls.steer(session_id, **body)
-        except GenerationControlError as error:
+        except (GenerationControlError, ApiGenerationError) as error:
             return error_response(error)
         except Exception:
             return error_response(GenerationControlError("generation_unavailable", 503))
@@ -203,7 +209,8 @@ def install_relay(relay):
             if (not isinstance(payload, dict) or payload.get("ok") is not True
                     or payload.get("api_session") != session_id
                     or payload.get("state") != "acknowledged"
-                    or any(payload.get(key) != body[key] for key in ("generation_id", "request_id"))):
+                    or any(payload.get(key) != body[key] for key in ("generation_id", "request_id"))
+                    or payload.get("revision") != body.get("revision")):
                 raise GenerationControlError("generation_steer_uncertain", 502)
             return payload
         except GenerationControlError as error:

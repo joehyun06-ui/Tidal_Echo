@@ -983,11 +983,11 @@ async def _complete_provider(
 async def run_model(messages: list[dict[str, str]], *, stream_id: str = "", session_id: str = "",
                     emit_stream: bool = False, allow_fallback: bool = True,
                     temperature: float | None = None, max_tokens: int | None = None,
-                    progress_sink=None, on_route=None, rewrite: bool = False) -> dict[str, Any]:
+                    progress_sink=None, on_route=None, rewrite: bool = False, selected_route=None) -> dict[str, Any]:
     tried: list[str] = []
 
     async def execute() -> dict[str, Any]:
-        for route in main_chain():
+        for route in (selected_route,) if selected_route is not None else main_chain():
             tried.append(str(route.get("model") or ""))
             try:
                 if on_route is not None:
