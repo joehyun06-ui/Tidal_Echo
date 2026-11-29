@@ -6,11 +6,12 @@ import hashlib
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .session_lifecycle import digest, encode, noop
+from .session_lifecycle_coordination import repository_transaction
 from .session_lifecycle_codec import (
     MAX_PAYLOAD, MAX_REFS, Checkpoint, StorageError, check, decode_checkpoint,
     encode_checkpoint, fields, integer, sha256, strictly_load, string,
@@ -346,15 +347,24 @@ class SQLiteLifecycleRepository:
     runtime_dispatch_supported = False
     real_g3_verified = False
 
-    def __init__(self, connect, authority, *, enabled=False):
+    def __init__(self, connect, authority, *, enabled=False, config_gate=None):
+        if config_gate is not None:
+            from .session_lifecycle_config_writer import ConfigWriter
+            check(type(config_gate) is ConfigWriter and config_gate.path == authority.path,
+                  'repository config gate authority mismatch')
         self.connect = connect
         self.authority = authority
         self.enabled = enabled
+        self.config_gate = config_gate
+
+    def _guard(self):
+        check(self.enabled is True, 'lifecycle repository disabled')
+        return (self.config_gate.lifecycle_guard() if self.config_gate is not None else nullcontext())
 
     @contextmanager
     def _tx(self, *, write):
-        check(self.enabled is True, 'lifecycle repository disabled')
-        with closing(self.connect()) as conn:
+        with (self._guard(), repository_transaction(reject_nested=self.config_gate is not None),
+              closing(self.connect()) as conn):
             check(not conn.in_transaction, 'lifecycle requires a fresh connection')
             databases = conn.execute('PRAGMA database_list').fetchall()
             check(len(databases) == 1 and databases[0][1] == 'main' and databases[0][2],
@@ -452,7 +462,10 @@ class SQLiteLifecycleRepository:
 
     def save(self, checkpoint, binding, *, expected_revision, request_id, request_digest, fault=noop):
         """Commit a checkpoint and its repository receipt, without dispatch or retry."""
-        check(self.enabled is True, 'lifecycle repository disabled')
+        with self._guard():
+            return self._save(checkpoint, binding, expected_revision, request_id, request_digest, fault)
+
+    def _save(self, checkpoint, binding, expected_revision, request_id, request_digest, fault):
         integer(expected_revision)
         string(request_id)
         sha256(request_digest)
