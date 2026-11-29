@@ -11,10 +11,11 @@ from backend.codex_app_server_shared_transport import _bundled_codex_path
 
 
 class NativeSteerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_steer_checks_current_native_turn(self):
+    async def test_corrected_input_reaches_provider_and_requires_the_current_turn(self):
         observed = asyncio.get_running_loop().create_future()
 
         release = asyncio.Event()
+        corrected = asyncio.get_running_loop().create_future()
 
         async def provider(reader, writer):
             try:
@@ -23,9 +24,18 @@ class NativeSteerTests(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(await reader.readexactly(int(fields[b"content-length"])))
                 if not observed.done():
                     observed.set_result(body["input"])
+                elif not corrected.done():
+                    corrected.set_result(body["input"])
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
                 await writer.drain()
                 await release.wait()
+                item = {"id":"answer-1","type":"message","role":"assistant","status":"completed",
+                        "content":[{"type":"output_text","text":"一段回答"}]}
+                events = [{"type":"response.output_item.done","item":item},
+                          {"type":"response.completed","response":{"id":"response-1","status":"completed"}}]
+                for event in events:
+                    writer.write(("data: " + json.dumps(event) + "\n\n").encode())
+                await writer.drain()
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -82,6 +92,11 @@ class NativeSteerTests(unittest.IsolatedAsyncioTestCase):
                                "input": [{"type": "text", "text": "先说结论"}]}
                     self.assertIsInstance(await rpc("turn/steer", {**command,"expectedTurnId":"other-turn"}, error=True), dict)
                     self.assertEqual(await rpc("turn/steer", command), {"turnId": turn_id})
+                    release.set()
+                    inputs = await asyncio.wait_for(corrected, timeout=8)
+                    user_texts = [part.get("text") for item in inputs if item.get("role") == "user"
+                                  for part in item.get("content", [])]
+                    self.assertEqual(user_texts.count("先说结论"), 1)
             finally:
                 with suppress(ProcessLookupError):
                     proc.kill()
