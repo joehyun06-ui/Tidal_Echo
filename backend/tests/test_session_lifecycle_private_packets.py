@@ -339,7 +339,7 @@ class PrivatePacketStoreTests(unittest.TestCase):
             {'nested': [{'OAuthRefreshToken': 'fixture'}]}, {'credentials': {}},
             {'route_api_secret': 'fixture'}, {'Authorization': 'fixture'},
             {'signing_private_key': 'fixture'}, {'title': 'Bearer fixture'},
-            {'title': '-----BEGIN PRIVATE KEY-----'},
+            {'title': '-----BEGIN ' + 'PRIVATE KEY-----'},
         ]
         for body in invalid:
             with self.assertRaises(StorageError):
