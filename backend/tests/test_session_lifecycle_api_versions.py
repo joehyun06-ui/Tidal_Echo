@@ -175,6 +175,10 @@ class ApiVersionCreationTests(unittest.TestCase):
             result = select_version(fixture_authority(self.config, self.db),
                                     selection_plan(self.db, ROOT, self.bindings, self.lock))
             self.assertEqual((result.root, result.resulting_selection), (ROOT, ROOT))
+            result = select_version(fixture_authority(self.config, self.db), selection_plan(
+                self.db, TARGET, self.bindings, self.lock, request_id='select-new-alternative',
+            ))
+            self.assertEqual((result.root, result.resulting_selection), (ROOT, TARGET))
 
     def test_edit_copies_preceding_rows_and_preserves_absent_selection(self):
         planned = self.plan(allocation(message_id=3, mode='edit', select=False))
