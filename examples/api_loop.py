@@ -249,7 +249,21 @@ def active_session_id() -> str:
     return rows[-1]["id"] if rows else ""
 
 
-def save_sessions(rows: list[dict[str, Any]], active: str | None = None) -> dict[str, Any]:
+def read_session_metadata_snapshot(**dependencies):
+    from backend.session_lifecycle_session_snapshot import read_session_metadata_snapshot as read_snapshot
+
+    return read_snapshot(LOOP_CONFIG, scope='api-sessions', **dependencies)
+
+
+def save_sessions(rows: list[dict[str, Any]], active: str | None = None, *, snapshot=None,
+                  command=None, bindings=None, metadata_guard=None, recover=False, native_path=None):
+    if recover is not False or any(value is not None for value in
+                                   (snapshot, command, bindings, metadata_guard, native_path)):
+        from backend.session_lifecycle_session_bulk import save_session_metadata
+
+        return save_session_metadata(LOOP_CONFIG, rows, active, scope='api-sessions', snapshot=snapshot,
+                                     command=command, bindings=bindings, metadata_guard=metadata_guard,
+                                     recover=recover, native_path=native_path)
     cfg = load_config()
     cfg["sessions"] = rows
     if active is not None:

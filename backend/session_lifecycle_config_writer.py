@@ -199,6 +199,24 @@ class ConfigWriter:
         check(snapshot[0] == head.identity, 'config authority changed outside the gate')
         return snapshot[1:] if retain_bytes else snapshot[1]
 
+    def read_clean(self, authorize, inspect):
+        """Observe an installed fixture with a read-only journal connection."""
+        from .session_lifecycle_runtime_store_observation import _store
+
+        with self.gate.hold() as lock:
+            authorize()
+            try:
+                private_file(self.metadata.lstat())
+            except OSError as exc:
+                raise StorageError('config journal unavailable') from exc
+            with _store(self.metadata) as conn:
+                check(conn is not None, 'config journal unavailable')
+                conn.row_factory = None
+                head = self._head(conn, lock)
+                result = inspect(head, self._clean(conn, head))
+                check(self._live()[0] == head.identity, 'config authority changed during snapshot')
+                return result
+
     def observe(self):
         with self.lifecycle_guard() as head:
             return head
@@ -277,8 +295,8 @@ class ConfigWriter:
                and request.attestation is not None and callable(proof.verify) and callable(proof.encode)
                and callable(proof.seal)),
               'write attestation requires its precondition')
-        if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1'):
-            check(proof is not None, 'model action requires a committed proof contract')
+        if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1', 'session.metadata.save.v1'):
+            check(proof is not None, 'config action requires a committed proof contract')
         with self.gate.hold() as lock:
             if bound:
                 authorization()
