@@ -51,6 +51,23 @@ def _merge(config, changes, active):
     return result
 
 
+def _authorize_metadata_save(snapshot, body, guard, command_digest):
+    """Authorize the exact normalized F request at preparation and execution."""
+    def require(permission, row=None):
+        require_access(guard, snapshot.scope, snapshot.principal, snapshot.auth_context,
+                       permission, row, command_digest)
+
+    require('list')
+    active = body['stored_active']
+    for row, change in zip(snapshot.rows, body['rows'], strict=True):
+        require('read', row)
+        for key in ('title', 'pinned'):
+            if key in change:
+                require(key, row)
+        if active is not None and row.id in (active, snapshot.stored_active):
+            require('active', row)
+
+
 def save_session_metadata(path, rows, active, *, scope, snapshot, command, bindings, metadata_guard,
                           recover=False, native_path=None):
     check(type(bindings) is ConfigCommandBindings and bindings.enabled is True
@@ -67,18 +84,7 @@ def save_session_metadata(path, rows, active, *, scope, snapshot, command, bindi
                     (snapshot.stored_active_present, snapshot.stored_active))
 
     def authorize_scope():
-        def require(permission, row=None):
-            require_access(metadata_guard, scope, command.principal, command.auth_context,
-                           permission, row, command.command_digest)
-
-        require('list')
-        for row, change in zip(snapshot.rows, changes, strict=True):
-            require('read', row)
-            for key in change:
-                require(key, row)
-            if active is not None and row.id in (active, snapshot.stored_active):
-                require('active', row)
-        return None
+        _authorize_metadata_save(snapshot, body, metadata_guard, command.command_digest)
 
     def verify(head, config, published, _source):
         check(head == snapshot.authority, 'stale session metadata generation or file identity')
