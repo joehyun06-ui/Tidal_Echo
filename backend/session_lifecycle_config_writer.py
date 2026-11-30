@@ -63,6 +63,7 @@ class ConfigProof:
     encode: Callable[[bytes, dict], bytes]
     verify: Callable[[Authority, dict, bool, CommittedWrite | None], None]
     seal: Callable[[str, int, tuple], str]
+    recheck_reservation: bool = False
 
 
 @dataclass(frozen=True)
@@ -295,7 +296,8 @@ class ConfigWriter:
                and request.attestation is not None and callable(proof.verify) and callable(proof.encode)
                and callable(proof.seal)),
               'write attestation requires its precondition')
-        if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1', 'session.metadata.save.v1'):
+        if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1',
+                              'session.metadata.save.v1', 'session.create.api.v1'):
             check(proof is not None, 'config action requires a committed proof contract')
         with self.gate.hold() as lock:
             if bound:
@@ -432,6 +434,9 @@ class ConfigWriter:
             rid = request.request_id
             name = self._stage_name(rid)
             fault('before_intent')
+            if proof is not None and proof.recheck_reservation:
+                authorization()
+                proof.verify(head, self._clean(conn, head), False, self._committed(conn, proof.source_id))
             with conn:
                 conn.execute("INSERT INTO gm02c_intent VALUES (?,?,'reserved',?,?,NULL,NULL)",
                              (rid, encoded, time_ns(), name))

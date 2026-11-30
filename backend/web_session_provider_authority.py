@@ -333,7 +333,15 @@ class WebSessionProviderAuthority:
         since_id: int = 0,
         activate: bool = True,
         session_id: str | None = None,
-    ) -> dict[str, Any]:
+        creation=None,
+    ):
+        if creation is not None:
+            from .session_lifecycle_api_creation import publish_api_session
+
+            return publish_api_session(self.legacy.LOOP_CONFIG, 'web-sessions', creation, title=title,
+                                       since_id=since_id, activate=activate, session_id=session_id,
+                                       history_required=self._historical_provider is not None,
+                                       relay_path=getattr(self.legacy, 'RELAY_DB', None))
         rows = self.session_rows()
         row = self.new_row(
             title=title,
@@ -345,7 +353,13 @@ class WebSessionProviderAuthority:
         self.save_sessions(rows, row["id"] if activate else None)
         return row
 
-    def publish_row(self, row: Mapping[str, object], *, activate: bool) -> dict[str, Any]:
+    def publish_row(self, row: Mapping[str, object], *, activate: bool, creation=None):
+        if creation is not None:
+            from .session_lifecycle_api_creation import publish_api_session
+
+            return publish_api_session(self.legacy.LOOP_CONFIG, 'web-sessions', creation, row=row, activate=activate,
+                                       history_required=self._historical_provider is not None,
+                                       relay_path=getattr(self.legacy, 'RELAY_DB', None))
         normalized = self.normalize_row(row)
         rows = self.session_rows()
         if (

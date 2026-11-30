@@ -276,7 +276,12 @@ def sessions_public() -> dict[str, Any]:
     return {"active_session": active_session_id(), "sessions": session_rows()}
 
 
-def create_session(title: str = "New chat", since_id: int = 0, activate: bool = True) -> dict[str, Any]:
+def create_session(title: str = "New chat", since_id: int = 0, activate: bool = True, *, creation=None):
+    if creation is not None:
+        from backend.session_lifecycle_api_creation import publish_api_session
+
+        return publish_api_session(LOOP_CONFIG, 'api-sessions', creation, title=title,
+                                   since_id=since_id, activate=activate, relay_path=RELAY_DB)
     rows = session_rows()
     sid = "api-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     row = {"id": sid, "title": title or "New chat", "since_id": int(since_id or 0), "created_at": now_iso()}
