@@ -87,13 +87,16 @@ class PlainApiDeleteTests(unittest.TestCase):
         for name in ('socket.socket.connect', 'socket.socket.connect_ex', 'socket.getaddrinfo'):
             self.enterContext(patch(name, side_effect=AssertionError('network blocked')))
 
-    def reset(self):
+    def reset(self, *, reject_redaction=False):
         for file in self.root.iterdir():
             file.unlink()
         self.path.touch(mode=0o600)
         self.path.write_text(json.dumps(self.config))
         self.db.touch(mode=0o600)
-        self.sql(RELAY_TABLE_DDL['messages'].replace('CREATE TABLE messages', 'CREATE TABLE Messages'))
+        schema = RELAY_TABLE_DDL['messages'].replace('CREATE TABLE messages', 'CREATE TABLE Messages')
+        if reject_redaction:
+            schema = schema.removesuffix(')') + ", CHECK (kind <> 'deleted'))"
+        self.sql(schema)
         self.store = Store(self.db)
         self.store.initialize()
         self.message('Fixture private text')
@@ -333,7 +336,7 @@ class PlainApiDeleteTests(unittest.TestCase):
 
     def test_failed_sql_halfway_rolls_back_closed_marker_proof_pending_and_owned_deletes(self):
         # The second message is retained, but this fixture schema refuses redaction.
-        self.sql('ALTER TABLE Messages ADD CHECK (kind <> \'deleted\')')
+        self.reset(reject_redaction=True)
         self.sql('CREATE TABLE a_ref (id INTEGER PRIMARY KEY,mid INTEGER REFERENCES Messages(id))')
         self.sql('INSERT INTO a_ref VALUES (1,1)')
         self.message('Physically removable')
