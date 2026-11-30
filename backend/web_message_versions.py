@@ -136,7 +136,10 @@ def public_state(authority, *, relay_db):
         if root in rows and (target == root or valid.get(target) == root)]}
 
 
-def select_version(authority, root_id, body, *, relay_db):
+def select_version(authority, root_id, body, *, relay_db, selection=None):
+    if selection is not None:
+        from .session_lifecycle_version_selection import select_api_version
+        return select_api_version(authority, root_id, body, relay_db, selection)
     if not isinstance(body, dict) or set(body) != {'version_id'} or not isinstance(body['version_id'], str):
         raise ForkError('invalid_version_selection', 400)
     state = public_state(authority, relay_db=relay_db)
