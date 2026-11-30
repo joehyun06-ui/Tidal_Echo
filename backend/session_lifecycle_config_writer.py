@@ -1,8 +1,8 @@
 """Recoverable JSON publication over an explicitly installed common fixture gate."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -13,7 +13,7 @@ from typing import Callable
 
 from .session_lifecycle import noop
 from .session_lifecycle_codec import StorageError, check, integer, sha256, strictly_load, string
-from .session_lifecycle_coordination import CommonConfigGate, inode, private_file
+from .session_lifecycle_coordination import CommonConfigGate, inode, private_file, repository_transaction
 
 _LIMIT = 1024 * 1024
 _VERSION = 1
@@ -64,6 +64,7 @@ class ConfigProof:
     verify: Callable[[Authority, dict, bool, CommittedWrite | None], None]
     seal: Callable[[str, int, tuple], str]
     recheck_reservation: bool = False
+    branch: object = None
 
 
 @dataclass(frozen=True)
@@ -144,13 +145,18 @@ class ConfigWriter:
     cross_store_atomic = False
     http_integrated = False
 
-    def __init__(self, gate, config):
+    def __init__(self, gate, config, *, canonical_path=None):
         check(type(gate) is CommonConfigGate, 'common config gate required')
         self.gate = gate
         self.path = Path(config).absolute()
         check(self.path.parent == gate.directory and not self.path.name.startswith('.gm02c-'),
               'config must be a separate file in the private gate directory')
-        self.metadata = gate.directory / '.gm02c-journal.sqlite'
+        self._sidecar = gate.directory / '.gm02c-journal.sqlite'
+        self._binding = gate.directory / '.gm02c-canonical-binding'
+        self.canonical = None if canonical_path is None else Path(os.path.abspath(canonical_path))
+        check(self.canonical is None or (self.canonical.parent == gate.directory and self.canonical != self.path
+              and not self.canonical.name.startswith('.gm02c-')), 'invalid canonical journal path')
+        self.metadata = self.canonical or self._sidecar
 
     def _connect(self):
         try:
@@ -159,9 +165,42 @@ class ConfigWriter:
         except (OSError, sqlite3.Error) as exc:
             raise StorageError('config journal unavailable') from exc
 
+    def _canonical_binding(self, conn, *, install=False):
+        if self.canonical is None:
+            check(not os.path.lexists(self._binding), 'config gate bound to a canonical journal')
+            return
+        check(not os.path.lexists(self._sidecar), 'sidecar journal already exists')
+        info = self.canonical.lstat()
+        private_file(info)
+        databases = conn.execute('PRAGMA database_list').fetchall()
+        check([(row[1], os.path.abspath(row[2])) for row in databases if row[1] != 'temp']
+              == [('main', str(self.canonical))], 'canonical connection path mismatch')
+        expected = _json([str(self.canonical), inode(info)]).encode()
+        if install and not os.path.lexists(self._binding):
+            with os.fdopen(os.open(self._binding, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
+                           'wb') as stream:
+                stream.write(expected)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self.gate.sync_directory()
+        try:
+            with os.fdopen(os.open(self._binding, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                private_file(os.fstat(stream.fileno()))
+                found = stream.read(len(expected) + 1)
+        except OSError as exc:
+            raise StorageError('canonical journal binding unavailable') from exc
+        check(found == expected, 'canonical journal binding mismatch')
+
+    def _journal_objects(self, conn):
+        sql = "SELECT name,sql FROM main.sqlite_schema WHERE sql IS NOT NULL"
+        if self.canonical is not None:
+            sql += " AND (name GLOB 'gm02c_*' OR tbl_name GLOB 'gm02c_*')"
+        return dict(conn.execute(sql).fetchall())
+
     def _head(self, conn, lock):
-        objects = conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL").fetchall()
-        check(dict(objects) == {'gm02c_head': _HEAD, 'gm02c_intent': _INTENT}, 'config journal schema invalid')
+        self._canonical_binding(conn)
+        objects = self._journal_objects(conn)
+        check(objects == {'gm02c_head': _HEAD, 'gm02c_intent': _INTENT}, 'config journal schema invalid')
         rows = conn.execute('SELECT * FROM gm02c_head LIMIT 2').fetchall()
         check(len(rows) == 1 and rows[0][:4] == (1, _VERSION, _json(lock), self.path.name),
               'config journal lock or authority identity mismatch')
@@ -176,6 +215,16 @@ class ConfigWriter:
     def install_fixture(self):
         self.gate.install_fixture()
         with self.gate.hold() as lock:
+            if self.canonical is not None:
+                with closing(self._connect()) as conn, conn:
+                    self._canonical_binding(conn, install=True)
+                    conn.execute('BEGIN IMMEDIATE')
+                    if self._journal_objects(conn):
+                        self._head(conn, lock)
+                    else:
+                        self._initialize(conn, lock)
+                return
+            self._canonical_binding(None)
             try:
                 fd = os.open(self.metadata, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
             except FileExistsError:
@@ -183,14 +232,17 @@ class ConfigWriter:
                     self._head(conn, lock)
                 return
             os.close(fd)
-            identity, _ = self._live()
             with closing(self._connect()) as conn, conn:
                 conn.execute('BEGIN IMMEDIATE')
-                conn.execute(_HEAD)
-                conn.execute(_INTENT)
-                conn.execute('INSERT INTO gm02c_head VALUES (1,?,?,?,?,?)',
-                             (_VERSION, _json(lock), self.path.name, 0, _json(identity)))
+                self._initialize(conn, lock)
             self.gate.sync_directory()
+
+    def _initialize(self, conn, lock):
+        identity, _ = self._live()
+        conn.execute(_HEAD)
+        conn.execute(_INTENT)
+        conn.execute('INSERT INTO gm02c_head VALUES (1,?,?,?,?,?)',
+                     (_VERSION, _json(lock), self.path.name, 0, _json(identity)))
 
     def _clean(self, conn, head, *, retain_bytes=False):
         pending = conn.execute("""SELECT 1 FROM gm02c_intent
@@ -200,7 +252,7 @@ class ConfigWriter:
         check(snapshot[0] == head.identity, 'config authority changed outside the gate')
         return snapshot[1:] if retain_bytes else snapshot[1]
 
-    def read_clean(self, authorize, inspect):
+    def read_clean(self, authorize, inspect, *, with_connection=False):
         """Observe an installed fixture with a read-only journal connection."""
         from .session_lifecycle_runtime_store_observation import _store
 
@@ -214,7 +266,8 @@ class ConfigWriter:
                 check(conn is not None, 'config journal unavailable')
                 conn.row_factory = None
                 head = self._head(conn, lock)
-                result = inspect(head, self._clean(conn, head))
+                config = self._clean(conn, head)
+                result = inspect(head, config, conn) if with_connection else inspect(head, config)
                 check(self._live()[0] == head.identity, 'config authority changed during snapshot')
                 return result
 
@@ -299,6 +352,15 @@ class ConfigWriter:
         if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1',
                               'session.metadata.save.v1', 'session.create.api.v1'):
             check(proof is not None, 'config action requires a committed proof contract')
+        if request.action == 'session.branch.api.v1':
+            from .session_lifecycle_api_fork import CanonicalBranchEffect
+
+            check(proof is not None and type(proof.branch) is CanonicalBranchEffect
+                  and self.canonical == proof.branch.path
+                  and replace(proof.branch.command.write_request(), attestation=proof.metadata) == request,
+                  'canonical branch effect binding required')
+        elif proof is not None:
+            check(proof.branch is None, 'unexpected canonical branch effect')
         with self.gate.hold() as lock:
             if bound:
                 authorization()
@@ -313,6 +375,8 @@ class ConfigWriter:
             authorization()  # Reauthorize after matching the exact journal request.
         if state == 'committed':
             if proof is not None:
+                if proof.branch is not None:
+                    proof.branch.verify(conn, current=False)
                 # An authenticated historical statement, regardless of current config identity.
                 committed = self._committed(conn, rid)
                 check(committed is not None, 'committed write proof missing')
@@ -324,14 +388,32 @@ class ConfigWriter:
             return WriteReceipt(rid, 'already_committed', integer(generation, 1))
         if state in ('rejected', 'reconcile_required'):
             return WriteReceipt(rid, state)
+        branch = proof.branch if proof is not None else None
         stage = self.gate.directory / stage_name
+        if state == 'reserved' and branch is not None and staged is None and not os.path.lexists(stage):
+            try:
+                identity, config, raw = self._live(retain_bytes=True)
+                check(head == request.expected and identity == head.identity, 'stale branch config generation or identity')
+                proof.verify(head, config, False, None)
+                branch.verify(conn)
+                data = proof.encode(raw, branch.append(config))
+                _object(data)
+                fault('before_stage')
+                identity = self._write_stage(conn, rid, stage, data, authorization)
+                self._attest_stage(conn, rid, identity, fault)
+            except OSError:
+                return WriteReceipt(rid, 'pending')
+            except StorageError:
+                return self._mark(conn, rid, 'reconcile_required')
+            row = self._row(conn, request, row[0])
+            state, stage_name, staged, generation = row[1:]
         if state == 'reserved':
             # GM-02D seals the reserved inode and output digest before writing bytes.
             # Older unattested or partial stages remain unresolved.
             try:
                 stage.lstat()
             except FileNotFoundError:
-                return self._mark(conn, rid, 'rejected')
+                return self._mark(conn, rid, 'reconcile_required' if branch is not None else 'rejected')
             if authorization is None or staged is None or head != request.expected:
                 return self._mark(conn, rid, 'reconcile_required')
             try:
@@ -365,29 +447,44 @@ class ConfigWriter:
                       'publish precondition changed')
                 if proof is not None:
                     proof.verify(head, latest, False, self._committed(conn, proof.source_id))
+                if branch is not None:
+                    branch.verify(conn)
+                    check(self._live()[0] == latest_identity and _read(stage)[0] == expected_stage,
+                          'branch publication precondition changed')
                 os.replace(stage, self.path)
                 fault('after_publish')
             self.gate.sync_directory()
             published, _ = self._live()
             check(published[:4] == expected_stage[:4] and published[-1] == expected_stage[-1],
                   'publication identity mismatch')
-        except (OSError, StorageError):
+        except OSError:
+            if branch is not None:
+                return WriteReceipt(rid, 'pending')
+            return self._mark(conn, rid, 'reconcile_required')
+        except StorageError:
             return self._mark(conn, rid, 'reconcile_required')
 
         fault('before_finalize')
-        if authorization is not None:
-            authorization()
-        try:
-            latest_identity, latest = self._live()
-            check(latest_identity == published, 'publication changed before finalization')
+        transaction = repository_transaction(reject_nested=True) if branch is not None else nullcontext()
+        with transaction, conn:
+            if branch is not None:
+                conn.execute('BEGIN IMMEDIATE')
+            if authorization is not None:
+                authorization()
+            try:
+                latest_identity, latest = self._live()
+                check(latest_identity == published, 'publication changed before finalization')
+                if proof is not None:
+                    proof.verify(head, latest, True, self._committed(conn, proof.source_id))
+                if branch is not None:
+                    branch.verify(conn)
+                    check(self._live()[0] == latest_identity, 'branch config changed during finalization')
+            except StorageError:
+                conn.execute("UPDATE gm02c_intent SET state='reconcile_required' WHERE request_id=?", (rid,))
+                return WriteReceipt(rid, 'reconcile_required')
+            generation = integer(head.generation + 1)
             if proof is not None:
-                proof.verify(head, latest, True, self._committed(conn, proof.source_id))
-        except StorageError:
-            return self._mark(conn, rid, 'reconcile_required')
-        generation = integer(head.generation + 1)
-        if proof is not None:
-            evidence = _json({'identity': published, 'seal': sha256(proof.seal(row[0], generation, published))})
-        with conn:
+                evidence = _json({'identity': published, 'seal': sha256(proof.seal(row[0], generation, published))})
             conn.execute('UPDATE gm02c_head SET generation=?,identity=? WHERE singleton=1',
                          (generation, _json(published)))
             conn.execute("UPDATE gm02c_intent SET state='committed',committed_generation=? WHERE request_id=?",
@@ -418,6 +515,8 @@ class ConfigWriter:
             if row:
                 return self._finish(conn, request, row, head, fault, authorization=authorization,
                                     validate=validate, proof=proof)
+            if proof is not None and proof.branch is not None:
+                return self._write_branch(conn, lock, request, encoded, authorization, validate, proof, fault)
             check(request.expected == head, 'stale config generation or identity')
             if proof is None:
                 current = self._clean(conn, head)
@@ -445,28 +544,53 @@ class ConfigWriter:
                 data = (planned if proof is not None else
                         _json(replacement if validate is not None else transform(current)).encode('utf-8'))
                 _object(data)
-                output_digest = hashlib.sha256(data).hexdigest()
-                stage = self.gate.directory / name
-                with os.fdopen(os.open(stage, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'wb') as handle:
-                    if authorization is not None:
-                        reservation = _json({'inode': inode(os.fstat(handle.fileno())),
-                                             'output_digest': output_digest})
-                        with conn:
-                            conn.execute('UPDATE gm02c_intent SET stage_identity=? WHERE request_id=?',
-                                         (reservation, rid))
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                self.gate.sync_directory()
-                identity, _ = _read(stage)
-                check(identity[-1] == output_digest, 'stage changed during creation')
+                identity = self._write_stage(conn, rid, self.gate.directory / name, data, authorization)
             except (OSError, StorageError, ValueError, TypeError) as exc:
                 self._mark(conn, rid, 'reconcile_required')
                 raise StorageError('config stage unavailable') from exc
-            fault('after_stage')
-            with conn:
-                conn.execute("UPDATE gm02c_intent SET state='staged',stage_identity=? WHERE request_id=?",
-                             (_json(identity), rid))
-            fault('after_intent')
+            self._attest_stage(conn, rid, identity, fault)
             return self._finish(conn, request, self._row(conn, request, encoded), head, fault,
                                 recovering=False, authorization=authorization, validate=validate, proof=proof)
+
+    def _write_stage(self, conn, rid, stage, data, authorization):
+        output_digest = hashlib.sha256(data).hexdigest()
+        with os.fdopen(os.open(stage, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'wb') as handle:
+            if authorization is not None:
+                reservation = _json({'inode': inode(os.fstat(handle.fileno())), 'output_digest': output_digest})
+                with conn:
+                    conn.execute('UPDATE gm02c_intent SET stage_identity=? WHERE request_id=?', (reservation, rid))
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self.gate.sync_directory()
+        identity, _ = _read(stage)
+        check(identity[-1] == output_digest, 'stage changed during creation')
+        return identity
+
+    @staticmethod
+    def _attest_stage(conn, rid, identity, fault):
+        fault('after_stage')
+        with conn:
+            conn.execute("UPDATE gm02c_intent SET state='staged',stage_identity=? WHERE request_id=?",
+                         (_json(identity), rid))
+        fault('after_intent')
+
+    def _write_branch(self, conn, lock, request, encoded, authorization, validate, proof, fault):
+        # One commit reserves the publication and writes the canonical copy and its receipt.
+        with repository_transaction(reject_nested=True), conn:
+            conn.execute('BEGIN IMMEDIATE')
+            head = self._head(conn, lock)
+            authorization()
+            check(head == request.expected, 'stale config generation or identity')
+            current, raw = self._clean(conn, head, retain_bytes=True)
+            proof.verify(head, current, False, None)
+            _object(proof.encode(raw, proof.branch.append(current)))
+            proof.branch.apply(conn)
+            authorization()
+            check(self._live()[0] == head.identity, 'config authority changed during canonical copy')
+            conn.execute("INSERT INTO gm02c_intent VALUES (?,?,'reserved',?,?,NULL,NULL)",
+                         (request.request_id, encoded, time_ns(), self._stage_name(request.request_id)))
+            fault('before_canonical_commit')
+        fault('after_canonical_commit')
+        return self._finish(conn, request, self._row(conn, request, encoded), head, fault,
+                            recovering=False, authorization=authorization, validate=validate, proof=proof)
