@@ -341,6 +341,7 @@ class ConfigWriter:
 
     @contextmanager
     def _command_connection(self, request, authorization, validate, proof):
+        check(request.action != 'version.selection.api.v1', 'version selection requires SQL-only coordination')
         bound = request.command_digest is not None
         check((bound and callable(authorization) and callable(validate)) or
               (not bound and authorization is None and validate is None), 'command authorization required')
@@ -501,6 +502,47 @@ class ConfigWriter:
         recovery = ('resumed' if on_disk is not None else 'finalized_published') if recovering else None
         committed = self._committed(conn, rid) if proof is not None else None
         return WriteReceipt(rid, 'committed', generation, recovery, committed)
+
+    def mutate_canonical(self, effect, *, fault=noop):
+        """Commit a reviewed SQL-only effect and its receipt without a JSON publication."""
+        from .session_lifecycle_version_selection import CanonicalSelectionEffect
+
+        check(type(effect) is CanonicalSelectionEffect and effect.path == self.canonical
+              and effect.bindings.writer is self and effect.selection.session_lock._is_owned(),
+              'canonical selection binding and session lock required')
+        request = effect.checked_request()
+        encoded = _request_bytes(request)
+        effect.authorize()
+        with self.gate.hold() as lock:
+            effect.authorize()
+            with closing(self._connect()) as conn, repository_transaction(reject_nested=True), conn:
+                conn.execute('BEGIN IMMEDIATE')
+                head = self._head(conn, lock)
+                effect.authorize()
+                row = self._row(conn, request, encoded)
+                if row is not None:
+                    check(row[1] == 'committed' and type(row[4]) is int, 'invalid SQL-only receipt')
+                    generation = row[4]
+                    check(generation == effect.committed_generation and
+                          row[3] == effect.receipt_seal(encoded, generation), 'invalid SQL-only receipt seal')
+                    return WriteReceipt(request.request_id, 'already_committed', generation, recovery='historical')
+                if effect.recover:
+                    return WriteReceipt(request.request_id, 'absent')
+                check(head == request.expected, 'stale config generation or identity')
+                effect.apply(conn, head, self._clean(conn, head))
+                generation = effect.committed_generation
+                if generation != head.generation:
+                    conn.execute('UPDATE gm02c_head SET generation=? WHERE singleton=1', (generation,))
+                fault('after_selection_before_receipt')
+                seal = effect.receipt_seal(encoded, generation)
+                conn.execute("INSERT INTO gm02c_intent VALUES (?,?,'committed',?,?,?,?)",
+                             (request.request_id, encoded, time_ns(), self._stage_name(request.request_id),
+                              seal, generation))
+                fault('before_canonical_commit')
+                effect.authorize()
+                check(self._live()[0] == head.identity, 'config authority changed during canonical selection')
+            fault('after_canonical_commit')
+        return WriteReceipt(request.request_id, 'committed', generation)
 
     def recover(self, request, *, fault=noop, authorization=None, validate=None, proof=None):
         encoded = _request_bytes(request)

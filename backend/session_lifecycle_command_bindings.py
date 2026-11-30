@@ -40,6 +40,14 @@ class ConfigCommandBindings:
         raw = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
         return hmac.digest(self._identity_key, b'gm02d-fallback-v1\0' + raw, 'sha256').hex()
 
+    def authorize(self, command):
+        check(self.enabled is True and type(command) is ConfigMutationCommand, 'config command binding disabled')
+        expected = AuthorizationDecision(command.principal, command.action, command.target, command.provider,
+                                         command.command_digest, command.auth_context)
+        found = self.guard(command)
+        if type(found) is not AuthorizationDecision or found != expected:
+            raise ConfigAuthorizationError('config command authorization denied')
+
     def run(self, command, *, action, target, provider, body, policy, path, transform, validate,
             context, recover=False, proof=None):
         check(self.enabled is True and type(command) is ConfigMutationCommand, 'config command binding disabled')
@@ -48,20 +56,12 @@ class ConfigCommandBindings:
               and (provider is None or command.provider == provider), 'config command scope mismatch')
         check(canonical_parameters(body) == command.parameters, 'config command parameters mismatch')
         check_lock_order()
-        expected = AuthorizationDecision(command.principal, action, target, command.provider,
-                                         command.command_digest, command.auth_context)
-
-        def authorize():
-            found = self.guard(command)
-            if type(found) is not AuthorizationDecision or found != expected:
-                raise ConfigAuthorizationError('config command authorization denied')
-
-        authorize()
+        self.authorize(command)
         locked_context = None
 
         def verify_locked():
             nonlocal locked_context
-            authorize()
+            self.authorize(command)
             locked_context = context()
             if not hmac.compare_digest(self.context_digest(locked_context), command.fallback_digest):
                 raise ConfigAuthorizationError('config fallback identity changed')
