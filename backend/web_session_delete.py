@@ -420,7 +420,12 @@ def _append_tombstone(
     cfg[web_session_provider_authority.DELETED_SESSIONS_KEY] = tombstones
 
 
-def delete_conversation(authority,session_id,*,relay_db,upload_dir,codex_store,usage_ledger=None):
+def delete_conversation(authority,session_id,*,relay_db,upload_dir,codex_store,usage_ledger=None,deletion=None):
+    if deletion is not None:
+        from .session_lifecycle_api_delete import publish_api_deletion
+
+        return publish_api_deletion(authority, session_id, relay_db, deletion, upload_dir=upload_dir,
+                                    codex_store=codex_store, usage_ledger=usage_ledger)
     result=_delete_conversation(authority,session_id,relay_db=relay_db,upload_dir=upload_dir,codex_store=codex_store)
     if usage_ledger is not None:
         detail=result['deleted']

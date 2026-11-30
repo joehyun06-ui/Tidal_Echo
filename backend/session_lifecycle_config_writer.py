@@ -64,7 +64,7 @@ class ConfigProof:
     verify: Callable[[Authority, dict, bool, CommittedWrite | None], None]
     seal: Callable[[str, int, tuple], str]
     recheck_reservation: bool = False
-    branch: object = None
+    effect: object = None
 
 
 @dataclass(frozen=True)
@@ -352,19 +352,25 @@ class ConfigWriter:
         if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1',
                               'session.metadata.save.v1', 'session.create.api.v1'):
             check(proof is not None, 'config action requires a committed proof contract')
-        if request.action == 'session.branch.api.v1':
-            from .session_lifecycle_api_fork import CanonicalBranchEffect
+        if request.action in ('session.branch.api.v1', 'session.delete.api.v1'):
+            if request.action == 'session.branch.api.v1':
+                from .session_lifecycle_api_fork import CanonicalBranchEffect as expected_effect
+            else:
+                from .session_lifecycle_api_delete import CanonicalDeleteEffect as expected_effect
 
-            check(proof is not None and type(proof.branch) is CanonicalBranchEffect
-                  and self.canonical == proof.branch.path
-                  and replace(proof.branch.command.write_request(), attestation=proof.metadata) == request,
-                  'canonical branch effect binding required')
+            check(proof is not None and type(proof.effect) is expected_effect
+                  and self.canonical == proof.effect.path
+                  and replace(proof.effect.command.write_request(), attestation=proof.metadata) == request,
+                  'canonical effect binding required')
         elif proof is not None:
-            check(proof.branch is None, 'unexpected canonical branch effect')
+            check(proof.effect is None, 'unexpected canonical effect')
         with self.gate.hold() as lock:
             if bound:
                 authorization()
             with closing(self._connect()) as conn:
+                if request.action == 'session.delete.api.v1':
+                    conn.execute('PRAGMA foreign_keys=ON')
+                    check(conn.execute('PRAGMA foreign_keys').fetchone() == (1,), 'foreign keys required')
                 yield lock, conn
 
     def _finish(self, conn, request, row, head, fault, *, recovering=True,
@@ -375,8 +381,8 @@ class ConfigWriter:
             authorization()  # Reauthorize after matching the exact journal request.
         if state == 'committed':
             if proof is not None:
-                if proof.branch is not None:
-                    proof.branch.verify(conn, current=False)
+                if proof.effect is not None:
+                    proof.effect.verify(conn, current=False)
                 # An authenticated historical statement, regardless of current config identity.
                 committed = self._committed(conn, rid)
                 check(committed is not None, 'committed write proof missing')
@@ -388,15 +394,15 @@ class ConfigWriter:
             return WriteReceipt(rid, 'already_committed', integer(generation, 1))
         if state in ('rejected', 'reconcile_required'):
             return WriteReceipt(rid, state)
-        branch = proof.branch if proof is not None else None
+        effect = proof.effect if proof is not None else None
         stage = self.gate.directory / stage_name
-        if state == 'reserved' and branch is not None and staged is None and not os.path.lexists(stage):
+        if state == 'reserved' and effect is not None and staged is None and not os.path.lexists(stage):
             try:
                 identity, config, raw = self._live(retain_bytes=True)
-                check(head == request.expected and identity == head.identity, 'stale branch config generation or identity')
+                check(head == request.expected and identity == head.identity, 'stale canonical effect config generation or identity')
                 proof.verify(head, config, False, None)
-                branch.verify(conn)
-                data = proof.encode(raw, branch.append(config))
+                effect.verify(conn)
+                data = proof.encode(raw, effect.publish_config(config))
                 _object(data)
                 fault('before_stage')
                 identity = self._write_stage(conn, rid, stage, data, authorization)
@@ -413,7 +419,7 @@ class ConfigWriter:
             try:
                 stage.lstat()
             except FileNotFoundError:
-                return self._mark(conn, rid, 'reconcile_required' if branch is not None else 'rejected')
+                return self._mark(conn, rid, 'reconcile_required' if effect is not None else 'rejected')
             if authorization is None or staged is None or head != request.expected:
                 return self._mark(conn, rid, 'reconcile_required')
             try:
@@ -447,10 +453,10 @@ class ConfigWriter:
                       'publish precondition changed')
                 if proof is not None:
                     proof.verify(head, latest, False, self._committed(conn, proof.source_id))
-                if branch is not None:
-                    branch.verify(conn)
+                if effect is not None:
+                    effect.verify(conn)
                     check(self._live()[0] == latest_identity and _read(stage)[0] == expected_stage,
-                          'branch publication precondition changed')
+                          'canonical effect publication precondition changed')
                 os.replace(stage, self.path)
                 fault('after_publish')
             self.gate.sync_directory()
@@ -458,16 +464,16 @@ class ConfigWriter:
             check(published[:4] == expected_stage[:4] and published[-1] == expected_stage[-1],
                   'publication identity mismatch')
         except OSError:
-            if branch is not None:
+            if effect is not None:
                 return WriteReceipt(rid, 'pending')
             return self._mark(conn, rid, 'reconcile_required')
         except StorageError:
             return self._mark(conn, rid, 'reconcile_required')
 
         fault('before_finalize')
-        transaction = repository_transaction(reject_nested=True) if branch is not None else nullcontext()
+        transaction = repository_transaction(reject_nested=True) if effect is not None else nullcontext()
         with transaction, conn:
-            if branch is not None:
+            if effect is not None:
                 conn.execute('BEGIN IMMEDIATE')
             if authorization is not None:
                 authorization()
@@ -476,9 +482,9 @@ class ConfigWriter:
                 check(latest_identity == published, 'publication changed before finalization')
                 if proof is not None:
                     proof.verify(head, latest, True, self._committed(conn, proof.source_id))
-                if branch is not None:
-                    branch.verify(conn)
-                    check(self._live()[0] == latest_identity, 'branch config changed during finalization')
+                if effect is not None:
+                    effect.verify(conn)
+                    check(self._live()[0] == latest_identity, 'canonical effect config changed during finalization')
             except StorageError:
                 conn.execute("UPDATE gm02c_intent SET state='reconcile_required' WHERE request_id=?", (rid,))
                 return WriteReceipt(rid, 'reconcile_required')
@@ -515,8 +521,8 @@ class ConfigWriter:
             if row:
                 return self._finish(conn, request, row, head, fault, authorization=authorization,
                                     validate=validate, proof=proof)
-            if proof is not None and proof.branch is not None:
-                return self._write_branch(conn, lock, request, encoded, authorization, validate, proof, fault)
+            if proof is not None and proof.effect is not None:
+                return self._write_canonical_effect(conn, lock, request, encoded, authorization, validate, proof, fault)
             check(request.expected == head, 'stale config generation or identity')
             if proof is None:
                 current = self._clean(conn, head)
@@ -575,8 +581,8 @@ class ConfigWriter:
                          (_json(identity), rid))
         fault('after_intent')
 
-    def _write_branch(self, conn, lock, request, encoded, authorization, validate, proof, fault):
-        # One commit reserves the publication and writes the canonical copy and its receipt.
+    def _write_canonical_effect(self, conn, lock, request, encoded, authorization, validate, proof, fault):
+        # One commit reserves the publication and applies the canonical operation and writes its receipt.
         with repository_transaction(reject_nested=True), conn:
             conn.execute('BEGIN IMMEDIATE')
             head = self._head(conn, lock)
@@ -584,10 +590,10 @@ class ConfigWriter:
             check(head == request.expected, 'stale config generation or identity')
             current, raw = self._clean(conn, head, retain_bytes=True)
             proof.verify(head, current, False, None)
-            _object(proof.encode(raw, proof.branch.append(current)))
-            proof.branch.apply(conn)
+            _object(proof.encode(raw, proof.effect.publish_config(current)))
+            proof.effect.apply(conn)
             authorization()
-            check(self._live()[0] == head.identity, 'config authority changed during canonical copy')
+            check(self._live()[0] == head.identity, 'config authority changed during canonical effect')
             conn.execute("INSERT INTO gm02c_intent VALUES (?,?,'reserved',?,?,NULL,NULL)",
                          (request.request_id, encoded, time_ns(), self._stage_name(request.request_id)))
             fault('before_canonical_commit')
