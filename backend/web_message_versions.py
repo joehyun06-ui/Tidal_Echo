@@ -153,13 +153,19 @@ def select_version(authority, root_id, body, *, relay_db, selection=None):
     return {'ok': True, 'root_id': root_id, 'version_id': target['id']}
 
 
-def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_store=None, usage_ledger=None):
+def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_store=None, usage_ledger=None, deletion=None):
     """Delete every internal alternative, keeping explicit branches independent.
 
     The caller holds the session lock and, for Codex, the runtime activity gate.
     Preflight all native jobs before retirement/deletion. Root is removed last,
     so a storage failure can be retried without losing the group membership.
     """
+    if deletion is not None:
+        from .session_lifecycle_api_group_delete import publish_api_group_deletion
+
+        return publish_api_group_deletion(authority, root_id, relay_db, deletion, upload_dir=upload_dir,
+                                          codex_store=codex_store, usage_ledger=usage_ledger)
+
     from . import codex_generation_store as store
     from .web_session_delete import delete_conversation
     with closing(connect(relay_db)) as conn:

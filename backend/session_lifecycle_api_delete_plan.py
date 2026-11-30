@@ -76,15 +76,16 @@ def _columns(conn, table):
     return conn.execute(f'PRAGMA main.table_xinfo({_quote_identifier(table)})').fetchall()
 
 
-def _schema_for_cleanup(conn):
+def _schema_for_cleanup(conn, *, extra_owned=(), reviewed_triggers=None):
     objects = _schema_objects(conn)
     tables = {name.lower(): name for kind, name, _, _ in objects if kind == 'table'}
     columns = _columns(conn, tables.get('messages', 'messages'))
     check({c[1].lower(): (c[2].upper(), c[5], c[6]) for c in columns} ==
           dict(id=('INTEGER', 1, 0), **{key: ('TEXT', 0, 0) for key in ('ts','direction','kind','text','meta')}),
           'unsupported canonical messages schema')
-    touched = {'messages', CLOSED, RECEIPT, *_OWNED}
-    check(not any(kind == 'trigger' and owner.lower() in touched for kind, _, owner, _ in objects),
+    touched = {'messages', CLOSED, RECEIPT, *_OWNED, *extra_owned}
+    check(not any(kind == 'trigger' and owner.lower() in touched
+                  and (reviewed_triggers or {}).get(name) != sql for kind, name, owner, sql in objects),
           'unsupported cleanup trigger')
     if CLOSED in tables:
         check([(col[1].lower(), col[2].upper(), col[5], col[6]) for col in _columns(conn, CLOSED)]
@@ -127,14 +128,22 @@ def _pointer_rows(conn, table, column, ids, *, select='*'):
     return sorted(rows, key=json.dumps)
 
 
-def _ref_evidence(conn, tables, ids):
+def _structural_message_reference(conn, table, column):
+    columns = _columns(conn, table)
+    return (len(columns) in (1, 2) and all(c[2].upper() == 'INTEGER' and c[6] == 0 for c in columns)
+            and any(c[5] == 1 for c in columns)
+            and all(c[1].lower() == column.lower() or c[5] == 1 for c in columns)
+            and table.lower() not in _MESSAGE_POINTERS)
+
+
+def _ref_evidence(conn, tables, ids, *, extra_owned=(), strict=False):
     retained, evidence, cascade = set(), [], set()
     size = 0
     for table in sorted(tables.values()):
         groups = {}
         for fk in conn.execute(f'PRAGMA main.foreign_key_list({_quote_identifier(table)})'):
             parent = fk[2].lower()
-            if parent in {CLOSED, RECEIPT, *_OWNED} and parent in tables:
+            if parent in {CLOSED, RECEIPT, *_OWNED, *extra_owned} and (strict or parent in tables):
                 check(False, 'unsupported reference to cleanup-owned table')
             if parent == 'messages':
                 groups.setdefault(fk[0], []).append(tuple(fk))
@@ -147,16 +156,14 @@ def _ref_evidence(conn, tables, ids):
                 cascade.add(table.lower())
             column = fk[3]
             references = _pointer_rows(conn, table, column, ids)
+            if not references and (not strict or table.lower() == 'kelivo_requests'):
+                continue
+            # Known memory references and payload-free structural references
+            # can retain a redacted parent. Unknown FK semantics fail closed.
+            check((table.lower() in _MEMORY_REFS and column.lower() == 'canonical_message_id')
+                  or _structural_message_reference(conn, table, column), 'unsupported shared message reference')
             if not references:
                 continue
-            # Real memory rows are retained. Also support pure structural references
-            # with integer IDs and no additional payload columns.
-            if table.lower() not in _MEMORY_REFS or column.lower() != 'canonical_message_id':
-                columns = _columns(conn, table)
-                check(len(columns) in (1, 2) and all(c[2].upper() == 'INTEGER' and c[6] == 0 for c in columns)
-                      and any(c[5] == 1 for c in columns)
-                      and all(c[1].lower() == column.lower() or c[5] == 1 for c in columns)
-                      and table.lower() not in _MESSAGE_POINTERS, 'unsupported shared message reference')
             keys = _pointer_rows(conn, table, column, ids, select=_quote_identifier(column))
             retained.update(integer(key[0], 1) for key in keys)
             item = [table, list(fk), references]
@@ -222,15 +229,20 @@ def _known_jobs(conn, target, ids, count):
         check(mid in ids and (reply is None or reply in ids), 'API job references foreign or missing message')
 
 
+def _no_external_attachments(meta, raw):
+    check('attachments' not in meta or meta['attachments'] == [], 'external attachment cleanup required')
+    check(not any('attachment' in key.lower() or key.lower() in (
+        'audio', 'audio_url', 'voice_url', 'upload', 'upload_url', 'file_id', 'file_path', 'file_url')
+                  for key in meta if key != 'attachments') and '/uploads/' not in raw,
+          'external attachment cleanup required')
+
+
+
 def _plain_messages(rows, fork):
     origins = []
     for row in rows:
         meta = strictly_load(row[-1].encode(), 65536)
-        check('attachments' not in meta or meta['attachments'] == [], 'external attachment cleanup required')
-        check(not any('attachment' in key.lower() or key.lower() in (
-            'audio', 'audio_url', 'voice_url', 'upload', 'upload_url', 'file_id', 'file_path', 'file_url')
-                      for key in meta if key != 'attachments') and '/uploads/' not in row[-1],
-              'external attachment cleanup required')
+        _no_external_attachments(meta, row[-1])
         check(meta.get('channel') in (None, 'web') and meta.get('provider') in (None, 'api')
               and not set(meta).intersection(('version_id', 'version_key', 'version_copy', 'mcp', 'native_session_id')),
               'unsupported canonical message relationship')
