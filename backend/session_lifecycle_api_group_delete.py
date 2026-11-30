@@ -305,7 +305,7 @@ class CanonicalGroupDeletionEffect:
         with _canonical_reads(conn):
             check(_schema(conn, PROOF) == PROOF_SQL, 'group deletion proof schema unavailable')
             row = conn.execute(f"""SELECT CASE WHEN typeof(evidence)='text'
-                AND length(CAST(evidence AS BLOB))<=32768 THEN evidence END, seal
+                AND length(CAST(evidence AS BLOB))<=65536 THEN evidence END, seal
                 FROM main.{PROOF} WHERE request_id=? AND root=?""",
                                (self.request.request_id, self.request.root)).fetchone()
             value = self._proof()

@@ -462,7 +462,7 @@ class ApiVersionGroupDeletionTests(unittest.TestCase):
 
     def test_unknown_soft_message_metadata_reference_rejected(self):
         self.create_group(False)
-        self.msg(OUTSIDE, indirect={'message_ref': 3})
+        self.msg(OUTSIDE, indirect={'message_ref': {'id': 3}})
         with self.assertRaisesRegex(StorageError, 'metadata pointer'):
             self.plan()
 

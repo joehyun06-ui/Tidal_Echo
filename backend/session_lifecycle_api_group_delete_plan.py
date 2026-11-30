@@ -127,21 +127,22 @@ def _history_metadata(conn, group, ids, independent, bindings, *, after):
     id_values = {str(mid) for mid in ids}
     origin_refs = {}
 
-    def check_references(value, *, owned, field=''):
-        if type(value) is dict:
-            for name, child in value.items():
-                check_references(child, owned=owned, field=name)
-        elif type(value) is list:
-            for child in value:
-                check_references(child, owned=owned, field=field)
-        else:
-            if not owned and type(value) is str:
-                check(value.strip() not in group_ids, 'unsupported group message metadata reference')
-            token = field.lower().replace('_', '')
-            if (not owned and type(value) in (int, str)
-                    and ('message' in token or token in ('mid', 'pointkey', 'promptkey', 'versionkey', 'replyto')
-                         or token.endswith(('ref', 'refs', 'pointer')))):
-                check(str(value).strip() not in id_values, 'unsupported group message metadata pointer')
+    def check_references(meta):
+        pending = [(meta, False)]
+        while pending:
+            value, pointer = pending.pop()
+            if type(value) is dict:
+                for name, child in value.items():
+                    token = name.lower().replace('_', '')
+                    is_pointer = ('message' in token or token in ('mid', 'pointkey', 'promptkey', 'versionkey', 'replyto')
+                                  or token.endswith(('ref', 'refs', 'pointer')))
+                    pending.append((child, pointer or is_pointer))
+            elif type(value) is list:
+                pending.extend((child, pointer) for child in value)
+            elif type(value) in (str, int):
+                check(type(value) is not str or value.strip() not in group_ids,
+                      'unsupported group message metadata reference')
+                check(not pointer or str(value).strip() not in id_values, 'unsupported group message metadata pointer')
 
     for raw in _bounded_payloads(conn, 'messages', 'meta', 'text', 65536):
         meta = strictly_load(raw, 65536)
@@ -173,7 +174,8 @@ def _history_metadata(conn, group, ids, independent, bindings, *, after):
                 origin_refs.setdefault(sid, []).append((source, point))
                 meta = dict(meta)
                 del meta['branch_origin']
-        check_references(meta, owned=owned)
+        if not owned:
+            check_references(meta)
 
     for sid, origins in origin_refs.items():
         roots = {source for source, _ in origins}
