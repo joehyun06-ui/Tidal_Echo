@@ -242,11 +242,37 @@ class WebSessionProviderAuthority:
             "sessions": self.session_rows(config),
         }
 
+    def _require_native_snapshot_path(self, native_path):
+        if self._historical_provider is not None and native_path is None:
+            raise WebSessionProviderAuthorityError("web_session_provider_authority_unavailable")
+
+    def read_session_metadata_snapshot(self, *, native_path=None, **dependencies):
+        from .session_lifecycle_session_snapshot import read_session_metadata_snapshot
+
+        self._require_native_snapshot_path(native_path)
+        return read_session_metadata_snapshot(self.legacy.LOOP_CONFIG, scope='web-sessions',
+                                              native_path=native_path, **dependencies)
+
     def save_sessions(
         self,
         rows: list[Mapping[str, object]],
         active: str | None = None,
-    ) -> dict[str, Any]:
+        *,
+        snapshot=None,
+        command=None,
+        bindings=None,
+        metadata_guard=None,
+        recover=False,
+        native_path=None,
+    ):
+        if recover is not False or any(value is not None for value in
+                                       (snapshot, command, bindings, metadata_guard, native_path)):
+            from .session_lifecycle_session_bulk import save_session_metadata
+
+            self._require_native_snapshot_path(native_path)
+            return save_session_metadata(self.legacy.LOOP_CONFIG, rows, active, scope='web-sessions',
+                                         snapshot=snapshot, command=command, bindings=bindings,
+                                         metadata_guard=metadata_guard, recover=recover, native_path=native_path)
         normalized = self._prepare_session_rows(rows, active)
         cfg = self.legacy.load_config()
         self._put_session_rows(cfg, normalized, active)

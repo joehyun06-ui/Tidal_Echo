@@ -185,6 +185,24 @@ class CodexCanaryLoopIntegration:
             raise web_session_provider_authority.WebSessionProviderAuthorityError(failure)
         return 'codex'
 
+    def _metadata_native_path(self):
+        controller = self.runtime.controller
+        path = getattr(controller, 'store_path', None)
+        if path is None and callable(getattr(controller, 'historical_provider', None)):
+            failure = 'web_session_provider_authority_unavailable'
+            raise CodexCanaryLoopIntegrationError(failure, status_code=_authority_status(failure))
+        return path
+
+    def read_session_metadata_snapshot(self, **dependencies):
+        from .session_lifecycle_command_bindings import check_lock_order
+        from .session_lifecycle_session_snapshot import read_session_metadata_snapshot
+
+        check_lock_order()
+        with self._session_lock:
+            return self._authority_call(read_session_metadata_snapshot, self.legacy.LOOP_CONFIG,
+                                        scope='canary-sessions', native_path=self._metadata_native_path(),
+                                        **dependencies)
+
     def install_legacy_globals(self) -> None:
         """Use shared P1 control plus provider-aware serialized session mutations."""
         self.legacy.CODEX_CONTROL = LegacyControlAdapter(self.runtime.control)
@@ -239,7 +257,19 @@ class CodexCanaryLoopIntegration:
                     body,
                 )
 
-        def save_sessions(rows, active=None):
+        def save_sessions(rows, active=None, *, snapshot=None, command=None, bindings=None,
+                          metadata_guard=None, recover=False):
+            if recover is not False or any(value is not None for value in
+                                           (snapshot, command, bindings, metadata_guard)):
+                from .session_lifecycle_command_bindings import check_lock_order
+                from .session_lifecycle_session_bulk import save_session_metadata
+
+                check_lock_order()
+                with self._session_lock:
+                    return self._authority_call(save_session_metadata, self.legacy.LOOP_CONFIG, rows, active,
+                                                scope='canary-sessions', snapshot=snapshot, command=command,
+                                                bindings=bindings, metadata_guard=metadata_guard, recover=recover,
+                                                native_path=self._metadata_native_path())
             with self._session_lock:
                 return self._authority_call(
                     self.session_authority.save_sessions,

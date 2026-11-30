@@ -13,7 +13,7 @@ SCHEMA_VERSION = 1
 PARAMETER_LIMIT = 32 * 1024
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 ACTIONS = frozenset({'api-history-update', 'web-session-patch', 'canary-session-patch',
-                     'provider.model.migrate.v1', 'provider.model.rollback.v1'})
+                     'provider.model.migrate.v1', 'provider.model.rollback.v1', 'session.metadata.save.v1'})
 
 
 def _id(value):
