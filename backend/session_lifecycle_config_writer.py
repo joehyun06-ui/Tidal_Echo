@@ -353,16 +353,20 @@ class ConfigWriter:
         if request.action in ('provider.model.migrate.v1', 'provider.model.rollback.v1',
                               'session.metadata.save.v1', 'session.create.api.v1'):
             check(proof is not None, 'config action requires a committed proof contract')
-        if request.action in ('session.branch.api.v1', 'session.delete.api.v1'):
+        if request.action in ('session.branch.api.v1', 'session.delete.api.v1', 'version.create.api.v1'):
             if request.action == 'session.branch.api.v1':
                 from .session_lifecycle_api_fork import CanonicalBranchEffect as expected_effect
-            else:
+            elif request.action == 'session.delete.api.v1':
                 from .session_lifecycle_api_delete import CanonicalDeleteEffect as expected_effect
+            else:
+                from .session_lifecycle_api_versions import CanonicalVersionCreationEffect as expected_effect
 
             check(proof is not None and type(proof.effect) is expected_effect
                   and self.canonical == proof.effect.path
                   and replace(proof.effect.command.write_request(), attestation=proof.metadata) == request,
                   'canonical effect binding required')
+            if request.action == 'version.create.api.v1':
+                proof.effect.check_binding(self, proof.metadata)
         elif proof is not None:
             check(proof.effect is None, 'unexpected canonical effect')
         with self.gate.hold() as lock:
@@ -639,6 +643,9 @@ class ConfigWriter:
             conn.execute("INSERT INTO gm02c_intent VALUES (?,?,'reserved',?,?,NULL,NULL)",
                          (request.request_id, encoded, time_ns(), self._stage_name(request.request_id)))
             fault('before_canonical_commit')
+            if request.action == 'version.create.api.v1':
+                authorization()
+                check(self._live()[0] == head.identity, 'config authority changed before version commit')
         fault('after_canonical_commit')
         return self._finish(conn, request, self._row(conn, request, encoded), head, fault,
                             recovering=False, authorization=authorization, validate=validate, proof=proof)
