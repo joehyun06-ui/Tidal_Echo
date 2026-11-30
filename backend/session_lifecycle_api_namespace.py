@@ -21,6 +21,7 @@ _REFERENCES = {
     'companion_context_snapshots': ('api_session',),
     'web_session_forks': ('target',),
     'gm02h_forks': ('target',),
+    'gm02i_deletions': ('target',),
     'web_codex_forks': ('target',),
     'api_web_generations': ('session_id',),
     'api_web_closed_sessions': ('session_id',),
@@ -65,6 +66,8 @@ def _check_messages(conn, target, *, copied=False):
     for raw in _bounded_payloads(conn, 'messages', 'meta', 'text', _META_LIMIT):
         meta = strictly_load(raw, _META_LIMIT)
         check(type(meta) is dict, 'invalid canonical message metadata')
+        if meta.keys() == {'api_session', 'deleted'} and meta['api_session'] == '__deleted__' and meta['deleted'] is True:
+            continue  # Known legacy/GM-02I retained-parent metadata carries no session reference.
         api_session, session_id = meta.get('api_session'), meta.get('session_id')
         if api_session not in (None, '') and session_id not in (None, ''):
             check(api_session == session_id, 'ambiguous canonical message session aliases')
@@ -81,10 +84,10 @@ def _check_messages(conn, target, *, copied=False):
                 check(ref != target, 'canonical session ID conflict')
 
 
-def inspect_namespace(conn, target, *, copied=False):
+def inspect_namespace(conn, target, *, copied=False, owned=(), message_ids=()):
     """Inspect known namespaces on a caller-owned SQLite snapshot."""
     try:
-        return _inspect_namespace(conn, target, copied)
+        return _inspect_namespace(conn, target, copied, owned, set(message_ids))
     except WebSessionProviderAuthorityError as exc:
         raise StorageError('invalid canonical message session reference') from exc
     except sqlite3.Error as exc:
@@ -93,7 +96,7 @@ def inspect_namespace(conn, target, *, copied=False):
         conn.set_progress_handler(None, 0)
 
 
-def _inspect_namespace(conn, target, copied):
+def _inspect_namespace(conn, target, copied, owned, message_ids):
     # Bound work on malformed or unexpectedly large fixture databases.
     remaining = 2000
 
@@ -107,32 +110,38 @@ def _inspect_namespace(conn, target, copied):
     _check_messages(conn, target, copied=copied)
     for table, columns in _REFERENCES.items():
         blob = 'binding' if table == 'gm02b_lifecycle_state' else None
-        schema = schemas[table] = _validate_table(conn, table, columns, blob=blob)
+        schema = _validate_table(conn, table, columns, blob=blob)
+        # Keep the pre-GM-02I wire digest when this optional table is absent.
+        if table != 'gm02i_deletions' or schema is not None:
+            schemas[table] = schema
         if schema is None:
             continue
         # Allow the exact branch-owned row only. The branch verifier checks its contents.
         branch_owned = copied and table in ('gm02h_forks', 'web_session_context')
+        own_row = branch_owned or table in owned
         pairs = ' OR '.join(
             f"""typeof("{col}")<>'text' OR length("{col}") NOT BETWEEN 1 AND 160
                 OR trim("{col}") COLLATE BINARY=?""" for col in columns
         )
         params = (target,) * len(columns)
-        if branch_owned:
+        if own_row:
             pairs = f'({pairs}) AND "{columns[0]}" COLLATE BINARY IS NOT ?'
             params += (target,)
         conflict = conn.execute(f'SELECT 1 FROM main."{table}" WHERE {pairs} LIMIT 1', params).fetchone()
         check(conflict is None, 'canonical session ID conflict or ambiguous reference')
         if blob is not None:
             for raw in _bounded_payloads(conn, table, blob, 'blob', MAX_PAYLOAD):
-                authority = _decode_binding(raw).authority
-                check(target not in (authority.root, authority.selected), 'canonical session ID conflict')
+                binding = _decode_binding(raw)
+                authority = binding.authority
+                check(target not in (authority.root, authority.selected) and not message_ids.intersection(binding.message_refs),
+                      'canonical session ID conflict')
     schemas[OPERATIONS] = _validate_table(conn, OPERATIONS, (), blob='snapshot')
     if schemas[OPERATIONS] is not None:
         for raw in _bounded_payloads(conn, OPERATIONS, 'snapshot', 'blob', MAX_PAYLOAD):
             marker = _snapshot(raw)
             authority = marker.binding.authority
-            check(target not in (marker.conversation_id, authority.root, authority.selected),
-                  'canonical session ID conflict')
+            check(target not in (marker.conversation_id, authority.root, authority.selected)
+                  and not message_ids.intersection(marker.binding.message_refs), 'canonical session ID conflict')
     return schemas
 
 

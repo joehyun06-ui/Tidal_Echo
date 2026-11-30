@@ -243,7 +243,7 @@ class CanonicalBranchEffect:
     command: ConfigMutationCommand
     bindings: object
 
-    def append(self, config):
+    def publish_config(self, config):
         return _append(config, self.allocation.target)
 
     def _base(self):
@@ -360,7 +360,7 @@ def publish_api_branch(authority, session_id, body, relay_db, branch):
     authorize()
     effect = CanonicalBranchEffect(path, allocation, snap, command, bindings)
     proof = ConfigProof(_json({'snapshot': snap.seal}), None, lambda _, cfg: _json(cfg).encode(), verify, seal,
-                        branch=effect)
+                        effect=effect)
     receipt = bindings.run(command, action=BRANCH, target=target.session_id, provider='api',
                            body=parameters, policy=POLICY, path=authority.legacy.LOOP_CONFIG, context=authorize,
                            recover=branch.recover, proof=proof, validate=lambda *_: None,
