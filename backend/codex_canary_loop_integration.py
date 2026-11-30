@@ -203,6 +203,19 @@ class CodexCanaryLoopIntegration:
                                         scope='canary-sessions', native_path=self._metadata_native_path(),
                                         **dependencies)
 
+    def _publish_fresh_api_session(self, provider, title, since_id, activate, creation, *, session_id=None):
+        from .session_lifecycle_api_creation import publish_api_session
+        from .session_lifecycle_command_bindings import check_lock_order
+
+        if provider != web_session_provider_authority.API_PROVIDER:
+            raise CodexCanaryLoopIntegrationError("fresh_api_creation_unsupported_provider", status_code=409)
+        check_lock_order()
+        with self._session_lock:
+            return self._authority_call(publish_api_session, self.legacy.LOOP_CONFIG, 'canary-sessions', creation,
+                                        title=title, since_id=since_id, activate=activate, session_id=session_id,
+                                        native_path=self._metadata_native_path(),
+                                        relay_path=getattr(self.legacy, 'RELAY_DB', None))
+
     def install_legacy_globals(self) -> None:
         """Use shared P1 control plus provider-aware serialized session mutations."""
         self.legacy.CODEX_CONTROL = LegacyControlAdapter(self.runtime.control)
@@ -226,7 +239,11 @@ class CodexCanaryLoopIntegration:
             since_id=0,
             activate=True,
             provider=web_session_provider_authority.API_PROVIDER,
+            *,
+            creation=None,
         ):
+            if creation is not None:
+                return self._publish_fresh_api_session(provider, title, since_id, activate, creation)
             if provider != web_session_provider_authority.API_PROVIDER:
                 raise CodexCanaryLoopIntegrationError(
                     "web_session_provider_requires_async_creation",
@@ -443,7 +460,10 @@ class CodexCanaryLoopIntegration:
         since_id: int = 0,
         activate: bool = True,
         session_id: str | None = None,
-    ) -> Mapping[str, object]:
+        creation=None,
+    ):
+        if creation is not None:
+            return self._publish_fresh_api_session(provider, title, since_id, activate, creation, session_id=session_id)
         try:
             provider = web_session_provider_authority.normalize_provider(provider)
         except web_session_provider_authority.WebSessionProviderAuthorityError as exc:

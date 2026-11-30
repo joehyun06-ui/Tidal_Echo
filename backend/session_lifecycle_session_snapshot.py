@@ -84,13 +84,15 @@ def _history(path, session_ids):
         raise StorageError('native provider evidence unavailable') from exc
 
 
-def inspect_metadata(config, bindings, native_path, *, active=None):
+def inspect_metadata(config, bindings, native_path, *, active=None, fresh_id=None):
     """Validate current raw rows with the existing authority rules and read-only history."""
     authority = WebSessionProviderAuthority(None)
     raw, tombstones = authority._raw_rows(config), authority._raw_tombstones(config)
     check(len(raw) <= MAX_SESSIONS and len(tombstones) <= MAX_SESSIONS, 'session metadata limit exceeded')
     ids = [_safe_session_id(row.get('id')) for row in raw + tombstones]
-    history_source, history = _history(native_path, ids)
+    queried = ids if fresh_id is None else [*ids, fresh_id]
+    history_source, history = _history(native_path, queried)
+    check(fresh_id not in history, 'native session ID conflict')
     check(all('provider' in row or row['id'] in history for row in raw), 'session provider evidence unavailable')
     authority = WebSessionProviderAuthority(None, historical_provider=history.get)
     normalized = authority._prepare_session_rows(raw, active, config)
