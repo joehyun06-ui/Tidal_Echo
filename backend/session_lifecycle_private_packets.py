@@ -72,19 +72,21 @@ class PacketNamespace:
     binding: str
 
     @classmethod
-    def for_coordinator(cls, writer):
-        check(type(writer) is ConfigWriter and writer.canonical is not None,
+    def for_coordinator(cls, writer, *, allow_sidecar=False):
+        check(type(writer) is ConfigWriter and (writer.canonical is not None or allow_sidecar is True),
               'canonical coordinator binding required')
+        journal_path = writer.canonical if writer.canonical is not None else writer._sidecar
+        check(writer.metadata == journal_path, 'coordinator journal binding mismatch')
         try:
-            canonical, config, gate = (path.resolve(strict=True) for path in (
-                writer.canonical, writer.path, writer.gate.directory,
+            journal, config, gate = (path.resolve(strict=True) for path in (
+                journal_path, writer.path, writer.gate.directory,
             ))
         except (OSError, RuntimeError):
             raise StorageError('packet coordinator resources unavailable') from None
-        check((canonical, config, gate) == (writer.canonical, writer.path, writer.gate.directory),
+        check((journal, config, gate) == (journal_path, writer.path, writer.gate.directory),
               'resolved packet coordinator paths required')
-        binding = _digest(_encode(['gm02c-canonical-v1', str(canonical), str(config),
-                                  str(gate / writer.gate.namespace)]))
+        domain = 'gm02c-canonical-v1' if writer.canonical is not None else 'gm02c-sidecar-v1'
+        binding = _digest(_encode([domain, str(journal), str(config), str(gate / writer.gate.namespace)]))
         return cls(gate, binding)
 
 
