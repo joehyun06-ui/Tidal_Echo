@@ -20,7 +20,11 @@ class ForkError(Exception):
         self.category, self.status = category, status
 
 
-def fork_conversation(authority, session_id: str, body: object, *, relay_db: str) -> dict:
+def fork_conversation(authority, session_id: str, body: object, *, relay_db: str, branch=None):
+    if branch is not None:
+        from .session_lifecycle_api_fork import publish_api_branch
+
+        return publish_api_branch(authority, session_id, body, relay_db, branch)
     if not isinstance(body, dict) or set(body) != {"request_id", "message_id", "mode"}:
         raise ForkError("invalid_fork_request", 400)
     try:
