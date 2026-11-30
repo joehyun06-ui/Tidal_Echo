@@ -84,10 +84,10 @@ def _check_messages(conn, target, *, copied=False):
                 check(ref != target, 'canonical session ID conflict')
 
 
-def inspect_namespace(conn, target, *, copied=False, owned=(), message_ids=()):
+def inspect_namespace(conn, target, *, copied=False, owned=(), message_ids=(), version_root=None):
     """Inspect known namespaces on a caller-owned SQLite snapshot."""
     try:
-        return _inspect_namespace(conn, target, copied, owned, set(message_ids))
+        return _inspect_namespace(conn, target, copied, owned, set(message_ids), version_root)
     except WebSessionProviderAuthorityError as exc:
         raise StorageError('invalid canonical message session reference') from exc
     except sqlite3.Error as exc:
@@ -96,7 +96,7 @@ def inspect_namespace(conn, target, *, copied=False, owned=(), message_ids=()):
         conn.set_progress_handler(None, 0)
 
 
-def _inspect_namespace(conn, target, copied, owned, message_ids):
+def _inspect_namespace(conn, target, copied, owned, message_ids, version_root):
     # Bound work on malformed or unexpectedly large fixture databases.
     remaining = 2000
 
@@ -117,7 +117,7 @@ def _inspect_namespace(conn, target, copied, owned, message_ids):
         if schema is None:
             continue
         # Allow the exact branch-owned row only. The branch verifier checks its contents.
-        branch_owned = copied and table in ('gm02h_forks', 'web_session_context')
+        branch_owned = copied and version_root is None and table in ('gm02h_forks', 'web_session_context')
         own_row = branch_owned or table in owned
         pairs = ' OR '.join(
             f"""typeof("{col}")<>'text' OR length("{col}") NOT BETWEEN 1 AND 160
@@ -127,6 +127,10 @@ def _inspect_namespace(conn, target, copied, owned, message_ids):
         if own_row:
             pairs = f'({pairs}) AND "{columns[0]}" COLLATE BINARY IS NOT ?'
             params += (target,)
+        if version_root is not None and table == 'web_version_selections':
+            # The version verifier separately checks this root's exact stored selection.
+            pairs = f'({pairs}) AND NOT (root_id COLLATE BINARY IS ? AND version_id COLLATE BINARY IS ?)'
+            params += (version_root, target)
         conflict = conn.execute(f'SELECT 1 FROM main."{table}" WHERE {pairs} LIMIT 1', params).fetchone()
         check(conflict is None, 'canonical session ID conflict or ambiguous reference')
         if blob is not None:

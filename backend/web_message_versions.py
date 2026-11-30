@@ -199,3 +199,10 @@ def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_stor
     if root_id not in deleted_ids:
         raise ForkError('web_session_not_found', 404)
     return {**result, 'deleted_ids': deleted_ids}
+
+
+def create_api_version(authority, *, relay_db, creation):
+    """Explicit fixture entrypoint for an edit or regenerate version reservation."""
+    from .session_lifecycle_api_versions import publish_api_version
+
+    return publish_api_version(authority, relay_db, creation)

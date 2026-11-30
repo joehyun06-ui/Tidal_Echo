@@ -156,7 +156,7 @@ def _placeholders(values):
     return ','.join('?' for _ in values)
 
 
-def _schemas(conn):
+def _schemas(conn, *, allow_missing_versions=False):
     schemas = []
     absent = []
     for table in (*VERSION_DDL, *OBSERVED_COLUMNS):
@@ -164,7 +164,7 @@ def _schemas(conn):
                                'ORDER BY type,name LIMIT 33', (table,)).fetchall()
         definition = next((sql for kind, _, sql in objects if kind == 'table'), None)
         if definition is None:
-            check(not objects and table not in (*VERSION_DDL, 'messages'),
+            check(not objects and table != 'messages' and (allow_missing_versions or table not in VERSION_DDL),
                   'required canonical version table unavailable or invalid')
             absent.append(table)
             continue
@@ -183,16 +183,17 @@ def _schemas(conn):
                 check(FENCE_SCHEMA.get(name) == sql and name.startswith('gm02b2_fence_web_version_selections_'),
                       'unexpected selection trigger')
         schemas.append((table, objects))
+    check(len(set(absent).intersection(VERSION_DDL)) != 1, 'partial version schema')
     # If a B-2 fixture is installed, validate all of its tables and triggers, and
     # bind its generation alongside the shared config coordinator generation.
     return schemas, tuple(absent), fence_generation(conn, allow_absent=True)
 
 
-def _graph(conn, root, target):
+def _graph(conn, root, target, *, allow_empty=False):
     columns = ','.join(EDGE_FIELDS)
     raw = conn.execute(f'SELECT {columns} FROM main.{EDGES} WHERE trim(root_id)=? '
                        'ORDER BY version_id LIMIT ?', (root, MAX_GROUP)).fetchall()
-    check(0 < len(raw) < MAX_GROUP, 'published version group unavailable or too large')
+    check(len(raw) < MAX_GROUP and (raw or allow_empty), 'published version group unavailable or too large')
     edges = {}
     for sid, owner, parent, mode, mid, point, prompt in raw:
         check(_id(owner) == root and _id(sid) != root and sid not in edges and
@@ -221,6 +222,35 @@ def _graph(conn, root, target):
     return group, edges, selections[0][1] if selections else None
 
 
+def _version_keys(histories, edges):
+    """Resolve UI version keys from already observed canonical metadata."""
+    first = {}
+    for sid, rows in histories.items():
+        for mid, (direction, meta) in rows.items():
+            if not meta.get('version_copy'):
+                first.setdefault((sid, direction), mid)
+
+    def key(sid, mid):
+        direction, meta = histories[sid][mid]
+        if 'version_key' in meta:
+            return integer(meta['version_key'], 1)
+        edge = edges.get(sid)
+        if edge is not None and first.get((sid, direction)) == mid:
+            if direction == 'in':
+                return edge.prompt_key if edge.mode == 'regenerate' else edge.point_key
+            if edge.mode == 'regenerate':
+                return edge.point_key
+        return mid
+
+    return key
+
+
+def historical_version_usage(meta):
+    api = meta.get('api')
+    return (meta.get('version_usage') or (api.get('usage') if type(api) is dict else None)
+            or meta.get('usage'))
+
+
 def _message_evidence(conn, group, edges, bindings):
     # Scan bounded metadata only, without reading message text. Ambiguous aliases
     # or unreadable metadata could hide relevant state and fail closed.
@@ -243,24 +273,7 @@ def _message_evidence(conn, group, edges, bindings):
             if kind in ('user', 'voice', 'reply'):
                 check(direction in ('in', 'out'), 'invalid version message direction')
                 histories[sid][integer(mid, 1)] = (direction, meta)
-    first = {}
-    for sid, rows in histories.items():
-        for mid, (direction, meta) in rows.items():
-            if not meta.get('version_copy'):
-                first.setdefault((sid, direction), mid)
-
-    def key(sid, mid):
-        direction, meta = histories[sid][mid]
-        if 'version_key' in meta:
-            return integer(meta['version_key'], 1)
-        edge = edges.get(sid)
-        if edge is not None and first.get((sid, direction)) == mid:
-            if direction == 'in':
-                return edge.prompt_key if edge.mode == 'regenerate' else edge.point_key
-            if edge.mode == 'regenerate':
-                return edge.point_key
-        return mid
-
+    key = _version_keys(histories, edges)
     for sid, edge in edges.items():
         parent = histories[edge.parent_id]
         point = parent.get(edge.message_id)
@@ -280,10 +293,7 @@ def _message_evidence(conn, group, edges, bindings):
             check(original in parent and meta.get('version_copy') is True
                   and integer(meta.get('version_key'), 1) == key(edge.parent_id, original),
                   'version copy requires annotation or repair')
-            original_meta = parent[original][1]
-            api = original_meta.get('api')
-            usage = (original_meta.get('version_usage') or (api.get('usage') if type(api) is dict else None)
-                     or original_meta.get('usage'))
+            usage = historical_version_usage(parent[original][1])
             if type(usage) is dict:
                 check(meta.get('version_usage') == usage, 'version copy usage evidence missing')
             actual.append(original)

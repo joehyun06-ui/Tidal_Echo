@@ -15,7 +15,7 @@ _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 ACTIONS = frozenset({'api-history-update', 'web-session-patch', 'canary-session-patch',
                      'provider.model.migrate.v1', 'provider.model.rollback.v1', 'session.metadata.save.v1',
                      'session.create.api.v1', 'session.branch.api.v1', 'session.delete.api.v1',
-                     'version.selection.api.v1'})
+                     'version.selection.api.v1', 'version.create.api.v1'})
 
 
 def _id(value):
