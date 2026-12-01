@@ -108,6 +108,18 @@ class PacketAccess:
 
 
 @dataclass(frozen=True)
+class PacketIngressBinding:
+    """Optional trusted ingress evidence outside the domain packet arguments."""
+
+    scope_sha: str
+    request_sha: str
+
+    def __post_init__(self):
+        sha256(self.scope_sha)
+        sha256(self.request_sha)
+
+
+@dataclass(frozen=True)
 class PacketReference:
     request_id: str
     packet_sha: str
@@ -140,6 +152,7 @@ class PrivateRequestPacketV1:
     arguments: MappingProxyType = field(repr=False)
     schema: str = SCHEMA
     version: int = VERSION
+    ingress: PacketIngressBinding | None = None
 
 
 def _validate_json(arguments):
@@ -190,7 +203,7 @@ def _version(version):
     check(type(version) is int and 1 <= version <= 65535, 'invalid operation contract version')
 
 
-def _packet(namespace, access, contract, version, created_at, arguments):
+def _packet(namespace, access, contract, version, created_at, arguments, ingress=None):
     check(type(access) is PacketAccess, 'explicit packet access required')
     _identity(contract)
     _version(version)
@@ -199,6 +212,9 @@ def _packet(namespace, access, contract, version, created_at, arguments):
     value = dict(schema=SCHEMA, version=VERSION, namespace_binding=namespace, scope=asdict(access),
                  contract=contract, contract_version=version, created_at=created_at,
                  body_sha=_digest(_encode(arguments)), arguments=arguments)
+    if ingress is not None:
+        check(type(ingress) is PacketIngressBinding, 'invalid trusted packet ingress binding')
+        value['ingress'] = asdict(ingress)
     raw = _encode(value)
     check(len(raw) <= MAX_PACKET_BYTES, 'packet exceeds byte limit')
     return raw
@@ -206,10 +222,15 @@ def _packet(namespace, access, contract, version, created_at, arguments):
 
 def _decode(raw):
     value = strictly_load(raw, MAX_PACKET_BYTES)
-    check(type(value) is dict and value.keys() == {
-        'schema', 'version', 'namespace_binding', 'scope', 'contract', 'contract_version',
-        'created_at', 'body_sha', 'arguments',
-    }, 'invalid packet envelope fields')
+    required = {'schema', 'version', 'namespace_binding', 'scope', 'contract', 'contract_version',
+                'created_at', 'body_sha', 'arguments'}
+    check(type(value) is dict and value.keys() - {'ingress'} == required, 'invalid packet envelope fields')
+    ingress = None
+    if 'ingress' in value:
+        fields = value['ingress']
+        check(type(fields) is dict and fields.keys() == {'scope_sha', 'request_sha'},
+              'invalid packet ingress fields')
+        ingress = PacketIngressBinding(**fields)
     check(value['schema'] == SCHEMA and type(value['version']) is int and value['version'] == VERSION,
           'unsupported packet schema')
     scope = value['scope']
@@ -219,10 +240,10 @@ def _decode(raw):
     access = PacketAccess(**scope)
     namespace = sha256(value['namespace_binding'])
     expected = _packet(namespace, access, value['contract'], value['contract_version'],
-                       value['created_at'], value['arguments'])
+                       value['created_at'], value['arguments'], ingress)
     check(expected == raw, 'invalid packet body digest or canonical bytes')
     return PrivateRequestPacketV1(namespace, access, value['contract'], value['contract_version'],
-                                  value['created_at'], value['body_sha'], _freeze(value['arguments']))
+                                  value['created_at'], value['body_sha'], _freeze(value['arguments']), ingress=ingress)
 
 
 def _private_directory(info):
@@ -380,9 +401,9 @@ class PrivateRequestPacketStore:
             raise StorageError('packet argument contract rejected') from None
         check(valid, 'packet argument contract rejected')
 
-    def prepare(self, access, *, contract, contract_version, created_at, arguments):
+    def prepare(self, access, *, contract, contract_version, created_at, arguments, ingress=None):
         root = self._check()
-        raw = _packet(self._namespace.binding, access, contract, contract_version, created_at, arguments)
+        raw = _packet(self._namespace.binding, access, contract, contract_version, created_at, arguments, ingress)
         packet = _decode(raw)
         packet_sha = _digest(raw)
         slot = self._slot(access.request_id)
@@ -399,7 +420,7 @@ class PrivateRequestPacketStore:
             _finish_link(directory, slot, stage, raw)
         return PacketReference(access.request_id, packet_sha)
 
-    def _retry_prepare(self, access, *, contract, contract_version, created_at, verify_original):
+    def _retry_prepare(self, access, *, contract, contract_version, created_at, verify_original, ingress=None):
         """Reissue an exact, currently authorized prepare, without exposing a packet lookup."""
         root = self._check()
         check(type(access) is PacketAccess and callable(verify_original), 'explicit prepare retry required')
@@ -412,7 +433,8 @@ class PrivateRequestPacketStore:
             raw, _ = found
             packet = _decode(raw)
             if (packet.namespace_binding, packet.access, packet.contract, packet.contract_version,
-                packet.created_at) != (self._namespace.binding, access, contract, contract_version, created_at):
+                packet.created_at, packet.ingress) != (self._namespace.binding, access, contract, contract_version,
+                                                       created_at, ingress):
                 raise PacketConflict('immutable packet request conflict')
             packet_sha = _digest(raw)
             self._authorize_packet('prepare', packet, packet_sha)
@@ -420,7 +442,7 @@ class PrivateRequestPacketStore:
             _finish_link(directory, slot, f'.stage-{slot}-{packet_sha}', raw)
         return PacketReference(access.request_id, packet_sha)
 
-    def load(self, reference, access, *, expected_namespace):
+    def load(self, reference, access, *, expected_namespace, ingress_scope=None):
         root = self._check()
         check(type(reference) is PacketReference and type(access) is PacketAccess
               and reference.request_id == access.request_id, 'explicit matching packet reference required')
@@ -433,5 +455,7 @@ class PrivateRequestPacketStore:
             packet = _decode(raw)
             check(packet.namespace_binding == expected_namespace and packet.access == access,
                   'packet scope or namespace mismatch')
+            scope = packet.ingress.scope_sha if packet.ingress is not None else None
+            check(scope == ingress_scope, 'packet ingress scope mismatch')
             self._authorize_packet('load', packet, reference.packet_sha)
         return packet
