@@ -333,7 +333,7 @@ class CodexCanaryLoopIntegration:
         if api_runtime is not None and not body.get("dry") and not body.get("channel"):
             sid = str(body.get("session_id") or body.get("api_session") or "")
             mid = body.get("id")
-            if isinstance(mid, int) and not isinstance(mid, bool) and api_runtime.store.get(sid, mid):
+            if type(mid) is int and (api_runtime.store.read(sid, mid) or api_runtime.store.has_admission(mid)):
                 return await api_runtime.ingest(body)
         text = str(body.get("text") or body.get("message") or "").strip()
         if not text:
@@ -399,6 +399,11 @@ class CodexCanaryLoopIntegration:
                 "web_session_provider_invalid",
                 status_code=503,
             )
+        api_runtime = getattr(self, "api_generations", None)
+        mid = body.get("id")
+        if (api_runtime is not None and not body.get("dry") and not body.get("channel")
+                and type(mid) is int and api_runtime.store.has_admission(mid)):
+            raise CodexCanaryLoopIntegrationError("generation_unavailable", status_code=503)
         # A Codex-authority session freezes before any pin lookup. This keeps
         # generation OFF from creating or opening a Codex generation database.
         if not self.runtime.generation_enabled:

@@ -2660,6 +2660,9 @@ async def channel_out(request: Request):
 @app.post("/app/send")
 async def app_send(request: Request):
     """Human types in the PWA. Persist, push to the AI (plugin), echo to other PWA tabs."""
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        from backend import session_lifecycle_http_api_runtime as runtime_admission
+        return await runtime_admission.send(request, sys.modules[__name__])
     check_auth(request)
     body = await request.json()
     text = (body.get("text") or "").strip()

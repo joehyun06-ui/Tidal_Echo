@@ -625,6 +625,30 @@ class ApiVersionGroupDeletionTests(unittest.TestCase):
             with self.assertRaisesRegex(StorageError, 'canonical connection path mismatch'):
                 self.run_delete(prepared)
 
+    def test_group_cleanup_preserves_exact_aa_admission_receipt(self):
+        from backend.api_web_generation_admission import Admission, TABLE
+
+        self.create_group(False)
+        original = Admission.from_body('aa-group-fixture', {'api_session': ROOT, 'text': 'extra turn'},
+                                       max_text=64000)
+        msg = self.store.accept_idempotent(original, context_metadata=dict)
+        self.store.claim(ROOT, msg['id'], msg['text'])
+        self.store.finish(ROOT, msg['id'], status='completed')
+        receipt = self.sql(f'SELECT * FROM {TABLE}')
+        self.assertEqual(self.run_delete(self.plan()).state, 'committed')
+        self.assertEqual(self.sql(f'SELECT * FROM {TABLE}'), receipt)
+        self.assertFalse(self.sql('SELECT 1 FROM messages WHERE id=?', (msg['id'],)))
+        with self.assertRaisesRegex(ApiGenerationError, 'admission_conflict'):
+            self.store.accept_idempotent(original, context_metadata=dict)
+
+    def test_group_cleanup_rejects_inexact_aa_receipt_schema(self):
+        from backend.api_web_generation_admission import TABLE
+
+        self.create_group(False)
+        self.sql(f'CREATE TABLE {TABLE} (request_id TEXT PRIMARY KEY)')
+        with self.assertRaisesRegex(StorageError, 'invalid group cleanup receipt schema'):
+            self.plan()
+
     def test_b2_fence_triggers_remain_atomic_with_cleanup(self):
         self.create_group(False)
         self.sql(CORE_V1_TABLE_DDL['generation_jobs'])
