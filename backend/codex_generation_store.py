@@ -153,6 +153,60 @@ def connect(path: str | os.PathLike[str], *, timeout_seconds: float = 30.0) -> s
     return conn
 
 
+def connect_read_only(path: str | os.PathLike[str]) -> sqlite3.Connection:
+    database = _validate_path(path)
+    conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    return conn
+
+
+MODEL_RECEIPT_TABLE = "gm02ae_codex_model_receipts"
+MODEL_RECEIPT_SQL = """CREATE TABLE gm02ae_codex_model_receipts (
+        request_id TEXT PRIMARY KEY NOT NULL,
+        request_sha TEXT NOT NULL,
+        api_session TEXT NOT NULL,
+        source_state_sha TEXT NOT NULL,
+        requested_model TEXT NOT NULL,
+        requested_reasoning_effort TEXT,
+        effort_present INTEGER NOT NULL CHECK(effort_present IN (0,1)),
+        state TEXT NOT NULL CHECK(state IN ('prepared','committed')),
+        qualified_model TEXT,
+        qualified_reasoning_effort TEXT,
+        target_state_sha TEXT,
+        created_at TEXT NOT NULL,
+        committed_at TEXT,
+        receipt_seal TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK(version=1),
+        CHECK(effort_present=1 OR requested_reasoning_effort IS NULL),
+        CHECK(
+            (state='prepared' AND qualified_model IS NULL AND qualified_reasoning_effort IS NULL
+                AND target_state_sha IS NULL AND committed_at IS NULL)
+            OR
+            (state='committed' AND qualified_model IS NOT NULL
+                AND target_state_sha IS NOT NULL AND committed_at IS NOT NULL)
+        ))"""
+
+
+def model_receipt_present(conn: sqlite3.Connection) -> bool:
+    objects = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE name=? COLLATE NOCASE OR tbl_name=? COLLATE NOCASE",
+        (MODEL_RECEIPT_TABLE, MODEL_RECEIPT_TABLE),
+    ).fetchall()
+    if not objects:
+        return False
+    if {tuple(obj) for obj in objects} != {
+        ("table", MODEL_RECEIPT_TABLE, MODEL_RECEIPT_SQL),
+        ("index", "sqlite_autoindex_gm02ae_codex_model_receipts_1", None),
+    }:
+        raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
+    return True
+
+
 SCHEMA_SQL = (
     """CREATE TABLE codex_generation_schema (
         version INTEGER PRIMARY KEY,
@@ -252,8 +306,9 @@ def _validate_schema(conn: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if actual_tables - {"web_codex_compactions"} != expected_tables:
+    if actual_tables - {"web_codex_compactions", MODEL_RECEIPT_TABLE} != expected_tables:
         raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
+    model_receipt_present(conn)
     indexes = {
         str(row["name"])
         for row in conn.execute("PRAGMA index_list(codex_generation_jobs)")
@@ -316,6 +371,15 @@ def pin_session(
 def get_session(path: str | os.PathLike[str], api_session: str) -> dict | None:
     api_session = _safe_id(api_session, "codex_generation_session_invalid")
     with closing(connect(path)) as conn:
+        row = conn.execute(
+            "SELECT * FROM codex_sessions WHERE api_session=?", (api_session,)
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def get_session_readonly(path: str | os.PathLike[str], api_session: str) -> dict | None:
+    api_session = _safe_id(api_session, "codex_generation_session_invalid")
+    with closing(connect_read_only(path)) as conn:
         row = conn.execute(
             "SELECT * FROM codex_sessions WHERE api_session=?", (api_session,)
         ).fetchone()

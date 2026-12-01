@@ -188,6 +188,8 @@ async def proxy(relay, path, method="GET", body=None):
 
 def install_relay(app, relay):
     from . import session_lifecycle_http_provider_config as candidate
+    from . import session_lifecycle_http_codex_model as model_candidate
+    from . import session_lifecycle_native_ingress_fence as native_ingress
 
     @app.get("/app/provider/api/config")
     async def get_config(request: Request):
@@ -210,6 +212,8 @@ def install_relay(app, relay):
 
     @app.get("/app/sessions/{session_id}/model")
     async def get_model(session_id: str, request: Request):
+        if model_candidate.PROTOCOL_HEADER in request.headers:
+            return await model_candidate.outer(request, relay, session_id)
         relay.check_auth(request)
         from .codex_session_model import valid_session_id
         valid_session_id(session_id)
@@ -217,7 +221,11 @@ def install_relay(app, relay):
 
     @app.post("/app/sessions/{session_id}/model")
     async def set_model(session_id: str, request: Request):
+        if model_candidate.PROTOCOL_HEADER in request.headers:
+            return await model_candidate.outer(request, relay, session_id)
         relay.check_auth(request)
+        if (blocked := native_ingress.rejection(request)) is not None:
+            return blocked
         from .codex_session_model import valid_session_id
         valid_session_id(session_id)
         return await proxy(relay, f"/loop/sessions/{session_id}/model", "POST", await read_body(request))
