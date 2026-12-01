@@ -39,7 +39,11 @@ from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
+
 import httpx
+
+from backend import session_lifecycle_http_global_config as _gm02_http
 
 try:
     from . import (
@@ -3058,6 +3062,20 @@ async def get_loop_config(request: Request):
 
 @app.post("/app/loop_config")
 async def set_loop_config(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        try:
+            _gm02_http.authenticate_outer(request, check_auth)
+            credentials = (SECRET, API_LOOP_INTERNAL_TOKEN, _gm02_http.candidate_internal_token(API_LOOP_INTERNAL_TOKEN))
+            envelope = _gm02_http.candidate_request(request, credentials=credentials)
+            limit = _gm02_http.HISTORY_MAX_BYTES if envelope.phase == "prepare" else 0
+            raw = await _gm02_http.candidate_body(request, limit)
+            if envelope.phase == "prepare":
+                _gm02_http.history_payload(raw, credentials=credentials)
+            result = await run_in_threadpool(_gm02_http.relay_history, loop_base_url(), API_LOOP_INTERNAL_TOKEN,
+                                             envelope, raw)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except Exception as error:
+            return _gm02_http.candidate_error(error)
     check_auth(request)
     body = await request.json()
     try:

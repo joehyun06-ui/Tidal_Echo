@@ -399,6 +399,27 @@ class PrivateRequestPacketStore:
             _finish_link(directory, slot, stage, raw)
         return PacketReference(access.request_id, packet_sha)
 
+    def _retry_prepare(self, access, *, contract, contract_version, created_at, verify_original):
+        """Reissue an exact, currently authorized prepare, without exposing a packet lookup."""
+        root = self._check()
+        check(type(access) is PacketAccess and callable(verify_original), 'explicit prepare retry required')
+        _created_at(created_at)
+        slot = self._slot(access.request_id)
+        with self._directory(root, write=True) as directory:
+            found = _read(directory, slot, links=(1, 2))
+            if found is None:
+                return None
+            raw, _ = found
+            packet = _decode(raw)
+            if (packet.namespace_binding, packet.access, packet.contract, packet.contract_version,
+                packet.created_at) != (self._namespace.binding, access, contract, contract_version, created_at):
+                raise PacketConflict('immutable packet request conflict')
+            packet_sha = _digest(raw)
+            self._authorize_packet('prepare', packet, packet_sha)
+            verify_original(packet.arguments)
+            _finish_link(directory, slot, f'.stage-{slot}-{packet_sha}', raw)
+        return PacketReference(access.request_id, packet_sha)
+
     def load(self, reference, access, *, expected_namespace):
         root = self._check()
         check(type(reference) is PacketReference and type(access) is PacketAccess

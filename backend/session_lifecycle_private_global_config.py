@@ -15,7 +15,8 @@ from .session_lifecycle_model_migration import (
 from .session_lifecycle_private_create_delete import _authority, _fields
 from .session_lifecycle_private_fork_selection import _COMMAND_FIELDS, _command_evidence, _json_data
 from .session_lifecycle_private_packets import (
-    SCHEMA, VERSION, PacketAccess, PacketNamespace, PacketReference, PrivateRequestPacketStore, PrivateRequestPacketV1,
+    SCHEMA, VERSION, PacketAccess, PacketConflict, PacketNamespace, PacketReference, PrivateRequestPacketStore,
+    PrivateRequestPacketV1,
 )
 
 HISTORY_ACTION = 'api-history-update'
@@ -118,6 +119,16 @@ class _PacketFixture:
         return self._store.prepare(access, contract=contract, contract_version=_CONTRACT_VERSION,
                                    created_at=created_at, arguments=arguments)
 
+    def _retry_prepare(self, access, contract, created_at, principal, auth_context, original_body, policy):
+        def verify(arguments):
+            args = _fields(arguments, 'body', 'expected', 'command')
+            body = original_body(args['body'])
+            command = self._restore_command(args, body, access, principal, auth_context, policy(args))
+            self._bindings.authorize(command)
+
+        return self._store._retry_prepare(access, contract=contract, contract_version=_CONTRACT_VERSION,
+                                         created_at=created_at, verify_original=verify)
+
     def _load(self, reference, access, namespace, contract, *names):
         packet = self._store.load(reference, access, expected_namespace=namespace.binding)
         check(type(packet) is PrivateRequestPacketV1
@@ -153,17 +164,44 @@ class PrivateHistoryConfigUpdate(_PacketFixture):
               'unwrapped API config binding required')
         return api_loop
 
-    def prepare(self, body, *, request_id, principal, auth_context, created_at, access):
+    def prepare(self, body, *, request_id, principal, auth_context, created_at, access, retry=False):
         self._namespace()
+        check(type(retry) is bool, 'explicit prepare retry flag required')
         body = _history_body(body)
         self._prepare_access(access, HISTORY_ACTION, HISTORY_TARGET, request_id, principal, auth_context)
         loop = self._loop()
+
+        def original_body(value):
+            original = _history_body(_fields(value, 'history_n'))
+            if canonical_parameters(original) != canonical_parameters(body):
+                raise PacketConflict('immutable packet request conflict')
+            return original
+
+        def retry_original():
+            def original_policy(args):
+                policy = args['command'].get('validation_policy')
+                check(policy in ('api-history-v1:local', 'api-history-v1:render'), 'invalid history command policy')
+                return policy
+            return self._retry_prepare(access, HISTORY_CONTRACT, created_at, principal, auth_context, original_body,
+                                       original_policy)
+
         with self._lock:
-            expected = self._bindings.writer.observe()
-            policy = 'api-history-v1:render' if loop.RENDER_TELEGRAM_MVP else 'api-history-v1:local'
-            command = self._command(body, access, principal, auth_context, expected, policy,
-                                    loop._history_command_context())
-            return self._save(access, HISTORY_CONTRACT, created_at, body, command)
+            if retry:
+                original = retry_original()
+                if original is not None:
+                    return original
+            try:
+                expected = self._bindings.writer.observe()
+                policy = 'api-history-v1:render' if loop.RENDER_TELEGRAM_MVP else 'api-history-v1:local'
+                command = self._command(body, access, principal, auth_context, expected, policy,
+                                        loop._history_command_context())
+                return self._save(access, HISTORY_CONTRACT, created_at, body, command)
+            except PacketConflict:
+                if retry:
+                    original = retry_original()
+                    if original is not None:
+                        return original
+                raise
 
     def execute(self, reference, *, access, principal, auth_context, recover=False):
         namespace = self._namespace()
@@ -181,22 +219,59 @@ class PrivateProviderModelMigration(_PacketFixture):
     """Bind an existing materialized route to one explicit E migration."""
 
     def prepare(self, *, request_id, expected_model, model, principal, auth_context, created_at, access):
+        return self._prepare(request_id, model, principal, auth_context, created_at, access,
+                             expected_model=expected_model)
+
+    def prepare_current(self, *, request_id, model, principal, auth_context, created_at, access):
+        """Prepare a model change against a server-observed basis, with exact prepare retries."""
+        return self._prepare(request_id, model, principal, auth_context, created_at, access, observe_current=True)
+
+    def _prepare(self, request_id, model, principal, auth_context, created_at, access, *,
+                 expected_model=None, observe_current=False):
         self._namespace()
         self._prepare_access(access, MIGRATE, TARGET, request_id, principal, auth_context)
-        before, after = _model_pair(expected_model, model)
+        if observe_current:
+            before, after = None, provider_model.validate_model_request({'model': model})
+        else:
+            before, after = _model_pair(expected_model, model)
 
         def inspect(head, config):
             route = _route(config)
-            check(route['model'] == before, 'model CAS precondition failed')
-            check(all(route['key'] not in value and route['url'] not in value for value in (before, after)),
+            current = route['model']
+            check(observe_current or current == before, 'model CAS precondition failed')
+            _model_pair(current, after)
+            check(all(route['key'] not in value and route['url'] not in value for value in (current, after)),
                   'model identifier conflicts with private route data')
-            return head, route_identity(self._bindings, config)
+            return head, current, route_identity(self._bindings, config)
+
+        def original_body(value):
+            original = _fields(value, *_MODEL_FIELDS)
+            if original['model'] != after:
+                raise PacketConflict('immutable packet request conflict')
+            _model_pair(original['expected_model'], original['model'])
+            sha256(original['route_digest'])
+            return original
+
+        def retry_original():
+            return self._retry_prepare(access, MIGRATE_CONTRACT, created_at, principal, auth_context, original_body,
+                                       lambda _: POLICY)
 
         with self._lock:
-            expected, evidence = self._bindings.writer.read_clean(lambda: None, inspect)
-            body = dict(expected_model=before, model=after, route_digest=evidence)
-            command = self._command(body, access, principal, auth_context, expected, POLICY)
-            return self._save(access, MIGRATE_CONTRACT, created_at, body, command)
+            if observe_current:
+                original = retry_original()
+                if original is not None:
+                    return original
+            try:
+                expected, current, evidence = self._bindings.writer.read_clean(lambda: None, inspect)
+                body = dict(expected_model=current, model=after, route_digest=evidence)
+                command = self._command(body, access, principal, auth_context, expected, POLICY)
+                return self._save(access, MIGRATE_CONTRACT, created_at, body, command)
+            except PacketConflict:
+                if observe_current:
+                    original = retry_original()
+                    if original is not None:
+                        return original
+                raise
 
     def execute(self, reference, *, access, principal, auth_context, recover=False):
         namespace = self._namespace()
