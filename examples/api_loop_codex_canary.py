@@ -26,6 +26,7 @@ from backend.codex_generation_streaming import StreamingCodexGenerationRuntime, 
 from backend.codex_generation_routes import install_loop as install_generation_routes
 from backend.codex_generation_runtime_config import load_generation_runtime_config
 from backend.usage_ledger_entrypoint import load_loop as load_ledger_services
+from backend import session_lifecycle_http_structural_sessions as _gm02_structural
 from examples import api_loop as legacy
 
 
@@ -225,6 +226,10 @@ async def loop_sessions_patch(session_id: str, request: Request):
 
 @app.delete("/loop/sessions/{session_id}")
 async def loop_sessions_delete(session_id: str, request: Request):
+    if _gm02_structural.PROTOCOL_HEADER in request.headers:
+        return await _gm02_structural.inner(
+            request, "delete", session_id, legacy=legacy,
+        )
     legacy.check_internal_auth(request)
     try:
         with INTEGRATION._session_lock:

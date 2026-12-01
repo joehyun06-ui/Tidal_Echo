@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from backend import autonomous_wake_session_guard
 from backend import web_session_delete
 from backend import web_session_provider_authority
+from backend import session_lifecycle_http_structural_sessions as _gm02_structural
 from examples import api_loop as legacy
 
 
@@ -192,8 +193,20 @@ async def loop_sessions_patch(session_id: str, request: Request):
         return _authority_error(error)
 
 
+def install_gm02_structural_candidate(*, delete, fork, principal, auth_context):
+    fixture = _gm02_structural.StructuralSessionFixture(delete, fork, principal, auth_context)
+    if delete._lock is not _SESSION_LOCK or delete._authority.legacy is not legacy:
+        raise TypeError("explicit API authority and the guard's session lock required")
+    app.state.gm02_structural_http = fixture
+
+
 @app.delete("/loop/sessions/{session_id}")
 async def loop_sessions_delete(session_id: str, request: Request):
+    if _gm02_structural.PROTOCOL_HEADER in request.headers:
+        return await _gm02_structural.inner(
+            request, "delete", session_id, legacy=legacy,
+            get_fixture=lambda: getattr(app.state, "gm02_structural_http", None),
+        )
     legacy.check_internal_auth(request)
     try:
         with _SESSION_LOCK:

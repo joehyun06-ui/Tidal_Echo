@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 import sqlite3
 import asyncio
 import os
+from . import session_lifecycle_http_structural_sessions as structural
 from .web_session_fork import ForkError, fork_conversation
 from . import web_message_versions as versions
 from .web_session_provider_authority import WebSessionProviderAuthorityError
@@ -45,6 +46,11 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None):
 
     @app.post("/loop/sessions/{session_id}/fork")
     async def fork_session(session_id: str, request: Request):
+        if structural.PROTOCOL_HEADER in request.headers:
+            return await structural.inner(
+                request, "fork", session_id, legacy=legacy,
+                get_fixture=lambda: getattr(app.state, "gm02_structural_http", None) if runtime is None else None,
+            )
         legacy.check_internal_auth(request)
         return await perform(session_id, await legacy.read_internal_json(request))
 

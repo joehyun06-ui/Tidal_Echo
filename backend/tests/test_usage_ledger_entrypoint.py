@@ -12,6 +12,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import Request
+
 from backend.usage_ledger import LedgerError, build_view
 from backend.usage_ledger_entrypoint import load_loop, install_relay, MODE, PLAN, ACTIVATION, CONTINUATION_KEY, FINGERPRINT_KEY
 from backend.usage_ledger_preflight import mock_plan, MAX_BYTES
@@ -150,7 +152,7 @@ class EntrypointRouteTests(EntryFixture):
     def delete_endpoint(self, services):
         # Run the actual route function, with only its entrypoint globals supplied.
         from fastapi.responses import JSONResponse
-        from backend import web_session_delete, web_session_provider_authority
+        from backend import session_lifecycle_http_structural_sessions, web_session_delete, web_session_provider_authority
         tree = ast.parse((ROOT/'examples/api_loop_codex_canary.py').read_text())
         node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'loop_sessions_delete')
         node.decorator_list = []
@@ -158,6 +160,7 @@ class EntrypointRouteTests(EntryFixture):
         namespace = {'legacy':self.legacy, 'INTEGRATION':SimpleNamespace(session_authority=self.authority, _session_lock=self.lock),
                      'GENERATION_CONFIG':SimpleNamespace(store_path=self.native), '_upload_dir':lambda:None,
                      'LEDGER_SERVICES':services, 'web_session_delete':web_session_delete,
+                     '_gm02_structural':session_lifecycle_http_structural_sessions,
                      'web_session_provider_authority':web_session_provider_authority, 'sqlite3':sqlite3,
                      'JSONResponse':JSONResponse, '_authority_error':lambda error:(_ for _ in ()).throw(error)}
         exec(compile(ast.Module(body=[node],type_ignores=[]), '<actual-session-delete>', 'exec',
@@ -168,7 +171,7 @@ class EntrypointRouteTests(EntryFixture):
         writer = self.bundle(capture=True)
         late = writer.api.begin(ROUTE,'chat','a','late-turn')
         services = self.load(**{MODE:'history'}); services.bind_authority(self.authority,self.lock)
-        result = await self.delete_endpoint(services)('a',object())
+        result = await self.delete_endpoint(services)('a',Request({'type':'http','headers':[]}))
         self.assertTrue(result['deleted']['ledger_deleted'])
         late.usage(RAW); await late.finish(None)
         self.assertEqual(writer.ledger.records('api','a'),[])
@@ -177,17 +180,17 @@ class EntrypointRouteTests(EntryFixture):
         services = self.load(**{MODE:'history'}); services.bind_authority(self.authority,self.lock)
         endpoint = self.delete_endpoint(services)
         with patch.object(services.ledger,'purge_session',side_effect=OSError('synthetic-private-storage')):
-            result = await endpoint('a',object())
+            result = await endpoint('a',Request({'type':'http','headers':[]}))
         self.assertEqual(result.status_code,503)
         self.assertTrue(json.loads(result.body)['deletion_unconfirmed'])
         self.assertNotIn('synthetic-private',result.body.decode())
         self.assertIsNone(self.authority.row_for_session('a'))
-        retried = await endpoint('a',object())
+        retried = await endpoint('a',Request({'type':'http','headers':[]}))
         self.assertTrue(retried['deleted']['ledger_deleted'])
 
     async def test_disabled_delete_preserves_previous_exception_behavior(self):
         with patch('backend.web_session_delete.delete_conversation',side_effect=OSError('synthetic-only')):
-            with self.assertRaises(OSError):await self.delete_endpoint(None)('a',object())
+            with self.assertRaises(OSError):await self.delete_endpoint(None)('a',Request({'type':'http','headers':[]}))
 
     async def test_actual_version_installer_expansion_purges_every_version(self):
         import httpx
