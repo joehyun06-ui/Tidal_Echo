@@ -29,6 +29,7 @@ import sys
 import uuid
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 import httpx
@@ -39,6 +40,8 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import session_lifecycle_http_global_config as _gm02_http
 from backend import session_lifecycle_http_sessions as _gm02_sessions
+from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
+from backend.web_session_provider_authority import WebSessionProviderAuthority
 
 from backend import (
     channel_store,
@@ -1209,6 +1212,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="companion-api-loop", lifespan=lifespan)
+_LEGACY_HTTP_SESSION_LOCK = RLock()
+_LEGACY_HTTP_AUTHORITY = WebSessionProviderAuthority(sys.modules[__name__])
 
 
 def check_internal_auth(request: Request, *, expected_token=None) -> None:
@@ -1320,6 +1325,8 @@ async def loop_config_update(request: Request):
         except Exception as error:
             return _gm02_http.candidate_error(error)
     check_internal_auth(request)
+    if (blocked := _gm02_fence.rejection(request, _gm02_fence.Operation.GLOBAL_CONFIG)) is not None:
+        return blocked
     return update_config(await read_internal_json(request))
 
 
@@ -1364,8 +1371,8 @@ def install_gm02_session_http_candidate(*, create, metadata, principal, auth_con
     app.state.gm02_session_http = _gm02_sessions.SessionFixture(create, metadata, principal, auth_context)
 
 
-async def _gm02_session_loop(request, operation, target=None):
-    fixture = getattr(app.state, "gm02_session_http", None)
+async def _gm02_session_loop(request, operation, target=None, *, allow_fixture=True):
+    fixture = getattr(app.state, "gm02_session_http", None) if allow_fixture else None
     return await _gm02_sessions.inner(request, operation, target, check_auth=check_internal_auth,
                                       relay_secret=RELAY_SECRET, internal_token=API_LOOP_INTERNAL_TOKEN,
                                       fixture=fixture, config_path=LOOP_CONFIG, relay_db=RELAY_DB)
@@ -1375,7 +1382,9 @@ async def _gm02_session_loop(request, operation, target=None):
 async def loop_sessions(request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_session_loop(request, "basis")
-    check_internal_auth(request)
+    if _gm02_fence.authenticate_read(request, check_internal_auth, API_LOOP_INTERNAL_TOKEN):
+        with _LEGACY_HTTP_SESSION_LOCK:
+            return _gm02_fence.provider_projection(_LEGACY_HTTP_AUTHORITY, provider_aware_create=False)
     return sessions_public()
 
 
@@ -1446,6 +1455,8 @@ async def loop_sessions_create(request: Request):
         return await _gm02_session_loop(request, "create")
     check_internal_auth(request)
     body = await read_internal_json(request)
+    if (blocked := _gm02_fence.create_rejection(request, body, api_only=True)) is not None:
+        return blocked
     row = create_session(
         title=str(body.get("title") or "New chat"),
         since_id=int(body.get("since_id") or 0),
@@ -1459,7 +1470,13 @@ async def loop_sessions_patch(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_session_loop(request, "patch", session_id)
     check_internal_auth(request)
-    return patch_session(session_id, await read_internal_json(request))
+    body = await read_internal_json(request)
+    if not _gm02_fence.current(request).enabled:
+        return patch_session(session_id, body)
+    with _LEGACY_HTTP_SESSION_LOCK:
+        return _gm02_fence.target_rejection(
+            request, _gm02_fence.Operation.SESSION_PATCH, _LEGACY_HTTP_AUTHORITY, session_id, api_only=True,
+        )
 
 
 @app.post("/loop/chat")

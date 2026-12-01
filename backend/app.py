@@ -44,6 +44,7 @@ from starlette.concurrency import run_in_threadpool
 import httpx
 
 from backend import session_lifecycle_http_global_config as _gm02_http
+from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
 from backend import session_lifecycle_http_sessions as _gm02_sessions
 
 try:
@@ -961,11 +962,15 @@ def loop_base_url() -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def loop_json(path: str, method: str = "GET", body=None):
+def loop_json(path: str, method: str = "GET", body=None, *, read_only=False):
     data = None
     headers = {"Content-Type": "application/json", "X-API-Loop-Internal-Token": API_LOOP_INTERNAL_TOKEN}
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if read_only:
+        if method != "GET" or body is not None or path not in ("/loop/sessions", "/loop/conversation-versions"):
+            raise ValueError("fixed loop read projection required")
+        headers["X-API-Loop-Internal-Token"] = _gm02_fence.readonly_token(API_LOOP_INTERNAL_TOKEN)
     req = urllib.request.Request(loop_base_url() + path, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=35) as resp:
@@ -976,6 +981,8 @@ def loop_json(path: str, method: str = "GET", body=None):
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
         detail = exc.read(501).decode("utf-8", "replace")[:500]
+        if (response := _gm02_fence.proxy_rejection(exc.code, detail)) is not None:
+            return response
         raise HTTPException(status_code=exc.code, detail=detail)
     except HTTPException:
         raise
@@ -3078,6 +3085,8 @@ async def set_loop_config(request: Request):
         except Exception as error:
             return _gm02_http.candidate_error(error)
     check_auth(request)
+    if (blocked := _gm02_fence.rejection(request, _gm02_fence.Operation.GLOBAL_CONFIG)) is not None:
+        return blocked
     body = await request.json()
     try:
         deployment_config.validate_loop_config_update_request(
@@ -3107,6 +3116,8 @@ async def app_sessions_create(request: Request):
         return await _gm02_session_relay(request, "create")
     check_auth(request)
     body = await request.json()
+    if (blocked := _gm02_fence.relay_create_rejection(request, body, loop_json)) is not None:
+        return blocked
     if "since_id" not in body:
         try:
             with db() as conn:
@@ -3122,6 +3133,10 @@ async def app_sessions_patch(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_session_relay(request, "patch", session_id)
     check_auth(request)
+    if (blocked := _gm02_fence.relay_target_rejection(
+        request, _gm02_fence.Operation.SESSION_PATCH, session_id, loop_json,
+    )) is not None:
+        return blocked
     return loop_json(f"/loop/sessions/{urllib.parse.quote(session_id)}", method="PATCH", body=await request.json())
 
 

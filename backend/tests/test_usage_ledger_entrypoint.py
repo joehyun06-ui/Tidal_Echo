@@ -153,6 +153,7 @@ class EntrypointRouteTests(EntryFixture):
         # Run the actual route function, with only its entrypoint globals supplied.
         from fastapi.responses import JSONResponse
         from backend import session_lifecycle_http_structural_sessions, web_session_delete, web_session_provider_authority
+        from backend import session_lifecycle_legacy_ingress_fence
         tree = ast.parse((ROOT/'examples/api_loop_codex_canary.py').read_text())
         node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'loop_sessions_delete')
         node.decorator_list = []
@@ -161,6 +162,7 @@ class EntrypointRouteTests(EntryFixture):
                      'GENERATION_CONFIG':SimpleNamespace(store_path=self.native), '_upload_dir':lambda:None,
                      'LEDGER_SERVICES':services, 'web_session_delete':web_session_delete,
                      '_gm02_structural':session_lifecycle_http_structural_sessions,
+                     '_gm02_fence':session_lifecycle_legacy_ingress_fence,
                      'web_session_provider_authority':web_session_provider_authority, 'sqlite3':sqlite3,
                      'JSONResponse':JSONResponse, '_authority_error':lambda error:(_ for _ in ()).throw(error)}
         exec(compile(ast.Module(body=[node],type_ignores=[]), '<actual-session-delete>', 'exec',

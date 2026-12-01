@@ -27,6 +27,7 @@ from backend.codex_generation_routes import install_loop as install_generation_r
 from backend.codex_generation_runtime_config import load_generation_runtime_config
 from backend.usage_ledger_entrypoint import load_loop as load_ledger_services
 from backend import session_lifecycle_http_structural_sessions as _gm02_structural
+from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
 from examples import api_loop as legacy
 
 
@@ -180,7 +181,11 @@ def _valid_session_create_body(body) -> bool:
 
 @app.get("/loop/sessions")
 async def loop_sessions(request: Request):
-    legacy.check_internal_auth(request)
+    if _gm02_structural.PROTOCOL_HEADER in request.headers:
+        return await legacy._gm02_session_loop(request, "basis", None, allow_fixture=False)
+    if _gm02_fence.authenticate_read(request, legacy.check_internal_auth, legacy.API_LOOP_INTERNAL_TOKEN):
+        with INTEGRATION._session_lock:
+            return _gm02_fence.provider_projection(INTEGRATION.session_authority)
     try:
         return _public_sessions()
     except web_session_provider_authority.WebSessionProviderAuthorityError as exc:
@@ -189,8 +194,12 @@ async def loop_sessions(request: Request):
 
 @app.post("/loop/sessions")
 async def loop_sessions_create(request: Request):
+    if _gm02_structural.PROTOCOL_HEADER in request.headers:
+        return await legacy._gm02_session_loop(request, "create", None, allow_fixture=False)
     legacy.check_internal_auth(request)
     body = await legacy.read_internal_json(request)
+    if (blocked := _gm02_fence.create_rejection(request, body)) is not None:
+        return blocked
     if not _valid_session_create_body(body):
         return JSONResponse(
             {"ok": False, "error": "invalid_session_request"},
@@ -213,11 +222,18 @@ async def loop_sessions_create(request: Request):
 
 @app.patch("/loop/sessions/{session_id}")
 async def loop_sessions_patch(session_id: str, request: Request):
+    if _gm02_structural.PROTOCOL_HEADER in request.headers:
+        return await legacy._gm02_session_loop(request, "patch", session_id, allow_fixture=False)
     legacy.check_internal_auth(request)
     body = await legacy.read_internal_json(request)
     try:
-        INTEGRATION.patch_web_session(session_id, body)
-        return _public_sessions()
+        with INTEGRATION._session_lock:
+            if (blocked := _gm02_fence.target_rejection(
+                request, _gm02_fence.Operation.SESSION_PATCH, INTEGRATION.session_authority, session_id,
+            )) is not None:
+                return blocked
+            INTEGRATION.patch_web_session(session_id, body)
+            return _public_sessions()
     except CodexCanaryLoopIntegrationError as exc:
         return _error(exc)
     except web_session_provider_authority.WebSessionProviderAuthorityError as exc:
@@ -233,6 +249,10 @@ async def loop_sessions_delete(session_id: str, request: Request):
     legacy.check_internal_auth(request)
     try:
         with INTEGRATION._session_lock:
+            if (blocked := _gm02_fence.target_rejection(
+                request, _gm02_fence.Operation.SESSION_DELETE, INTEGRATION.session_authority, session_id,
+            )) is not None:
+                return blocked
             return web_session_delete.delete_conversation(
                 INTEGRATION.session_authority,
                 session_id,
@@ -363,5 +383,7 @@ web_session_fork_routes.install(app, legacy, INTEGRATION.session_authority, INTE
 if LEDGER_SERVICES is not None:
     LEDGER_SERVICES.install_reader(app, check_auth=legacy.check_internal_auth, prefix='/loop')
 
+# The shared POST uses the fence on the serving wrapper, including on direct internal requests.
+app.add_api_route("/loop/config", legacy.loop_config_update, methods=["POST"])
 app.mount("/", legacy.app)
 
