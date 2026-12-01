@@ -319,5 +319,7 @@ web_session_fork_routes.install(app, legacy, AUTHORITY, _SESSION_LOCK)
 
 # The shared POST uses the fence on the serving wrapper, including on direct internal requests.
 app.add_api_route("/loop/config", legacy.loop_config_update, methods=["POST"])
+from backend import provider_settings
+provider_settings.install_loop_config_write(app, legacy)
 app.mount("/", legacy.app)
 
