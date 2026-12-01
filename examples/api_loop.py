@@ -461,6 +461,10 @@ def _validate_updated_config(cfg, render_mvp):
             raise HTTPException(status_code=400, detail=exc.category) from None
 
 
+def _history_command_context():
+    return {'history_default': HISTORY_N, 'routes': env_routes()}
+
+
 def _update_config_command(body, command, bindings, recover):
     from backend.session_lifecycle_codec import check
     from backend.session_lifecycle_command_bindings import ConfigCommandBindings
@@ -486,7 +490,7 @@ def _update_config_command(body, command, bindings, recover):
     return bindings.run(command, action='api-history-update', target='api-config', provider='api', body=body,
                         policy=f'api-history-v1:{"render" if render_mvp else "local"}', path=LOOP_CONFIG,
                         transform=transform, validate=lambda cfg, _p, _body: _validate_updated_config(cfg, render_mvp),
-                        context=lambda: {'history_default': HISTORY_N, 'routes': env_routes()}, recover=recover)
+                        context=_history_command_context, recover=recover)
 
 
 def update_config(body: dict[str, Any], *, command=None, bindings=None, recover=False) -> dict[str, Any]:
