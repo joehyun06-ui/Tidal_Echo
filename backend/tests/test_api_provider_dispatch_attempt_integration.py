@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from contextlib import contextmanager, redirect_stderr
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import io
@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend import api_mcp_model
+from backend.api_provider_capabilities import provider_inference_capability
 from backend.api_provider_dispatch_attempts import ProviderAttemptStore, TABLE
 from backend.api_web_generation import ApiWebRuntime
 from backend.tests import test_api_provider_dispatch_attempts as fixture
@@ -68,6 +69,7 @@ class LoopbackProvider:
     def __init__(self):
         self.responses = deque()
         self.calls = []
+        self.request_header_names = []
         self.seen = threading.Event()
         self.release = threading.Event()
         fixture_server = self
@@ -78,6 +80,7 @@ class LoopbackProvider:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                fixture_server.request_header_names.append(frozenset(name.lower() for name in self.headers))
                 fixture_server.calls.append((self.path, json.loads(body), self.headers.get("Idempotency-Key")))
                 response = fixture_server.responses.popleft() if fixture_server.responses else reply({}, 500)
                 self.send_response(response.status)
@@ -106,6 +109,14 @@ class LoopbackProvider:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(2)
+
+
+def assert_inference_wire_headers(test, server):
+    library_headers = {"host", "accept", "accept-encoding", "connection", "user-agent", "content-length"}
+    test.assertEqual(len(server.request_header_names), len(server.calls))
+    test.assertTrue(server.request_header_names)
+    for names in server.request_header_names:
+        test.assertEqual(names - library_headers, {"authorization", "content-type"})
 
 
 @contextmanager
@@ -225,6 +236,7 @@ class ProviderAttemptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(path.endswith("/responses" if protocol == "responses" else "/chat/completions"))
                 self.assertEqual(payload["stream"], stream)
                 self.assertIsNone(idempotency)
+        assert_inference_wire_headers(self, self.server)
 
     async def test_only_existing_unsupported_route_fallback_creates_second_attempt(self):
         routes = [{**fixture.ROUTE, "url": self.server.url, "model": model} for model in ("model-first", "model-second")]
@@ -243,6 +255,7 @@ class ProviderAttemptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         saved = runtime.store.notification(fixture.SID, mid)["message"]
         self.assertEqual(saved["meta"]["api"]["fallback_from"], ["model-first"])
         self.assertEqual(len(self.server.calls), 2)
+        assert_inference_wire_headers(self, self.server)
 
     async def test_explicit_errors_and_ambiguous_statuses_keep_existing_policy(self):
         runtime = self.runtime()
@@ -250,7 +263,10 @@ class ProviderAttemptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.loop.main_chain = lambda: routes
         for code, expected in ((400, "explicit_failed"), (408, "uncertain"), (429, "uncertain"), (500, "uncertain")):
             with self.subTest(code=code):
-                self.server.responses.append(reply({"error": {"message": "synthetic-provider-body"}}, code))
+                response = reply({"error": {"message": "synthetic-provider-body"}}, code)
+                self.server.responses.append(replace(response, headers=(
+                    ("x-request-id", "synthetic-trace"), ("request-id", "synthetic-request"),
+                )))
                 _, status, rows = await self.run_job(runtime)
                 self.assertEqual(len(rows), 1)
                 row, = rows
@@ -258,6 +274,9 @@ class ProviderAttemptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["status"], "failed")
                 self.assertEqual(status["upstream_result_unknown"], expected == "uncertain")
         self.assertEqual(len(self.server.calls), 4)
+        capability = provider_inference_capability(self.server.url, "chat", streaming=False)
+        self.assertEqual((capability.idempotency, capability.safe_retry_uncertain), ("unverified", False))
+        assert_inference_wire_headers(self, self.server)
 
     async def test_provider_echoed_identifiers_stay_out_of_ab_logs(self):
         self.server.responses.append(reply({"error": {"code": fixture.ROUTE["key"], "type": self.server.url}}, 400))

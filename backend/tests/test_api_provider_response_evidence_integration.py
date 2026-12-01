@@ -16,9 +16,11 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend import api_mcp_model
+from backend.api_provider_capabilities import provider_inference_capability
 from backend.api_provider_dispatch_attempts import ProviderAttemptStore
 from backend.api_provider_response_evidence import SCHEMA, TABLE
 from backend.api_web_generation import ApiWebRuntime
+from backend.session_lifecycle_runtime_store_observation import RuntimeStoreReader
 from backend.tests import test_api_provider_dispatch_attempt_integration as loopback
 from backend.tests import test_api_provider_dispatch_attempts as ab
 from backend.tests import test_api_web_generation_admission as aa
@@ -77,7 +79,7 @@ class ProviderResponseEvidenceIntegrationTests(unittest.IsolatedAsyncioTestCase)
         runtime = self.runtime()
         self.assertIsNone(runtime.usage_collector)
         for identity, status in (
-            ({"model": ab.ROUTE["model"], "id": "chat-1"}, "observed"),
+            ({"model": ab.ROUTE["model"], "id": "resp_abc"}, "observed"),
             (CLAIM, "observed"),
             ({"id": "chat-2"}, "partial"),
             ({"model": "returned"}, "partial"),
@@ -92,6 +94,12 @@ class ProviderResponseEvidenceIntegrationTests(unittest.IsolatedAsyncioTestCase)
                 self.assertEqual((attempt["requested_model"], generation["model"]), (ab.ROUTE["model"],) * 2)
                 self.assertEqual((row["message_id"], row["attempt_index"]), (mid, 1))
                 self.assert_identity(row, status, identity.get("model"), identity.get("id"))
+                capability = provider_inference_capability(self.server.url, "chat", streaming=False)
+                self.assertEqual((capability.idempotency, capability.safe_retry_uncertain), ("unverified", False))
+                if identity.get("id") == "resp_abc":
+                    reader = RuntimeStoreReader(enabled=True, relay=self.path)
+                    self.assertFalse(reader.runtime_consumption_verified)
+                    self.assertIsNone(reader.observe_api(ab.SID, mid).target_actually_consumed_packet)
                 self.assertNotIn("provider_response_id", generation)
                 saved = runtime.store.notification(ab.SID, mid)["message"]
                 self.assertNotIn("provider_response_id", saved["meta"])
@@ -100,7 +108,8 @@ class ProviderResponseEvidenceIntegrationTests(unittest.IsolatedAsyncioTestCase)
                     original = conn.execute("SELECT meta FROM messages WHERE id=?", (mid,)).fetchone()[0]
                 self.assertNotIn("provider_response_id", original)
                 self.assertNotIn("reported_model", original)
-        self.assertTrue(all(call[2] is None for call in self.server.calls))
+        self.assertEqual(len(self.server.calls), 5)
+        loopback.assert_inference_wire_headers(self, self.server)
 
     async def test_invalid_identity_and_secret_reflection_do_not_change_success(self):
         append = Mock(return_value=True)
@@ -236,11 +245,14 @@ class ProviderResponseEvidenceIntegrationTests(unittest.IsolatedAsyncioTestCase)
             self.server.responses.append(tool(1))
             if not fail_tool:
                 self.server.responses.append(loopback.reply(CLAIM, 500))
-            _, generation, attempts, (row,) = await self.run_job(runtime, mcp=self.mcp_context(fail=fail_tool))
+            mcp = self.mcp_context(fail=fail_tool)
+            _, generation, attempts, (row,) = await self.run_job(runtime, mcp=mcp)
+            mcp.invoke.assert_awaited_once()
             self.assertTrue(generation["upstream_result_unknown"])
             self.assertEqual([a["state"] for a in attempts], ["completed"] if fail_tool else ["completed", "uncertain"])
             self.assertEqual((row["attempt_index"], row["provider_response_id"]), (1, "provider-round-1"))
         self.assertEqual(len(self.server.calls), 9)
+        loopback.assert_inference_wire_headers(self, self.server)
 
     async def test_mcp_streaming_both_protocols(self):
         self.loop.STREAM_OUTPUT = True
@@ -257,6 +269,8 @@ class ProviderResponseEvidenceIntegrationTests(unittest.IsolatedAsyncioTestCase)
             _, generation, (attempt,), (row,) = await self.run_job(runtime, mcp=self.mcp_context())
             self.assertEqual((attempt["surface"], generation["status"]), ("mcp", "completed"))
             self.assert_identity(row, "observed", *CLAIM.values())
+        self.assertEqual(len(self.server.calls), 2)
+        loopback.assert_inference_wire_headers(self, self.server)
 
     def collector(self, append):
         return ApiCollector(SimpleNamespace(append=append), [
