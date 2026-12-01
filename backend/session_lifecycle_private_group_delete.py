@@ -1,12 +1,13 @@
 """Explicit, fixture-only GM-02L deletion from an immutable GM-02M request packet."""
 
 from dataclasses import asdict
+import hmac
 from pathlib import Path
 from types import MappingProxyType
 
 from .session_lifecycle_api_group_delete import (
     ACTION, POLICY, ApiVersionGroupDeletion, ApiVersionGroupDeletionReceipt,
-    ApiVersionGroupDeletionRequest, ApiVersionGroupDeleteSnapshot, _parameters,
+    ApiVersionGroupDeletionRequest, ApiVersionGroupDeleteSnapshot, _authorize, _parameters, _snapshot_seal,
     prepare_api_group_deletion, publish_api_group_deletion,
 )
 from .session_lifecycle_api_group_delete_plan import GroupCleanupPlan
@@ -156,17 +157,13 @@ def _snapshot(obj, root, relay_db):
     }))
 
 
-def _rehydrate(packet, reference, access, *, principal, auth_context, bindings, relay_db):
-    check(type(packet) is PrivateRequestPacketV1 and packet.schema == SCHEMA and packet.version == VERSION
-          and packet.contract == CONTRACT and packet.contract_version == CONTRACT_VERSION
-          and packet.access == access and packet.access.request_id == reference.request_id,
-          'invalid group delete packet contract or scope')
-    values = _values(packet.arguments, 'request', 'snapshot', 'cleanup_plan_digest', 'command')
+def _rehydrate(arguments, created_at, access, *, principal, auth_context, bindings, relay_db):
+    values = _values(arguments, 'request', 'snapshot', 'cleanup_plan_digest', 'command')
     request = ApiVersionGroupDeletionRequest(
         request_id=access.request_id, root=access.target, principal=principal, auth_context=auth_context,
         **_values(values['request'], 'version', 'deleted_at', 'fallback_session_id'),
     )
-    check(packet.created_at == _packet_time(request), 'invalid group delete packet time binding')
+    check(created_at == _packet_time(request), 'invalid group delete packet time binding')
     snapshot = _snapshot(values['snapshot'], request.root, relay_db)
     check(sha256(values['cleanup_plan_digest']) == _digest_plan(bindings, snapshot.cleanup),
           'group delete packet cleanup plan mismatch')
@@ -227,7 +224,7 @@ class PrivateApiGroupDelete:
         check(type(access) is PacketAccess and access == expected, 'group delete packet access mismatch')
 
     def prepare(self, *, root, request_id, principal, auth_context, deleted_at,
-                fallback_session_id=None, access):
+                fallback_session_id=None, access, ingress=None):
         path, _ = self._resources()
         self._check_access(access, root=root, request_id=request_id, principal=principal, auth_context=auth_context)
         with self._session_lock:
@@ -239,18 +236,41 @@ class PrivateApiGroupDelete:
             self._bindings.authorize(command)
             return self._store.prepare(access, contract=CONTRACT, contract_version=CONTRACT_VERSION,
                                        created_at=_packet_time(request),
-                                       arguments=_arguments(request, snapshot, command, self._bindings))
+                                       arguments=_arguments(request, snapshot, command, self._bindings), ingress=ingress)
 
-    def execute(self, root, reference, *, access, principal, auth_context, recover=False) -> ApiVersionGroupDeletionReceipt:
+    def _retry_ingress_prepare(self, root, *, access, principal, auth_context, deleted_at, ingress):
+        path, _ = self._resources()
+        self._check_access(access, root=root, request_id=access.request_id, principal=principal,
+                           auth_context=auth_context)
+
+        def verify(arguments):
+            request, snapshot, command = _rehydrate(arguments, deleted_at, access, principal=principal,
+                                                      auth_context=auth_context, bindings=self._bindings, relay_db=path)
+            check(hmac.compare_digest(snapshot.seal, _snapshot_seal(self._bindings, snapshot, request)),
+                  'invalid group deletion snapshot seal')
+            _authorize(request, self._guard, snapshot.group, command.command_digest)
+            self._bindings.authorize(command)
+
+        with self._session_lock:
+            return self._store._retry_prepare(access, contract=CONTRACT, contract_version=CONTRACT_VERSION,
+                                              created_at=deleted_at, verify_original=verify, ingress=ingress)
+
+    def execute(self, root, reference, *, access, principal, auth_context, recover=False,
+                ingress_scope=None) -> ApiVersionGroupDeletionReceipt:
         path, namespace = self._resources()
         check(type(reference) is PacketReference and type(recover) is bool,
               'explicit group delete packet reference and recovery mode required')
         self._check_access(access, root=root, request_id=reference.request_id, principal=principal,
                            auth_context=auth_context)
         with self._session_lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
-            request, snapshot, command = _rehydrate(packet, reference, access, principal=principal,
-                                                     auth_context=auth_context, bindings=self._bindings, relay_db=path)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
+            check(type(packet) is PrivateRequestPacketV1 and packet.schema == SCHEMA and packet.version == VERSION
+                  and packet.contract == CONTRACT and packet.contract_version == CONTRACT_VERSION
+                  and packet.access == access and packet.access.request_id == reference.request_id,
+                  'invalid group delete packet contract or scope')
+            request, snapshot, command = _rehydrate(packet.arguments, packet.created_at, access, principal=principal,
+                                                    auth_context=auth_context, bindings=self._bindings, relay_db=path)
             deletion = ApiVersionGroupDeletion(request, snapshot, command, self._bindings, self._guard, path,
                                                 self._session_lock, recover)
             return publish_api_group_deletion(self._authority, root, path, deletion,

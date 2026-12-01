@@ -33,6 +33,7 @@ from backend import (
     provider_route_classification_probe,
     session_lifecycle_http_global_config as _gm02_http,
     session_lifecycle_http_structural_sessions as _gm02_structural,
+    session_lifecycle_http_versions as _gm02_versions,
     web_provider_capabilities,
 )
 
@@ -446,18 +447,24 @@ async def app_conversation_versions(request: Request):
 
 @app.post("/app/sessions/{session_id}/versions")
 async def app_message_version(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_versions.outer(request, "create", session_id, relay=relay_app)
     relay_app.check_auth(request)
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/versions", method="POST", body=await request.json())
 
 @app.post("/app/sessions/{session_id}/version-selection")
 async def app_version_selection(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_versions.outer(request, "selection", session_id, relay=relay_app)
     relay_app.check_auth(request)
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/version-selection", method="POST", body=await request.json())
 
 @app.delete("/app/conversations/{session_id}")
 async def app_conversation_delete(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_versions.outer(request, "group-delete", session_id, relay=relay_app)
     relay_app.check_auth(request)
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/conversations/{encoded}", method="DELETE")

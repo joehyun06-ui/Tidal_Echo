@@ -18,6 +18,7 @@ from backend import autonomous_wake_session_guard
 from backend import web_session_delete
 from backend import web_session_provider_authority
 from backend import session_lifecycle_http_structural_sessions as _gm02_structural
+from backend import session_lifecycle_http_versions as _gm02_versions
 from examples import api_loop as legacy
 
 
@@ -191,6 +192,13 @@ async def loop_sessions_patch(session_id: str, request: Request):
             return _public_sessions()
     except web_session_provider_authority.WebSessionProviderAuthorityError as error:
         return _authority_error(error)
+
+
+def install_gm02_version_candidate(*, create, selection, delete, principal, auth_context):
+    fixture = _gm02_versions.VersionHttpFixture(create, selection, delete, principal, auth_context)
+    if create._session_lock is not _SESSION_LOCK or create._authority.legacy is not legacy:
+        raise TypeError("explicit API authority and the guard's session lock required")
+    app.state.gm02_version_http = fixture
 
 
 def install_gm02_structural_candidate(*, delete, fork, principal, auth_context):
