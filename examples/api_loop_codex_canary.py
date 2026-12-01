@@ -16,6 +16,7 @@ from backend import memory_formation_v2_loopback
 from backend import memory_hierarchy_refinement_loopback
 from backend import memory_hierarchy_summary_loopback_v2
 from backend import web_session_delete, web_session_provider_authority
+from backend.api_web_generation_admission import VERSION as API_ADMISSION_VERSION
 from backend.api_web_generation import ApiWebRuntime, ApiGenerationError
 from backend.codex_canary_loop_integration import (
     CodexCanaryLoopIntegrationError,
@@ -185,7 +186,10 @@ async def loop_sessions(request: Request):
         return await legacy._gm02_session_loop(request, "basis", None, allow_fixture=False)
     if _gm02_fence.authenticate_read(request, legacy.check_internal_auth, legacy.API_LOOP_INTERNAL_TOKEN):
         with INTEGRATION._session_lock:
-            return _gm02_fence.provider_projection(INTEGRATION.session_authority)
+            projection = _gm02_fence.provider_projection(INTEGRATION.session_authority)
+            if isinstance(projection, dict):
+                projection["api_runtime_admission"] = API_ADMISSION_VERSION
+            return projection
     try:
         return _public_sessions()
     except web_session_provider_authority.WebSessionProviderAuthorityError as exc:

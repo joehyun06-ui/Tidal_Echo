@@ -1,4 +1,4 @@
-"""Durable, at-most-once API Web runs. No provider retries or memory policy changes."""
+"""Canonical SQL state for API Web admission, claim and completion."""
 from __future__ import annotations
 
 import asyncio
@@ -14,8 +14,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import api_web_generation_admission as admission
+from .session_lifecycle_codec import strictly_load
+
 TERMINAL = {"completed", "interrupted", "failed"}
 MAX_TEXT = 64000
+QUEUE_TTL_SECONDS = 45
 
 
 class ApiGenerationError(RuntimeError):
@@ -58,12 +62,27 @@ def input_messages(legacy, sid, mid, text):
 
 class Store:
     def __init__(self, path):
-        self.path = str(path)
+        self.path = str(Path(path).absolute())
+
+    def _connection(self, *, mode="rw"):
+        readonly = mode == "ro"
+        conn = sqlite3.connect(Path(self.path).as_uri() + "?mode=" + mode, uri=True,
+                               timeout=5, isolation_level=None)
+        try:
+            databases = [(name, path) for _, name, path in conn.execute("PRAGMA database_list")]
+            if databases != [("main", str(Path(self.path).resolve(strict=True)))]:
+                raise ApiGenerationError("generation_unavailable", 503)
+            conn.row_factory = sqlite3.Row
+            if readonly:
+                conn.execute("PRAGMA query_only=ON")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     @contextmanager
-    def db(self):
-        conn = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+    def db(self, *, mode="rw"):
+        conn = self._connection(mode=mode)
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -72,7 +91,7 @@ class Store:
             conn.close()
 
     def initialize(self):
-        with self.db() as conn:
+        with self.db(mode="rwc") as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS api_web_generations (
                 message_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
                 status TEXT NOT NULL, created_at REAL NOT NULL, started_at REAL,
@@ -85,42 +104,122 @@ class Store:
     def recover(self):
         with self.db() as conn:
             conn.execute("""UPDATE api_web_generations SET status='failed', ended_at=?,
-                error='api_process_restarted', upstream_unknown=(started_at IS NOT NULL)
+                error='api_process_restarted', upstream_unknown=(status IN ('running','stopping'))
                 WHERE status IN ('queued','running','stopping')""", (time.time(),))
 
     def accept(self, session_id, text, meta):
         """Reserve both canonical input and job in one transaction, before dispatch."""
         with self.db() as conn:
-            self._expire_queue(conn, session_id)
-            if conn.execute("SELECT 1 FROM api_web_closed_sessions WHERE session_id=?", (session_id,)).fetchone():
-                raise ApiGenerationError("generation_not_found", 404)
-            if conn.execute("SELECT 1 FROM api_web_generations WHERE session_id=? AND status IN ('queued','running','stopping')", (session_id,)).fetchone():
-                raise ApiGenerationError("generation_busy")
-            if conn.execute("SELECT count(*) FROM api_web_generations WHERE status IN ('queued','running','stopping')").fetchone()[0] >= 32:
-                raise ApiGenerationError("generation_unavailable", 503)
-            now = time.time()
-            cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
-            mid = cur.lastrowid
-            meta = {**meta, "api_generation_id": f"api-gen-{mid}"}
-            conn.execute("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), mid))
-            conn.execute("INSERT INTO api_web_generations(message_id,session_id,status,created_at) VALUES (?,?,'queued',?)", (mid, session_id, now))
-            return {"id": mid, "ts": stamp(now), "direction": "in", "kind": "user", "text": text, "meta": meta}
+            return self._accept(conn, session_id, text, meta)
+
+    def _accept(self, conn, session_id, text, meta):
+        self._expire_queue(conn, session_id)
+        if conn.execute("SELECT 1 FROM api_web_closed_sessions WHERE session_id=?", (session_id,)).fetchone():
+            raise ApiGenerationError("generation_not_found", 404)
+        if conn.execute("SELECT 1 FROM api_web_generations WHERE session_id=? AND status IN ('queued','running','stopping')", (session_id,)).fetchone():
+            raise ApiGenerationError("generation_busy")
+        if conn.execute("SELECT count(*) FROM api_web_generations WHERE status IN ('queued','running','stopping')").fetchone()[0] >= 32:
+            raise ApiGenerationError("generation_unavailable", 503)
+        now = time.time()
+        cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
+        mid = cur.lastrowid
+        meta = {**meta, "api_generation_id": f"api-gen-{mid}"}
+        conn.execute("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), mid))
+        conn.execute("INSERT INTO api_web_generations(message_id,session_id,status,created_at) VALUES (?,?,'queued',?)", (mid, session_id, now))
+        return {"id": mid, "ts": stamp(now), "direction": "in", "kind": "user", "text": text, "meta": meta}
+
+    def accept_idempotent(self, request, *, context_metadata):
+        """Bind one Web send to its canonical message and queued job."""
+        sha = request.sha
+        with self.db() as conn:
+            if not self._has_table(conn, admission.TABLE):
+                conn.execute(admission.RECEIPT_SQL)
+            receipt = conn.execute(
+                "SELECT * FROM gm02aa_api_admission_receipts WHERE request_id=?", (request.request_id,),
+            ).fetchone()
+            if receipt is not None:
+                return self._admission_replay(conn, receipt, request.session_id, sha)
+            meta = {**context_metadata(), **request.metadata()}
+            message = self._accept(conn, request.session_id, request.text, meta)
+            mid = message["id"]
+            job = conn.execute("SELECT created_at FROM api_web_generations WHERE message_id=?", (mid,)).fetchone()
+            conn.execute("""INSERT INTO gm02aa_api_admission_receipts
+                (request_id, request_sha, session_id, message_id, generation_id, created_at, version)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (request.request_id, sha, request.session_id, mid, f"api-gen-{mid}",
+                 job["created_at"], admission.VERSION))
+            return message
+
+    @staticmethod
+    def _admission_replay(conn, receipt, sid, sha):
+        if (receipt["version"], receipt["session_id"], receipt["request_sha"]) != (admission.VERSION, sid, sha):
+            raise ApiGenerationError("admission_conflict")
+        mid = receipt["message_id"]
+        gid = f"api-gen-{mid}"
+        msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+        job = conn.execute("SELECT * FROM api_web_generations WHERE message_id=?", (mid,)).fetchone()
+        if (msg is None or job is None or receipt["generation_id"] != gid
+                or job["session_id"] != sid or job["created_at"] != receipt["created_at"]):
+            raise ApiGenerationError("admission_conflict")
+        try:
+            message = dict(msg)
+            raw_meta = message["meta"]
+            if type(raw_meta) is not str or message["ts"] != stamp(job["created_at"]):
+                raise ValueError()
+            meta = strictly_load(raw_meta.encode("utf-8"), 2 * admission.MAX_BODY_BYTES)
+            source = {**meta, "direction": message["direction"], "kind": message["kind"]}
+            if (any(source.get(key) != value for key, value in admission.WEB_SOURCE.items())
+                    or meta["api_session"] != sid or meta["api_generation_id"] != gid
+                    or admission.request_sha(message["text"], meta) != sha):
+                raise ValueError()
+        except (KeyError, ValueError, TypeError, OverflowError, OSError, RecursionError):
+            raise ApiGenerationError("admission_conflict") from None
+        message["meta"] = meta
+        return message
 
     def _expire_queue(self, conn, session_id):
-        # A delayed/failed internal dispatch must never leave the composer stuck.
-        # Expired jobs cannot later be claimed; no inference is repeated.
+        # Expired jobs cannot later be claimed.
+        now = time.time()
         conn.execute("""UPDATE api_web_generations SET status='failed',ended_at=?,error='api_dispatch_not_started'
-            WHERE session_id=? AND status='queued' AND created_at<?""", (time.time(), session_id, time.time() - 45))
+            WHERE session_id=? AND status='queued' AND created_at<?""", (now, session_id, now - QUEUE_TTL_SECONDS))
 
-    def get(self, session_id, mid=None):
-        with self.db() as conn:
-            self._expire_queue(conn, session_id)
+    @contextmanager
+    def _read_db(self):
+        if not Path(self.path).exists():
+            yield None
+            return
+        conn = self._connection(mode="ro")
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _has_table(conn, name):
+        return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?",
+                            (name,)).fetchone() is not None
+
+    def read(self, session_id, mid=None):
+        with self._read_db() as conn:
+            if conn is None or not self._has_table(conn, "api_web_generations"):
+                return None
             query = "SELECT * FROM api_web_generations WHERE session_id=?"
             params = [session_id]
             if mid is not None:
-                query += " AND message_id=?"; params.append(mid)
+                query += " AND message_id=?"
+                params.append(mid)
             row = conn.execute(query + " ORDER BY message_id DESC LIMIT 1", params).fetchone()
             return dict(row) if row else None
+
+    # Existing internal callers also use the read-only lookup.
+    get = read
+
+    def has_admission(self, mid):
+        with self._read_db() as conn:
+            return (conn is not None and self._has_table(conn, admission.TABLE)
+                    and conn.execute("SELECT 1 FROM gm02aa_api_admission_receipts WHERE message_id=?",
+                                     (mid,)).fetchone() is not None)
 
     def claim(self, sid, mid, expected_text):
         with self.db() as conn:
@@ -141,6 +240,7 @@ class Store:
 
     def stop(self, sid, mid):
         with self.db() as conn:
+            self._expire_queue(conn, sid)
             row = conn.execute("SELECT * FROM api_web_generations WHERE session_id=? AND message_id=?", (sid, mid)).fetchone()
             if row is None:
                 raise ApiGenerationError("generation_not_found", 404)
@@ -180,7 +280,8 @@ class Store:
             row = conn.execute("SELECT * FROM messages WHERE id=?", (job["reply_id"],)).fetchone() if job else None
             if not row:
                 raise ApiGenerationError("generation_not_found", 404)
-            conn.execute("UPDATE api_web_generations SET notified=1 WHERE message_id=?", (mid,))
+            if not job["notified"]:
+                conn.execute("UPDATE api_web_generations SET notified=1 WHERE message_id=?", (mid,))
             msg = dict(row); msg["meta"] = json.loads(msg["meta"])
             return {"message": msg, "duplicate": bool(job["notified"])}
 
@@ -218,9 +319,12 @@ class ApiWebRuntime:
         if self.tasks: await asyncio.gather(*self.tasks.values(), return_exceptions=True)
 
     def status(self, sid, mid=None):
-        job = self.store.get(sid, mid)
+        job = self.store.read(sid, mid)
         generation = snapshot = None
         if job:
+            expiry = job["created_at"] + QUEUE_TTL_SECONDS
+            if job["status"] == "queued" and expiry < time.time():
+                job.update(status="failed", error="api_dispatch_not_started", ended_at=expiry)
             mid = job["message_id"]
             terminal = job["status"] in TERMINAL
             generation = {"id": f"api-gen-{mid}", "provider": "api", "canonical_message_id": mid,
