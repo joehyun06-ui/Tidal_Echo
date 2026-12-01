@@ -788,6 +788,7 @@ async def stream_responses(route: dict[str, str], messages: list[dict[str, str]]
                         if not isinstance(event, dict):
                             raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
                         event_type = str(event.get("type") or "")
+                        attempt.observe_response_progress(event)
                         if event_type == "response.output_text.delta":
                             chunk = event.get("delta")
                             if not isinstance(chunk, str):
@@ -800,7 +801,7 @@ async def stream_responses(route: dict[str, str], messages: list[dict[str, str]]
                         if event_type == "response.completed":
                             response = event.get("response")
                             if isinstance(response, dict):
-                                usage_ledger_capture.reported_model(response.get('model'))
+                                usage_ledger_capture.reported_model(attempt.observe_response_identity(response))
                                 usage_ledger_capture.usage(response.get('usage'))
                                 if isinstance(response.get("usage"), dict):
                                     usage = response["usage"]
@@ -885,7 +886,8 @@ async def complete_responses(
                     data = json.loads(bytes(raw))
                     if isinstance(data, dict):
                         usage_ledger_capture.usage(data.get('usage'))
-                        usage_ledger_capture.reported_model(data.get('model'))
+                        usage_ledger_capture.reported_model(
+                            attempt.observe_response_identity(data, eligible=data.get("status") == "completed"))
         except asyncio.CancelledError:
             raise
         except (ModelRouteError, AttemptEvidenceError):
@@ -944,7 +946,7 @@ async def stream_chat(route: dict[str, str], messages: list[dict[str, str]], sin
                             raise ModelRouteError("invalid_stream_response", "dispatch_uncertain") from None
                         if not isinstance(ev, dict) or not isinstance(ev.get("choices"), list):
                             raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
-                        usage_ledger_capture.reported_model(ev.get('model'))
+                        usage_ledger_capture.reported_model(attempt.observe_response_identity(ev))
                         usage_ledger_capture.usage(ev.get('usage'))
                         if isinstance(ev.get("usage"), dict):
                             usage = ev["usage"]
@@ -1021,7 +1023,7 @@ async def complete_chat(route: dict[str, str], messages: list[dict[str, str]], *
                     data = json.loads(bytes(raw))
                     if isinstance(data, dict):
                         usage_ledger_capture.usage(data.get('usage'))
-                        usage_ledger_capture.reported_model(data.get('model'))
+                        usage_ledger_capture.reported_model(attempt.observe_response_identity(data))
         except asyncio.CancelledError:
             raise
         except (ModelRouteError, AttemptEvidenceError):

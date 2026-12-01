@@ -11,6 +11,8 @@ import sqlite3
 import time
 from types import MappingProxyType
 
+from . import api_provider_response_evidence as response_evidence
+
 
 TABLE = "gm02ab_api_provider_attempts"
 SCHEMA = """CREATE TABLE gm02ab_api_provider_attempts (
@@ -62,9 +64,7 @@ def _identifier(value):
 
 
 def _model_name(value):
-    # Compatible providers can expose readable, non-ASCII model aliases.
-    if (type(value) is not str or not 1 <= len(value) <= 160 or "://" in value
-            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+    if not response_evidence.bounded_model_name(value):
         raise AttemptEvidenceError()
     return value
 
@@ -72,11 +72,14 @@ def _model_name(value):
 class ProviderAttemptStore:
     """Canonical relay SQLite evidence with a caller-supplied stable HMAC key."""
 
-    def __init__(self, path, *, identity_key):
+    def __init__(self, path, *, identity_key, response_evidence=False):
         if type(identity_key) is not bytes or len(identity_key) < 32:
             raise ValueError("provider attempt identity key unavailable")
         self.path = Path(path).resolve()
         self._identity_key = identity_key
+        if type(response_evidence) is not bool:
+            raise ValueError("invalid provider response evidence option")
+        self._response_evidence_enabled = response_evidence
 
     @contextmanager
     def _connection(self, *, readonly=False):
@@ -97,12 +100,12 @@ class ProviderAttemptStore:
             conn.close()
 
     @staticmethod
-    def _schema_present(conn):
+    def _schema_present(conn, table=TABLE, schema=SCHEMA):
         row = conn.execute("SELECT type, sql FROM main.sqlite_schema WHERE name=? COLLATE NOCASE",
-                           (TABLE,)).fetchone()
+                           (table,)).fetchone()
         if row is None:
             return False
-        if tuple(row) != ("table", SCHEMA):
+        if tuple(row) != ("table", schema):
             raise AttemptEvidenceError()
         return True
 
@@ -110,6 +113,11 @@ class ProviderAttemptStore:
         with self._connection() as conn:
             if not self._schema_present(conn):
                 conn.execute(SCHEMA)
+            if self._response_evidence_enabled and not self._response_schema_present(conn):
+                conn.execute(response_evidence.SCHEMA)
+
+    def _response_schema_present(self, conn):
+        return self._schema_present(conn, response_evidence.TABLE, response_evidence.SCHEMA)
 
     def terminalize_prior(self, epoch):
         _identifier(epoch)
@@ -159,7 +167,8 @@ class ProviderAttemptStore:
                      protocol, requested_model, route_digest, state, prepared_at)
                     VALUES (?,?,?,?,?,?,?,?,?,'prepared',?)""",
                              (mid, index, sid, f"api-gen-{mid}", epoch, surface, protocol, model, digest, time.time()))
-            return _Attempt(self, mid, index, sid, epoch)
+            identity = response_evidence.ResponseIdentity(key, url) if self._response_evidence_enabled else None
+            return _Attempt(self, mid, index, sid, epoch, response_identity=identity)
         except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, OverflowError):
             raise AttemptEvidenceError() from None
 
@@ -194,15 +203,54 @@ class ProviderAttemptStore:
                     fields += ", response_at=?, http_status=?"
                     values.extend((time.time(), status))
                 else:
+                    ended_at = time.time()
                     fields += ", ended_at=?, error_category=?, safe_fallback=?"
-                    values.extend((time.time(), error, int(fallback)))
-                changed = conn.execute(f"""UPDATE gm02ab_api_provider_attempts SET {fields}
-                    WHERE message_id=? AND attempt_index=? AND session_id=? AND runtime_epoch=? AND state=?""",
-                                       (*values, attempt.mid, attempt.index, attempt.sid, attempt.epoch, expected)).rowcount
+                    values.extend((ended_at, error, int(fallback)))
+                where = "message_id=? AND attempt_index=? AND session_id=? AND runtime_epoch=? AND state=?"
+                identity = (attempt.mid, attempt.index, attempt.sid, attempt.epoch, expected)
+                companion = None
+                if state == "completed" and self._response_evidence_enabled:
+                    companion = self._insert_response_evidence(conn, attempt, where, identity, ended_at)
+                changed = conn.execute(f"""UPDATE gm02ab_api_provider_attempts SET {fields} WHERE {where}""",
+                                       (*values, *identity)).rowcount
                 if changed != 1:
                     raise AttemptEvidenceError(uncertain=expected != "prepared")
+                if companion is not None:
+                    row = conn.execute("""SELECT e.evidence_status, e.reported_model, e.provider_response_id, e.observed_at
+                        FROM gm02ac_api_provider_response_evidence e
+                        JOIN gm02ab_api_provider_attempts a USING (message_id, attempt_index)
+                        WHERE e.message_id=? AND e.attempt_index=? AND a.state='completed'""",
+                                       (attempt.mid, attempt.index)).fetchone()
+                    if row is None or tuple(row) != companion:
+                        raise AttemptEvidenceError()
         except (AttemptEvidenceError, sqlite3.Error, OSError, ValueError):
             raise AttemptEvidenceError(uncertain=expected != "prepared") from None
+
+    def _insert_response_evidence(self, conn, attempt, where, identity, observed_at):
+        if (attempt.response_identity is None or not self._response_schema_present(conn)
+                or conn.execute(f"""SELECT 1 FROM gm02ab_api_provider_attempts WHERE {where}
+                    AND generation_id=?""", (*identity, f"api-gen-{attempt.mid}")).fetchone() is None):
+            raise AttemptEvidenceError()
+        # Guard the companion write against triggers which could alter or skip the insert.
+        if conn.execute("""SELECT 1 FROM main.sqlite_schema
+            WHERE type='trigger' AND tbl_name=? COLLATE NOCASE""", (response_evidence.TABLE,)).fetchone():
+            raise AttemptEvidenceError()
+        result = (*attempt.response_identity.result(), observed_at)
+        conn.execute("""INSERT INTO gm02ac_api_provider_response_evidence
+            (message_id, attempt_index, evidence_status, reported_model, provider_response_id, observed_at)
+            VALUES (?,?,?,?,?,?)""", (attempt.mid, attempt.index, *result))
+        return result
+
+    def response_evidence_for(self, mid):
+        if not self.path.exists():
+            return ()
+        with self._connection(readonly=True) as conn:
+            if not self._response_schema_present(conn) or not self._schema_present(conn):
+                return ()
+            rows = conn.execute("""SELECT e.* FROM gm02ac_api_provider_response_evidence e
+                JOIN gm02ab_api_provider_attempts a USING (message_id, attempt_index)
+                WHERE e.message_id=? AND a.state='completed' ORDER BY e.attempt_index""", (mid,))
+            return tuple(MappingProxyType(dict(row)) for row in rows)
 
     def attempts_for(self, mid):
         if not self.path.exists():
@@ -235,6 +283,12 @@ class _NoAttempt:
     def require_text(self, text):
         pass
 
+    def observe_response_identity(self, payload, *, eligible=True):
+        return payload.get("model")
+
+    def observe_response_progress(self, event):
+        pass
+
 
 _NO_ATTEMPT = _NoAttempt()
 
@@ -248,10 +302,24 @@ class _Attempt:
     epoch: str
     state: str = "prepared"
     http_status: int | None = None
+    response_identity: response_evidence.ResponseIdentity | None = None
+
+    def observe_response_identity(self, payload, *, eligible=True):
+        if self.state != "response_received":
+            return None
+        if self.response_identity is None:
+            return payload.get("model")
+        return self.response_identity.observe(payload, eligible=eligible)
+
+    def observe_response_progress(self, event):
+        if self.response_identity is not None and self.state == "response_received":
+            self.response_identity.observe_progress(event)
 
     def move(self, state, **kwargs):
         self.store._transition(self, state, **kwargs)
         self.state = state
+        if state in ("completed", "explicit_failed", "uncertain", "not_sent"):
+            self.response_identity = None
 
     @asynccontextmanager
     async def post(self, client, url, **kwargs):

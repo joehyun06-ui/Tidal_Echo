@@ -89,7 +89,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                             if len(raw) > MAX_RESPONSE:
                                 raise McpError('model_response_too_large')
                         data = json.loads(raw)
-                        usage_ledger_capture.reported_model(data.get('model'))
+                        usage_ledger_capture.reported_model(attempt.observe_response_identity(data))
                         usage = data.get('usage') or {}
                         usage_ledger_capture.usage(data.get('usage'))
                         if responses:
@@ -125,11 +125,12 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 raise McpError('invalid_model_response')
                             if responses:
                                 kind = event.get('type')
+                                attempt.observe_response_progress(event)
                                 if kind == 'response.output_text.delta':
                                     await emit(event.get('delta'))
                                 elif kind == 'response.completed':
                                     data = event.get('response', {})
-                                    usage_ledger_capture.reported_model(data.get('model'))
+                                    usage_ledger_capture.reported_model(attempt.observe_response_identity(data))
                                     if data.get('status') not in (None, 'completed'):
                                         raise McpError('incomplete_model_response')
                                     output, usage = data.get('output', []), data.get('usage') or {}
@@ -143,7 +144,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                     if isinstance(data, dict): usage_ledger_capture.usage(data.get('usage'))
                                     raise McpError('incomplete_model_response')
                             else:
-                                usage_ledger_capture.reported_model(event.get('model'))
+                                usage_ledger_capture.reported_model(attempt.observe_response_identity(event))
                                 usage_ledger_capture.usage(event.get('usage'))
                                 if isinstance(event.get('usage'), dict):
                                     usage = event['usage']

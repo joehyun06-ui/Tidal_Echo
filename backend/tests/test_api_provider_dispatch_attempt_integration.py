@@ -36,6 +36,7 @@ class Response:
     content_type: str = "application/json"
     hold: bool = False
     truncated: bool = False
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 def reply(value, status=200):
@@ -82,6 +83,8 @@ class LoopbackProvider:
                 self.send_response(response.status)
                 self.send_header("Content-Type", response.content_type)
                 self.send_header("Content-Length", str(len(response.body) + (50 if response.truncated else 0)))
+                for name, value in response.headers:
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.flush()
                 fixture_server.seen.set()
