@@ -353,7 +353,8 @@ class PrivateVersionSelection:
         return _resources(self._enabled, self._authority, self._db, self._bindings,
                           self._guard, self._lock, self._store)
 
-    def prepare(self, root, version_id, *, request_id, principal, auth_context, created_at, access) -> PacketReference:
+    def prepare(self, root, version_id, *, request_id, principal, auth_context, created_at, access,
+                ingress=None) -> PacketReference:
         path, _ = self._resources()
         _check_access(access, selection_packet_access(self._bindings, root=root, request_id=request_id,
                                                       principal=principal, auth_context=auth_context))
@@ -375,28 +376,49 @@ class PrivateVersionSelection:
             del evidence['principal'], evidence['auth_context']
             return self._store.prepare(
                 access, contract=SELECTION_CONTRACT, contract_version=_CONTRACT_VERSION, created_at=created_at,
-                arguments=_json_data(dict(snapshot=evidence, command=_command_evidence(command))),
+                arguments=_json_data(dict(snapshot=evidence, command=_command_evidence(command))), ingress=ingress,
             )
 
+    def _selection(self, args, access, path, root, version_id, principal, auth_context, recover=False):
+        snap = _selection_snapshot(args['snapshot'], root, version_id, principal, auth_context, path)
+        fields, digest = _command_fields(args['command'])
+        check((fields['request_id'], fields['action'], fields['target'], fields['provider'],
+               fields['validation_policy'], fields['fallback_digest']) ==
+              (access.request_id, SELECTION, root, 'api', SELECTION_POLICY, self._bindings.context_digest(None)),
+              'selection packet command scope mismatch')
+        command = ConfigMutationCommand(
+            principal=principal, auth_context=auth_context, expected=snap.authority,
+            parameters=canonical_parameters(selection_command_body(snap)), **fields,
+        )
+        check(command.command_digest == digest, 'selection packet command digest mismatch')
+        return ApiVersionSelection(snap, command, self._bindings, self._guard, path, self._lock, recover)
+
+    def _retry_ingress_prepare(self, root, version_id, *, access, principal, auth_context, created_at, ingress):
+        path, _ = self._resources()
+        _check_access(access, selection_packet_access(self._bindings, root=root, request_id=access.request_id,
+                                                      principal=principal, auth_context=auth_context))
+
+        def verify(arguments):
+            args = _fields(arguments, 'snapshot', 'command')
+            selection = self._selection(args, access, path, root, version_id, principal, auth_context)
+            effect = CanonicalSelectionEffect(path, selection)
+            effect.checked_request()
+            effect.authorize()
+
+        with self._lock:
+            return self._store._retry_prepare(access, contract=SELECTION_CONTRACT,
+                                              contract_version=_CONTRACT_VERSION, created_at=created_at,
+                                              verify_original=verify, ingress=ingress)
+
     def execute(self, root, version_id, reference, *, access, principal, auth_context,
-                recover=False) -> ApiVersionSelectionReceipt:
+                recover=False, ingress_scope=None) -> ApiVersionSelectionReceipt:
         path, namespace = self._resources()
         _check_execute(reference, recover)
         _check_access(access, selection_packet_access(self._bindings, root=root, request_id=reference.request_id,
                                                       principal=principal, auth_context=auth_context))
         with self._lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
             args = _packet_fields(packet, access, reference, SELECTION_CONTRACT, 'snapshot', 'command')
-            snap = _selection_snapshot(args['snapshot'], root, version_id, principal, auth_context, path)
-            fields, digest = _command_fields(args['command'])
-            check((fields['request_id'], fields['action'], fields['target'], fields['provider'],
-                   fields['validation_policy'], fields['fallback_digest']) ==
-                  (reference.request_id, SELECTION, root, 'api', SELECTION_POLICY, self._bindings.context_digest(None)),
-                  'selection packet command scope mismatch')
-            command = ConfigMutationCommand(
-                principal=principal, auth_context=auth_context, expected=snap.authority,
-                parameters=canonical_parameters(selection_command_body(snap)), **fields,
-            )
-            check(command.command_digest == digest, 'selection packet command digest mismatch')
-            selection = ApiVersionSelection(snap, command, self._bindings, self._guard, path, self._lock, recover)
+            selection = self._selection(args, access, path, root, version_id, principal, auth_context, recover)
             return select_api_version(self._authority, root, {'version_id': version_id}, path, selection)

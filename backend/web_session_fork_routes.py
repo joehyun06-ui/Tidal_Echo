@@ -5,6 +5,7 @@ import sqlite3
 import asyncio
 import os
 from . import session_lifecycle_http_structural_sessions as structural
+from . import session_lifecycle_http_versions as version_http
 from .web_session_fork import ForkError, fork_conversation
 from . import web_message_versions as versions
 from .web_session_provider_authority import WebSessionProviderAuthorityError
@@ -14,6 +15,10 @@ from .codex_generation_store import CodexGenerationStoreError
 
 def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None):
     fork_lock = asyncio.Lock()
+
+    def version_fixture():
+        return getattr(app.state, "gm02_version_http", None) if runtime is None else None
+
     async def perform(session_id, body, *, version=False):
         try:
             async with fork_lock:
@@ -56,6 +61,8 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None):
 
     @app.post("/loop/sessions/{session_id}/versions")
     async def new_version(session_id: str, request: Request):
+        if version_http.PROTOCOL_HEADER in request.headers:
+            return await version_http.inner(request, "create", session_id, legacy=legacy, get_fixture=version_fixture)
         legacy.check_internal_auth(request)
         return await perform(session_id, await legacy.read_internal_json(request), version=True)
 
@@ -79,12 +86,16 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None):
 
     @app.post("/loop/sessions/{session_id}/version-selection")
     async def version_selection(session_id: str, request: Request):
+        if version_http.PROTOCOL_HEADER in request.headers:
+            return await version_http.inner(request, "selection", session_id, legacy=legacy, get_fixture=version_fixture)
         legacy.check_internal_auth(request)
         body = await legacy.read_internal_json(request)
         return version_call(lambda: versions.select_version(authority, session_id, body, relay_db=legacy.RELAY_DB))
 
     @app.delete("/loop/conversations/{session_id}")
     async def delete_versions(session_id: str, request: Request):
+        if version_http.PROTOCOL_HEADER in request.headers:
+            return await version_http.inner(request, "group-delete", session_id, legacy=legacy, get_fixture=version_fixture)
         legacy.check_internal_auth(request)
         operation = lambda: versions.delete_versions(authority, session_id, relay_db=legacy.RELAY_DB,
             upload_dir=os.environ.get('RELAY_UPLOAD_DIR') or None,

@@ -1,12 +1,13 @@
 """Explicit private-packet binding for fixture-only API edit/regenerate creation."""
 
 from dataclasses import asdict
+import hmac
 from pathlib import Path
 from types import MappingProxyType
 
 from .session_lifecycle_api_versions import (
     ACTION, POLICY, ApiVersionCreation, ApiVersionCreationAllocation, ApiVersionCreationSnapshot,
-    _authorize, _parameters, prepare_api_version_creation, publish_api_version,
+    _authorize, _parameters, _seal, prepare_api_version_creation, publish_api_version,
 )
 from .session_lifecycle_codec import check, integer, sha256
 from .session_lifecycle_commands import ConfigMutationCommand, _id, canonical_parameters
@@ -134,17 +135,15 @@ def _snapshot(value, allocation, path):
     return ApiVersionCreationSnapshot(**fields)
 
 
-def _rehydrate(packet, access, reference, root, principal, auth_context, path):
-    check(type(packet) is PrivateRequestPacketV1
-          and (packet.schema, packet.version, packet.contract, packet.contract_version) ==
-          (SCHEMA, VERSION, CONTRACT, CONTRACT_VERSION)
-          and packet.access == access and packet.access.request_id == reference.request_id,
-          'invalid version create packet contract or scope')
-    fields = _fields(packet.arguments, 'allocation', 'snapshot', 'command')
+def _rehydrate(arguments, access, created_at, root, principal, auth_context, path, *, source=None):
+    fields = _fields(arguments, 'allocation', 'snapshot', 'command')
     allocation = ApiVersionCreationAllocation(principal=principal, auth_context=auth_context,
                                               **_fields(fields['allocation'], *_ALLOCATION))
-    check((allocation.root, allocation.target, allocation.request_id, _packet_time(allocation)) ==
-          (root, access.target, reference.request_id, packet.created_at), 'version create packet allocation mismatch')
+    check((allocation.target, allocation.request_id, _packet_time(allocation)) ==
+          (access.target, access.request_id, created_at), 'version create packet allocation mismatch')
+    check(allocation.root == root if source is None else
+          root is None and allocation.source == source and allocation.select is True,
+          'version create packet allocation mismatch')
     snap = _snapshot(fields['snapshot'], allocation, path)
     original = _fields(fields['command'], *_COMMAND_SCOPE, *_COMMAND_DATA, 'command_digest')
     command_digest = sha256(original.pop('command_digest'))
@@ -197,7 +196,7 @@ class PrivateApiVersionCreate:
                                                  principal=principal, auth_context=auth_context)
         check(type(access) is PacketAccess and access == expected, 'version create packet access mismatch')
 
-    def prepare(self, allocation, *, access) -> PacketReference:
+    def prepare(self, allocation, *, access, ingress=None, expected_authority=None) -> PacketReference:
         path, _ = self._resources()
         check(type(allocation) is ApiVersionCreationAllocation, 'fixed API version allocation required')
         self._check_access(access, target=allocation.target, request_id=allocation.request_id,
@@ -208,22 +207,52 @@ class PrivateApiVersionCreate:
                 allocation, relay_db=path, bindings=self._bindings, guard=self._guard,
                 session_lock=self._session_lock,
             )
+            if expected_authority is not None:
+                check(snapshot.authority == expected_authority, 'stale version HTTP source metadata')
             self._bindings.authorize(command)
             return self._store.prepare(access, contract=CONTRACT, contract_version=CONTRACT_VERSION,
                                        created_at=_packet_time(allocation),
-                                       arguments=_arguments(allocation, snapshot, command))
+                                       arguments=_arguments(allocation, snapshot, command), ingress=ingress)
 
-    def execute(self, root, target, reference, *, access, principal, auth_context, recover=False) -> WriteReceipt:
+    def _retry_ingress_prepare(self, source, *, access, principal, auth_context, created_at, ingress):
+        path, _ = self._resources()
+        self._check_access(access, target=access.target, request_id=access.request_id, principal=principal,
+                           auth_context=auth_context)
+
+        def verify(arguments):
+            allocation, snap, command = _rehydrate(arguments, access, created_at, None, principal, auth_context,
+                                                    path, source=source)
+            check(hmac.compare_digest(snap.seal, _seal(self._bindings, snap, allocation)),
+                  'invalid version creation snapshot seal')
+            _authorize(allocation, self._guard, snap.group, command.command_digest)
+            self._bindings.authorize(command)
+
+        with self._session_lock:
+            return self._store._retry_prepare(access, contract=CONTRACT, contract_version=CONTRACT_VERSION,
+                                              created_at=created_at, verify_original=verify, ingress=ingress)
+
+    def execute(self, root, target, reference, *, access, principal, auth_context, recover=False,
+                ingress_scope=None, source=None) -> WriteReceipt:
         path, namespace = self._resources()
-        _id(root)
+        if source is None:
+            _id(root)
+        else:
+            _id(source)
+            check(root is None and ingress_scope is not None, 'bound version source required')
         check(type(reference) is PacketReference and type(recover) is bool,
               'explicit version create packet reference and recovery mode required')
         self._check_access(access, target=target, request_id=reference.request_id, principal=principal,
                            auth_context=auth_context)
         with self._session_lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
-            allocation, snapshot, command = _rehydrate(packet, access, reference, root, principal,
-                                                        auth_context, path)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
+            check(type(packet) is PrivateRequestPacketV1
+                  and (packet.schema, packet.version, packet.contract, packet.contract_version) ==
+                  (SCHEMA, VERSION, CONTRACT, CONTRACT_VERSION)
+                  and packet.access == access and packet.access.request_id == reference.request_id,
+                  'invalid version create packet contract or scope')
+            allocation, snapshot, command = _rehydrate(packet.arguments, access, packet.created_at, root,
+                                                        principal, auth_context, path, source=source)
             creation = ApiVersionCreation(allocation, snapshot, command, self._bindings, self._guard,
                                           path, self._session_lock, recover)
             return publish_api_version(self._authority, path, creation)
