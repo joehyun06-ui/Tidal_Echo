@@ -21,6 +21,7 @@ class Operation(Enum):
     PROVIDER_API_CONFIG = "provider-api-config"
     SESSION_CREATE = "session-create"
     SESSION_PATCH = "session-patch"
+    SESSION_CONTEXT = "session-context"
     SESSION_DELETE = "session-delete"
     SESSION_FORK = "session-fork"
     VERSION_CREATE = "version-create"

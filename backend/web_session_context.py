@@ -9,6 +9,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TEXT_LIMITS = {"user_name": 80, "assistant_name": 80, "relationship": 500,
@@ -16,6 +17,7 @@ TEXT_LIMITS = {"user_name": 80, "assistant_name": 80, "relationship": 500,
                "project": 1000, "agreements": 1000, "timezone": 80}
 SWITCHES = ("state_enabled", "relationship_enabled", "time_enabled")
 META_KEY = "web_context_v1"
+CONTEXT_SQL = "CREATE TABLE web_session_context (root_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL)"
 
 
 class ContextError(ValueError):
@@ -70,7 +72,7 @@ def database(path):
     conn = sqlite3.connect(path, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS web_session_context (root_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute(CONTEXT_SQL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
         conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
@@ -78,9 +80,32 @@ def database(path):
         conn.close()
 
 
+@contextmanager
+def readonly_database(path):
+    path = Path(path)
+    if not path.is_absolute():
+        raise ContextError("context_storage_unavailable", 503)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
+def context_table_present(conn):
+    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='web_session_context' AND type='table'").fetchone() is not None
+
+
+def context_row(conn, root):
+    return conn.execute("SELECT * FROM main.web_session_context WHERE root_id=?", (root,)).fetchone()
+
+
 def _get(conn, sid):
     root = root_id(conn, sid)
-    row = conn.execute("SELECT * FROM web_session_context WHERE root_id=?", (root,)).fetchone()
+    row = context_row(conn, root) if context_table_present(conn) else None
     return {"ok": True, "contract_version": 1, "root_id": root,
             "revision": row["revision"] if row else 0,
             "updated_at": row["updated_at"] if row else None,
@@ -88,17 +113,21 @@ def _get(conn, sid):
 
 
 def get(path, sid):
-    with database(path) as conn:
+    with readonly_database(path) as conn:
         return _get(conn, sid)
 
 
-def save(path, sid, body):
+def validate_save(body):
     if not isinstance(body, dict) or set(body) != {"revision", "config"} or type(body["revision"]) is not int or body["revision"] < 0:
         raise ContextError("context_invalid")
-    config = validate(body["config"])
+    return body["revision"], validate(body["config"])
+
+
+def save(path, sid, body):
+    revision, config = validate_save(body)
     with database(path) as conn:
         previous = _get(conn, sid)
-        if previous["revision"] != body["revision"]:
+        if previous["revision"] != revision:
             raise ContextError("context_revision_conflict", 409)
         conn.execute("INSERT OR REPLACE INTO web_session_context VALUES (?,?,?,?)",
                      (previous["root_id"], previous["revision"] + 1, json.dumps(config, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
@@ -112,7 +141,7 @@ def copy_branch(path, source, target):
 
 def copy_in_transaction(conn, source, target):
     """Commit settings with the copied history before publishing the new session."""
-    conn.execute("CREATE TABLE IF NOT EXISTS web_session_context (root_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    conn.execute(CONTEXT_SQL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
     # Versions resolve to the same root. Replayed forks never overwrite edits.
     if root_id(conn, target) != target:
         return
@@ -130,7 +159,7 @@ def delete(conn, sid):
 
 def snapshot(path, sid, device_timezone=None, *, now=None):
     now = now or datetime.now(timezone.utc)
-    with database(path) as conn:
+    with readonly_database(path) as conn:
         state = _get(conn, sid)
         config = state["config"]
         value = {"version": 1, "revision": state["revision"], "state": None, "relationship": None, "time": None}

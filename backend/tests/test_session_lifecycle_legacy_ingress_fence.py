@@ -464,12 +464,15 @@ class IngressFenceHttpTests(unittest.TestCase):
         payload = {'url': u.ROUTE_URL, 'key': 'synthetic-new-provider-fixture-value', 'model': 'unfenced'}
         self.denied(self.call('POST', '/provider/api/config', payload))
         self.assertEqual(self.raw()['main_chain'], w.INITIAL['main_chain'])
-        self.success(self.call('PATCH', f'/sessions/{ROOT}/context',
-                     {'revision': 0, 'config': web_session_context.defaults() | {'tone': 'unfenced'}}))
-        self.assertEqual(web_session_context.get(self.db, ROOT)['config']['tone'], 'unfenced')
+        self.denied(self.call('PATCH', f'/sessions/{ROOT}/context',
+                    {'revision': 0, 'config': web_session_context.defaults() | {'tone': 'fenced'}}))
+        self.assertEqual(web_session_context.get(self.db, ROOT)['revision'], 0)
         native = self.success(self.call('POST', '/sessions', {'provider': 'codex', 'title': 'Native'}))['created']
         sid = native['id']
         self.assertEqual(native['provider'], 'codex')
+        self.success(self.call('PATCH', f'/sessions/{sid}/context',
+                     {'revision': 0, 'config': web_session_context.defaults() | {'tone': 'native'}}))
+        self.assertEqual(web_session_context.get(self.db, sid)['config']['tone'], 'native')
         self.success(self.call('PATCH', f'/sessions/{sid}', {'title': 'Native updated'}))
         self.assertEqual(next(row['title'] for row in self.raw()['sessions'] if row['id'] == sid), 'Native updated')
         model = self.success(self.call('POST', f'/sessions/{sid}/model', {'model': 'native-updated'}))
