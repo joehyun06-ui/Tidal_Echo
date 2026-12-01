@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 
+from .api_provider_dispatch_attempts import SCHEMA as ATTEMPT_SQL, TABLE as ATTEMPTS
 from .api_web_generation_admission import RECEIPT_SQL as ADMISSION_SQL, TABLE as ADMISSION_RECEIPTS
 from .channel_store import CORE_V1_TABLE_DDL
 from .session_lifecycle_api_delete_plan import (
@@ -36,7 +37,7 @@ POINTERS = {**_MESSAGE_POINTERS, 'kelivo_requests': ('user_message_id', 'assista
 # The fixture lane admits reviewed bookkeeping schemas and simple structural FKs.
 # Tables with unreviewed ownership semantics are rejected even when empty.
 KNOWN_TABLES = (set(REFERENCES) | set(POINTERS) | _MEMORY_REFS | set(CORE_V1_TABLE_DDL) |
-                {PROOF, ADMISSION_RECEIPTS, GENERATION, OPERATIONS, 'messages', 'sqlite_sequence', 'schema_migrations',
+                {PROOF, ADMISSION_RECEIPTS, ATTEMPTS, GENERATION, OPERATIONS, 'messages', 'sqlite_sequence', 'schema_migrations',
                  'push_subscriptions', 'gm02c_head', 'gm02c_intent', 'gm02b_lifecycle_meta',
                  'codex_generation_schema', 'web_mcp_settings', 'web_mcp_credentials',
                  'web_mcp_oauth_flows', 'web_mcp_codex_threads', 'usage_ledger_meta',
@@ -73,7 +74,7 @@ def _schema_state(conn):
               and _structural_message_reference(conn, name, fks[0][3]), 'unsupported canonical cleanup schema')
     for table, sql in ((PROOF, PROOF_SQL), (CREATE_PROOF, CREATE_PROOF_SQL),
                        ('web_session_forks', FORK_SQL), ('gm02h_forks', BRANCH_SQL),
-                       (ADMISSION_RECEIPTS, ADMISSION_SQL)):
+                       (ADMISSION_RECEIPTS, ADMISSION_SQL), (ATTEMPTS, ATTEMPT_SQL)):
         check(_schema(conn, table) in (None, sql), 'invalid group cleanup receipt schema')
     return objects, tables, absent
 

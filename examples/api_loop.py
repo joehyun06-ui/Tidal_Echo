@@ -41,6 +41,9 @@ from starlette.concurrency import run_in_threadpool
 from backend import session_lifecycle_http_global_config as _gm02_http
 from backend import session_lifecycle_http_sessions as _gm02_sessions
 from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
+from backend.api_provider_dispatch_attempts import (
+    AttemptEvidenceError, provider_attempt, provider_attempt_scope_active,
+)
 from backend.web_session_provider_authority import WebSessionProviderAuthority
 
 from backend import (
@@ -757,77 +760,80 @@ def _responses_event_error_metadata(event: dict[str, Any]) -> tuple[str | None, 
 
 @usage_ledger_capture.observe_api(protocol='responses')
 async def stream_responses(route: dict[str, str], messages: list[dict[str, str]], sink) -> dict[str, Any]:
-    body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=True), responses=True)
-    text_parts: list[str] = []
-    usage: dict[str, Any] = {}
-    model_work_started = False
-    completed = False
-    try:
-        async with httpx.AsyncClient(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
-            async with client.stream(
-                "POST", route["url"].rstrip("/") + "/responses",
-                headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
-            ) as resp:
-                usage_ledger_capture.response_status(resp.status_code)
-                await _check_provider_response(resp)
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    raw_event = line[5:].strip()
-                    if not raw_event:
-                        continue
-                    try:
-                        event = json.loads(raw_event)
-                    except json.JSONDecodeError:
-                        raise ModelRouteError("invalid_stream_response", "dispatch_uncertain") from None
-                    if not isinstance(event, dict):
-                        raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
-                    event_type = str(event.get("type") or "")
-                    if event_type == "response.output_text.delta":
-                        chunk = event.get("delta")
-                        if not isinstance(chunk, str):
+    with provider_attempt("ordinary", "responses", route, route_error=ModelRouteError) as attempt:
+        body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=True), responses=True)
+        text_parts: list[str] = []
+        usage: dict[str, Any] = {}
+        model_work_started = False
+        completed = False
+        try:
+            async with httpx.AsyncClient(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
+                async with attempt.post(
+                    client, route["url"].rstrip("/") + "/responses",
+                    headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
+                ) as resp:
+                    usage_ledger_capture.response_status(resp.status_code)
+                    await _check_provider_response(resp)
+                    async for line in resp.aiter_lines():
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        raw_event = line[5:].strip()
+                        if not raw_event:
+                            continue
+                        try:
+                            event = json.loads(raw_event)
+                        except json.JSONDecodeError:
+                            raise ModelRouteError("invalid_stream_response", "dispatch_uncertain") from None
+                        if not isinstance(event, dict):
                             raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
-                        if chunk:
-                            model_work_started = True
-                            text_parts.append(chunk)
-                            await sink(chunk)
-                        continue
-                    if event_type == "response.completed":
-                        response = event.get("response")
-                        if isinstance(response, dict):
-                            usage_ledger_capture.reported_model(response.get('model'))
-                            usage_ledger_capture.usage(response.get('usage'))
-                            if isinstance(response.get("usage"), dict):
-                                usage = response["usage"]
-                            if not text_parts:
-                                fallback_text = _responses_text(response)
-                                if fallback_text:
-                                    text_parts.append(fallback_text)
-                        completed = True
-                        break
-                    if event_type in {"response.failed", "response.incomplete", "error"}:
-                        response = event.get('response')
-                        if isinstance(response, dict): usage_ledger_capture.usage(response.get('usage'))
-                        code, error_type = _responses_event_error_metadata(event)
-                        raise ModelRouteError(
-                            "provider_response_uncertain",
-                            "dispatch_uncertain",
-                            None,
-                            code,
-                            error_type,
-                        )
-    except asyncio.CancelledError:
-        raise
-    except ModelRouteError:
-        raise
-    except Exception as exc:
-        usage_ledger_capture.transport_error(exc)
-        category = "model_stream_interrupted" if model_work_started else "model_transport_uncertain"
-        raise ModelRouteError(category, "dispatch_uncertain") from None
-    if not completed or not text_parts:
-        raise ModelRouteError("incomplete_stream_response", "dispatch_uncertain")
-    return {"text": "".join(text_parts).strip(), "usage": usage}
+                        event_type = str(event.get("type") or "")
+                        if event_type == "response.output_text.delta":
+                            chunk = event.get("delta")
+                            if not isinstance(chunk, str):
+                                raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
+                            if chunk:
+                                model_work_started = True
+                                text_parts.append(chunk)
+                                await sink(chunk)
+                            continue
+                        if event_type == "response.completed":
+                            response = event.get("response")
+                            if isinstance(response, dict):
+                                usage_ledger_capture.reported_model(response.get('model'))
+                                usage_ledger_capture.usage(response.get('usage'))
+                                if isinstance(response.get("usage"), dict):
+                                    usage = response["usage"]
+                                if not text_parts:
+                                    fallback_text = _responses_text(response)
+                                    if fallback_text:
+                                        text_parts.append(fallback_text)
+                            completed = True
+                            break
+                        if event_type in {"response.failed", "response.incomplete", "error"}:
+                            response = event.get('response')
+                            if isinstance(response, dict): usage_ledger_capture.usage(response.get('usage'))
+                            code, error_type = _responses_event_error_metadata(event)
+                            raise ModelRouteError(
+                                "provider_response_uncertain",
+                                "dispatch_uncertain",
+                                None,
+                                code,
+                                error_type,
+                            )
+        except asyncio.CancelledError:
+            raise
+        except (ModelRouteError, AttemptEvidenceError):
+            raise
+        except Exception as exc:
+            usage_ledger_capture.transport_error(exc)
+            category = "model_stream_interrupted" if model_work_started else "model_transport_uncertain"
+            raise ModelRouteError(category, "dispatch_uncertain") from None
+        if not completed or not text_parts:
+            raise ModelRouteError("incomplete_stream_response", "dispatch_uncertain")
+        text = "".join(text_parts).strip()
+        attempt.require_text(text)
+        return {"text": text, "usage": usage}
 
 
 @usage_ledger_capture.observe_api(protocol='responses')
@@ -837,194 +843,199 @@ async def complete_responses(
     *,
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
-    body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=False, max_tokens=max_tokens), responses=True)
-    try:
-        async with _provider_client(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
-            async with client.stream(
-                "POST", route["url"].rstrip("/") + "/responses",
-                headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
-            ) as resp:
-                usage_ledger_capture.response_status(resp.status_code)
-                raw = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > LOOP_PROVIDER_RESPONSE_MAX_BYTES:
-                        raise ModelRouteError("provider_response_too_large", "dispatch_uncertain")
-                if resp.status_code >= 400:
-                    code, error_type = _provider_error_metadata(raw)
-                    if code in SAFE_FALLBACK_ERROR_CODES and resp.status_code == 404:
+    with provider_attempt("ordinary", "responses", route, route_error=ModelRouteError) as attempt:
+        body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=False, max_tokens=max_tokens), responses=True)
+        try:
+            async with _provider_client(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
+                async with attempt.post(
+                    client, route["url"].rstrip("/") + "/responses",
+                    headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
+                ) as resp:
+                    usage_ledger_capture.response_status(resp.status_code)
+                    raw = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > LOOP_PROVIDER_RESPONSE_MAX_BYTES:
+                            raise ModelRouteError("provider_response_too_large", "dispatch_uncertain")
+                    if resp.status_code >= 400:
+                        code, error_type = _provider_error_metadata(raw)
+                        if code in SAFE_FALLBACK_ERROR_CODES and resp.status_code == 404:
+                            raise ModelRouteError(
+                                "model_unsupported",
+                                "safe_to_fallback",
+                                resp.status_code,
+                                code,
+                                error_type,
+                            )
+                        if resp.status_code in {408, 429} or resp.status_code >= 500:
+                            raise ModelRouteError(
+                                "provider_response_uncertain",
+                                "dispatch_uncertain",
+                                resp.status_code,
+                                code,
+                                error_type,
+                            )
                         raise ModelRouteError(
-                            "model_unsupported",
-                            "safe_to_fallback",
+                            "provider_explicit_rejection",
+                            "explicit_failed",
                             resp.status_code,
                             code,
                             error_type,
                         )
-                    if resp.status_code in {408, 429} or resp.status_code >= 500:
-                        raise ModelRouteError(
-                            "provider_response_uncertain",
-                            "dispatch_uncertain",
-                            resp.status_code,
-                            code,
-                            error_type,
-                        )
-                    raise ModelRouteError(
-                        "provider_explicit_rejection",
-                        "explicit_failed",
-                        resp.status_code,
-                        code,
-                        error_type,
-                    )
-                data = json.loads(bytes(raw))
-                if isinstance(data, dict):
-                    usage_ledger_capture.usage(data.get('usage'))
-                    usage_ledger_capture.reported_model(data.get('model'))
-    except asyncio.CancelledError:
-        raise
-    except ModelRouteError:
-        raise
-    except Exception as exc:
-        usage_ledger_capture.transport_error(exc)
-        raise ModelRouteError("model_transport_uncertain", "dispatch_uncertain") from None
-    if not isinstance(data, dict):
-        raise ModelRouteError("invalid_model_response", "dispatch_uncertain")
-    if data.get("status") not in {None, "completed"}:
-        error = data.get("error")
-        code = _safe_provider_error_identifier(error.get("code")) if isinstance(error, dict) else None
-        error_type = _safe_provider_error_identifier(error.get("type")) if isinstance(error, dict) else None
-        raise ModelRouteError(
-            "provider_response_uncertain",
-            "dispatch_uncertain",
-            None,
-            code,
-            error_type,
-        )
-    text = _responses_text(data)
-    if not text:
-        raise ModelRouteError("empty_model_response", "dispatch_uncertain")
-    if len(text) > LOOP_ASSISTANT_MAX_CHARS:
-        raise ModelRouteError("assistant_response_too_large", "dispatch_uncertain")
-    return {"text": text, "usage": data.get("usage") or {}}
+                    data = json.loads(bytes(raw))
+                    if isinstance(data, dict):
+                        usage_ledger_capture.usage(data.get('usage'))
+                        usage_ledger_capture.reported_model(data.get('model'))
+        except asyncio.CancelledError:
+            raise
+        except (ModelRouteError, AttemptEvidenceError):
+            raise
+        except Exception as exc:
+            usage_ledger_capture.transport_error(exc)
+            raise ModelRouteError("model_transport_uncertain", "dispatch_uncertain") from None
+        if not isinstance(data, dict):
+            raise ModelRouteError("invalid_model_response", "dispatch_uncertain")
+        if data.get("status") not in {None, "completed"}:
+            error = data.get("error")
+            code = _safe_provider_error_identifier(error.get("code")) if isinstance(error, dict) else None
+            error_type = _safe_provider_error_identifier(error.get("type")) if isinstance(error, dict) else None
+            raise ModelRouteError(
+                "provider_response_uncertain",
+                "dispatch_uncertain",
+                None,
+                code,
+                error_type,
+            )
+        text = _responses_text(data)
+        if not text:
+            raise ModelRouteError("empty_model_response", "dispatch_uncertain")
+        if len(text) > LOOP_ASSISTANT_MAX_CHARS:
+            raise ModelRouteError("assistant_response_too_large", "dispatch_uncertain")
+        return {"text": text, "usage": data.get("usage") or {}}
 
 
 @usage_ledger_capture.observe_api(protocol='chat')
 async def stream_chat(route: dict[str, str], messages: list[dict[str, str]], sink) -> dict[str, Any]:
-    body = usage_ledger_capture.prepare_body(_chat_completion_body(route, messages, stream=True))
-    text_parts: list[str] = []
-    usage: dict[str, Any] = {}
-    model_work_started = False
-    done_received = False
-    try:
-        async with httpx.AsyncClient(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
-            async with client.stream(
-                "POST", route["url"].rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
-            ) as resp:
-                usage_ledger_capture.response_status(resp.status_code)
-                await _check_provider_response(resp)
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        done_received = True
-                        break
-                    try:
-                        ev = json.loads(data)
-                    except json.JSONDecodeError:
-                        raise ModelRouteError("invalid_stream_response", "dispatch_uncertain") from None
-                    if not isinstance(ev, dict) or not isinstance(ev.get("choices"), list):
-                        raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
-                    usage_ledger_capture.reported_model(ev.get('model'))
-                    usage_ledger_capture.usage(ev.get('usage'))
-                    if isinstance(ev.get("usage"), dict):
-                        usage = ev["usage"]
-                    delta = (((ev.get("choices") or [{}])[0]).get("delta") or {})
-                    chunk = delta.get("content") or ""
-                    if chunk:
-                        model_work_started = True
-                        text_parts.append(chunk)
-                        await sink(chunk)
-    except asyncio.CancelledError:
-        raise
-    except ModelRouteError:
-        raise
-    except Exception as exc:
-        usage_ledger_capture.transport_error(exc)
-        category = "model_stream_interrupted" if model_work_started else "model_transport_uncertain"
-        raise ModelRouteError(category, "dispatch_uncertain") from None
-    if not done_received or not text_parts:
-        raise ModelRouteError("incomplete_stream_response", "dispatch_uncertain")
-    return {"text": "".join(text_parts).strip(), "usage": usage}
+    with provider_attempt("ordinary", "chat", route, route_error=ModelRouteError) as attempt:
+        body = usage_ledger_capture.prepare_body(_chat_completion_body(route, messages, stream=True))
+        text_parts: list[str] = []
+        usage: dict[str, Any] = {}
+        model_work_started = False
+        done_received = False
+        try:
+            async with httpx.AsyncClient(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
+                async with attempt.post(
+                    client, route["url"].rstrip("/") + "/chat/completions",
+                    headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
+                ) as resp:
+                    usage_ledger_capture.response_status(resp.status_code)
+                    await _check_provider_response(resp)
+                    async for line in resp.aiter_lines():
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            done_received = True
+                            break
+                        try:
+                            ev = json.loads(data)
+                        except json.JSONDecodeError:
+                            raise ModelRouteError("invalid_stream_response", "dispatch_uncertain") from None
+                        if not isinstance(ev, dict) or not isinstance(ev.get("choices"), list):
+                            raise ModelRouteError("invalid_stream_response", "dispatch_uncertain")
+                        usage_ledger_capture.reported_model(ev.get('model'))
+                        usage_ledger_capture.usage(ev.get('usage'))
+                        if isinstance(ev.get("usage"), dict):
+                            usage = ev["usage"]
+                        delta = (((ev.get("choices") or [{}])[0]).get("delta") or {})
+                        chunk = delta.get("content") or ""
+                        if chunk:
+                            model_work_started = True
+                            text_parts.append(chunk)
+                            await sink(chunk)
+        except asyncio.CancelledError:
+            raise
+        except (ModelRouteError, AttemptEvidenceError):
+            raise
+        except Exception as exc:
+            usage_ledger_capture.transport_error(exc)
+            category = "model_stream_interrupted" if model_work_started else "model_transport_uncertain"
+            raise ModelRouteError(category, "dispatch_uncertain") from None
+        if not done_received or not text_parts:
+            raise ModelRouteError("incomplete_stream_response", "dispatch_uncertain")
+        text = "".join(text_parts).strip()
+        attempt.require_text(text)
+        return {"text": text, "usage": usage}
 
 
 @usage_ledger_capture.observe_api(protocol='chat')
 async def complete_chat(route: dict[str, str], messages: list[dict[str, str]], *,
                         temperature: float | None = None, max_tokens: int | None = None) -> dict[str, Any]:
-    body = _chat_completion_body(
-        route,
-        messages,
-        stream=False,
-        temperature=temperature,
-        max_tokens=max_tokens,
-    )
-    body = usage_ledger_capture.prepare_body(body)
-    try:
-        async with _provider_client(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
-            async with client.stream(
-                "POST", route["url"].rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
-            ) as resp:
-                usage_ledger_capture.response_status(resp.status_code)
-                raw = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > LOOP_PROVIDER_RESPONSE_MAX_BYTES:
-                        raise ModelRouteError("provider_response_too_large", "dispatch_uncertain")
-                if resp.status_code >= 400:
-                    code, error_type = _provider_error_metadata(raw)
-                    if code in SAFE_FALLBACK_ERROR_CODES and resp.status_code == 404:
+    with provider_attempt("ordinary", "chat", route, route_error=ModelRouteError) as attempt:
+        body = _chat_completion_body(
+            route,
+            messages,
+            stream=False,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        body = usage_ledger_capture.prepare_body(body)
+        try:
+            async with _provider_client(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
+                async with attempt.post(
+                    client, route["url"].rstrip("/") + "/chat/completions",
+                    headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"}, json=body,
+                ) as resp:
+                    usage_ledger_capture.response_status(resp.status_code)
+                    raw = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > LOOP_PROVIDER_RESPONSE_MAX_BYTES:
+                            raise ModelRouteError("provider_response_too_large", "dispatch_uncertain")
+                    if resp.status_code >= 400:
+                        code, error_type = _provider_error_metadata(raw)
+                        if code in SAFE_FALLBACK_ERROR_CODES and resp.status_code == 404:
+                            raise ModelRouteError(
+                                "model_unsupported",
+                                "safe_to_fallback",
+                                resp.status_code,
+                                code,
+                                error_type,
+                            )
+                        if resp.status_code in {408, 429} or resp.status_code >= 500:
+                            raise ModelRouteError(
+                                "provider_response_uncertain",
+                                "dispatch_uncertain",
+                                resp.status_code,
+                                code,
+                                error_type,
+                            )
                         raise ModelRouteError(
-                            "model_unsupported",
-                            "safe_to_fallback",
+                            "provider_explicit_rejection",
+                            "explicit_failed",
                             resp.status_code,
                             code,
                             error_type,
                         )
-                    if resp.status_code in {408, 429} or resp.status_code >= 500:
-                        raise ModelRouteError(
-                            "provider_response_uncertain",
-                            "dispatch_uncertain",
-                            resp.status_code,
-                            code,
-                            error_type,
-                        )
-                    raise ModelRouteError(
-                        "provider_explicit_rejection",
-                        "explicit_failed",
-                        resp.status_code,
-                        code,
-                        error_type,
-                    )
-                data = json.loads(bytes(raw))
-                if isinstance(data, dict):
-                    usage_ledger_capture.usage(data.get('usage'))
-                    usage_ledger_capture.reported_model(data.get('model'))
-    except asyncio.CancelledError:
-        raise
-    except ModelRouteError:
-        raise
-    except Exception as exc:
-        usage_ledger_capture.transport_error(exc)
-        raise ModelRouteError("model_transport_uncertain", "dispatch_uncertain") from None
-    msg = ((data.get("choices") or [{}])[0]).get("message") or {}
-    text = (msg.get("content") or "").strip()
-    if not text:
-        raise ModelRouteError("empty_model_response", "dispatch_uncertain")
-    if len(text) > LOOP_ASSISTANT_MAX_CHARS:
-        raise ModelRouteError("assistant_response_too_large", "dispatch_uncertain")
-    return {"text": text, "usage": data.get("usage") or {}}
+                    data = json.loads(bytes(raw))
+                    if isinstance(data, dict):
+                        usage_ledger_capture.usage(data.get('usage'))
+                        usage_ledger_capture.reported_model(data.get('model'))
+        except asyncio.CancelledError:
+            raise
+        except (ModelRouteError, AttemptEvidenceError):
+            raise
+        except Exception as exc:
+            usage_ledger_capture.transport_error(exc)
+            raise ModelRouteError("model_transport_uncertain", "dispatch_uncertain") from None
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        text = (msg.get("content") or "").strip()
+        if not text:
+            raise ModelRouteError("empty_model_response", "dispatch_uncertain")
+        if len(text) > LOOP_ASSISTANT_MAX_CHARS:
+            raise ModelRouteError("assistant_response_too_large", "dispatch_uncertain")
+        return {"text": text, "usage": data.get("usage") or {}}
 
 
 def _provider_client(**kwargs):
@@ -1085,14 +1096,13 @@ async def run_model(messages: list[dict[str, str]], *, stream_id: str = "", sess
             except ModelRouteError as exc:
                 if exc.outcome == "safe_to_fallback" and allow_fallback:
                     continue
-                _safe_log(
-                    exc.category,
-                    exc.provider_http_status,
-                    exc.provider_error_code,
-                    exc.provider_error_type,
-                )
+                # Provider-supplied identifiers can contain credential material.
+                metadata = () if provider_attempt_scope_active() else (exc.provider_error_code, exc.provider_error_type)
+                _safe_log(exc.category, exc.provider_http_status, *metadata)
                 outcome = "explicit_failed" if exc.outcome == "safe_to_fallback" else exc.outcome
                 return {"outcome": outcome, "error": exc.category, "tried": tried}
+            except AttemptEvidenceError as exc:
+                return {"outcome": exc.outcome, "error": exc.category, "tried": tried}
             except Exception:
                 _safe_log("model_unexpected_uncertain")
                 return {"outcome": "dispatch_uncertain", "error": "model_unexpected_uncertain", "tried": tried}
