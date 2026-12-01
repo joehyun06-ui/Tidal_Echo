@@ -12,6 +12,7 @@ import urllib.parse
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from backend import legacy_chat_bridge_app as bridge
 from backend import (
@@ -30,6 +31,7 @@ from backend import (
     provider_model_capability_probe,
     provider_model_migration,
     provider_route_classification_probe,
+    session_lifecycle_http_global_config as _gm02_http,
     web_provider_capabilities,
 )
 
@@ -323,12 +325,31 @@ def _install_provider_route_classification_probe_route() -> None:
     relay_app._P3_PROVIDER_ROUTE_CLASSIFICATION_PROBE_INSTALLED = True
 
 
+def install_gm02_model_http_candidate(*, adapter, principal, auth_context):
+    app.state.gm02_model_http = _gm02_http.MigrationFixture(adapter, principal, auth_context)
+
+
 def _install_provider_model_migration_route() -> None:
     if getattr(relay_app, "_P3_PROVIDER_MODEL_MIGRATION_INSTALLED", False):
         return
 
     @app.post("/app/provider/model")
     async def app_provider_model_migration(request: Request):
+        if _gm02_http.PROTOCOL_HEADER in request.headers:
+            try:
+                _gm02_http.authenticate_outer(request, relay_app.check_auth)
+                credentials = (relay_app.SECRET, relay_app.API_LOOP_INTERNAL_TOKEN)
+                envelope = _gm02_http.candidate_request(request, credentials=credentials)
+                fixture = getattr(app.state, "gm02_model_http", None)
+                if fixture is None:
+                    raise _gm02_http.CandidateError("unavailable")
+                limit = provider_model_migration.MAX_REQUEST_BYTES if envelope.phase == "prepare" else 0
+                raw = await _gm02_http.candidate_body(request, limit)
+                result = await run_in_threadpool(_gm02_http.run_migration, fixture, envelope, raw,
+                                                 credentials=credentials, config_path=relay_app.DEPLOYMENT.loop_config)
+                return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            except Exception as error:
+                return _gm02_http.candidate_error(error)
         relay_app.check_auth(request)
         try:
             payload = await _read_provider_model_request(request)

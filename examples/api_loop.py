@@ -35,6 +35,9 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from backend import session_lifecycle_http_global_config as _gm02_http
 
 from backend import (
     channel_store,
@@ -1207,9 +1210,10 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="companion-api-loop", lifespan=lifespan)
 
 
-def check_internal_auth(request: Request) -> None:
+def check_internal_auth(request: Request, *, expected_token=None) -> None:
     token = request.headers.get("x-api-loop-internal-token", "")
-    if not token or not hmac.compare_digest(token, API_LOOP_INTERNAL_TOKEN):
+    expected = API_LOOP_INTERNAL_TOKEN if expected_token is None else expected_token
+    if not token or not hmac.compare_digest(token, expected):
         raise HTTPException(status_code=401, detail="unauthorized")
 
 
@@ -1289,8 +1293,31 @@ async def loop_config(request: Request):
     return public_config()
 
 
+def install_gm02_history_http_candidate(*, adapter, principal, auth_context):
+    app.state.gm02_history_http = _gm02_http.HistoryFixture(adapter, principal, auth_context)
+
+
 @app.post("/loop/config")
 async def loop_config_update(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        try:
+            internal_token = _gm02_http.candidate_internal_token(API_LOOP_INTERNAL_TOKEN)
+            try:
+                check_internal_auth(request, expected_token=internal_token)
+            except TypeError:
+                raise _gm02_http.CandidateError("unauthorized") from None
+            _gm02_http.check_internal_shape(request)
+            credentials = (RELAY_SECRET, API_LOOP_INTERNAL_TOKEN, internal_token)
+            envelope = _gm02_http.candidate_request(request, credentials=credentials)
+            fixture = getattr(app.state, "gm02_history_http", None)
+            if fixture is None:
+                raise _gm02_http.CandidateError("unavailable")
+            limit = _gm02_http.HISTORY_MAX_BYTES if envelope.phase == "prepare" else 0
+            raw = await _gm02_http.candidate_body(request, limit)
+            result = await run_in_threadpool(_gm02_http.run_history, fixture, envelope, raw, credentials=credentials)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except Exception as error:
+            return _gm02_http.candidate_error(error)
     check_internal_auth(request)
     return update_config(await read_internal_json(request))
 
