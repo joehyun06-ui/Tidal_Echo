@@ -649,6 +649,35 @@ class ApiVersionGroupDeletionTests(unittest.TestCase):
         with self.assertRaisesRegex(StorageError, 'invalid group cleanup receipt schema'):
             self.plan()
 
+    def test_group_cleanup_preserves_terminal_ab_attempts_after_job_removal(self):
+        from backend.api_provider_dispatch_attempts import ProviderAttemptStore
+        from backend.tests import test_api_provider_dispatch_attempts as ab
+
+        self.create_group(False)
+        mid = self.store.accept(ROOT, 'provider fixture', {'api_session': ROOT, 'attachments': [],
+                                'channel': 'web', 'source': 'relay'})['id']
+        self.assertTrue(self.store.claim(ROOT, mid, 'provider fixture'))
+        evidence = ProviderAttemptStore(self.db, identity_key=ab.KEY)
+        evidence.initialize()
+        attempt = evidence.prepare(ROOT, mid, ab.EPOCH, surface='ordinary', protocol='chat', route=ab.ROUTE)
+        attempt.move('dispatching')
+        attempt.move('response_received', status=200)
+        attempt.move('completed')
+        self.store.finish(ROOT, mid, status='completed')
+        original = evidence.attempts_for(mid)
+        self.assertEqual(self.run_delete(self.plan()).state, 'committed')
+        self.assertFalse(self.sql('SELECT 1 FROM messages WHERE id=?', (mid,)))
+        self.assertIsNone(self.store.read(ROOT, mid))
+        self.assertEqual(evidence.attempts_for(mid), original)
+
+    def test_group_cleanup_rejects_inexact_ab_attempt_schema(self):
+        from backend.api_provider_dispatch_attempts import TABLE
+
+        self.create_group(False)
+        self.sql(f'CREATE TABLE {TABLE} (message_id INTEGER PRIMARY KEY)')
+        with self.assertRaisesRegex(StorageError, 'invalid group cleanup receipt schema'):
+            self.plan()
+
     def test_b2_fence_triggers_remain_atomic_with_cleanup(self):
         self.create_group(False)
         self.sql(CORE_V1_TABLE_DDL['generation_jobs'])

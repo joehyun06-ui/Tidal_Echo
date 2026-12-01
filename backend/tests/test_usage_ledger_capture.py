@@ -19,6 +19,9 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from backend import api_mcp_model as mcp, usage_ledger_capture as capture
+from backend.api_provider_dispatch_attempts import (
+    AttemptEvidenceError, provider_attempt, provider_attempt_scope_active,
+)
 from backend.usage_ledger import Ledger, LedgerError, build_view
 from backend.usage_ledger_capture import ApiCollector, CachePolicy, RouteProfile, capture_scope
 
@@ -40,6 +43,8 @@ def provider_functions(handler):
     nodes = [n for n in source.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in names]
     if len(nodes) != len(names): raise AssertionError('provider test source contract changed')
     ns = {'asyncio': asyncio, 'json': json, 'Any': object, 'usage_ledger_capture': capture,
+          'AttemptEvidenceError': AttemptEvidenceError, 'provider_attempt': provider_attempt,
+          'provider_attempt_scope_active': provider_attempt_scope_active,
           'httpx': SimpleNamespace(AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw)),
           'deployment_config': SimpleNamespace(parse_strict_bool=lambda value, _: value == '1'),
           'os': SimpleNamespace(environ={}), 'MAX_TOKENS': 100, 'TEMPERATURE': 0.7, 'STREAM_OUTPUT': True,

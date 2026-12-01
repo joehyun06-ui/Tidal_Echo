@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import api_web_generation_admission as admission
+from .api_provider_dispatch_attempts import ProviderAttemptStore, provider_attempt_scope
 from .session_lifecycle_codec import strictly_load
 
 TERMINAL = {"completed", "interrupted", "failed"}
@@ -301,15 +302,22 @@ def assert_idle(conn, session_id, *, deleting=False):
 
 
 class ApiWebRuntime:
-    def __init__(self, legacy, *, usage_collector=None):
+    def __init__(self, legacy, *, usage_collector=None, provider_attempts: ProviderAttemptStore | None = None):
         self.legacy, self.store = legacy, Store(legacy.RELAY_DB)
         self.usage_collector = usage_collector
+        if provider_attempts is not None and provider_attempts.path != Path(self.store.path).resolve():
+            raise ValueError("provider attempt store must use the canonical relay database")
+        self.provider_attempts = provider_attempts
         self.tasks, self.providers, self.progress = {}, {}, {}
         self.epoch = uuid.uuid4().hex
         self.closing = False
 
     def start(self):
-        self.store.initialize(); self.store.recover()
+        self.store.initialize()
+        if self.provider_attempts is not None:
+            self.provider_attempts.initialize()
+            self.provider_attempts.terminalize_prior(self.epoch)
+        self.store.recover()
         from .web_mcp_chat import Store as McpStore
         McpStore(self.legacy.RELAY_DB).recover()
 
@@ -391,7 +399,8 @@ class ApiWebRuntime:
             messages = input_messages(self.legacy, sid, mid, text)
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope
-            with capture_scope(self.usage_collector, sid, gid):
+            with (capture_scope(self.usage_collector, sid, gid),
+                  provider_attempt_scope(self.provider_attempts, sid, mid, self.epoch)):
                 task = asyncio.create_task(generate(self.legacy, sid, mid, messages, sink,
                     lambda route: self.store.route(mid, route.get('model'))))
             self.providers[mid] = task
@@ -403,9 +412,12 @@ class ApiWebRuntime:
             else:
                 success = out.get("outcome") == "success"
                 api = {"runtime": "api_loop", "model": out.get("model"), "usage": out.get("usage") or {}, "fallback_from": out.get("tried") or [], "session": sid, "usage_complete": out.get("usage_complete", True)}
+                error = out.get("error")
+                if not success and error not in {"api_mcp_incomplete", "api_mcp_unavailable"}:
+                    error = "api_generation_unavailable" if error == "api_provider_attempt_unavailable" else "api_provider_incomplete"
                 self.store.finish(sid, mid, status="completed" if success else "failed",
                     text=(out.get("text") or '') if success else partial, api=api,
-                    error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"), unknown=out.get("outcome") == "dispatch_uncertain")
+                    error=None if success else error, unknown=out.get("outcome") == "dispatch_uncertain")
             job = self.store.get(sid, mid)
             if job and job["reply_id"]:
                 # Persistence is authoritative. Failed/lost fan-out is repaired by history GET, never inference.
