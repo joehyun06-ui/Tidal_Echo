@@ -208,7 +208,8 @@ def select_version(authority, root_id, body, *, relay_db, selection=None, readon
     return {'ok': True, 'root_id': root_id, 'version_id': target['id']}
 
 
-def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_store=None, usage_ledger=None, deletion=None):
+def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_store=None,
+                    usage_ledger=None, deletion=None, codex_retire=None):
     """Delete every internal alternative, keeping explicit branches independent.
 
     The caller holds the session lock and, for Codex, the runtime activity gate.
@@ -240,16 +241,21 @@ def delete_versions(authority, root_id, *, relay_db, upload_dir=None, codex_stor
     if native:
         if not codex_store:
             raise ForkError('codex_generation_unavailable')
-        with closing(store.connect(codex_store)) as conn:
+        with closing(store.connect_read_only(codex_store)) as conn:
+            conn.execute("BEGIN")
             statuses = sorted(store.ACTIVE_JOB_STATUSES)
             for row in native:
-                if not store.get_session(codex_store, row['id']):
+                session = conn.execute("SELECT provider FROM codex_sessions WHERE api_session=?", (row['id'],)).fetchone()
+                if not session or session["provider"] != "codex":
                     raise ForkError('codex_session_unavailable')
                 active = conn.execute('SELECT 1 FROM codex_generation_jobs WHERE api_session=? AND status IN (' + ','.join('?' for _ in statuses) + ') LIMIT 1', (row['id'], *statuses)).fetchone()
-                if active:
+                if active or store.compaction_pending(conn, row['id']):
                     raise ForkError('web_session_delete_job_active')
         for row in native:
-            store.retire_session(codex_store, api_session=row['id'])
+            if codex_retire is None:
+                store.retire_session(codex_store, api_session=row['id'])
+            else:
+                codex_retire(root_id, row['id'])
     deleted_ids = []
     for sid in ids:
         if not authority.row_for_session(sid) and not authority.tombstone_for_session(sid):

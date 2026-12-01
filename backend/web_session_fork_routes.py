@@ -6,6 +6,7 @@ import asyncio
 import os
 from . import session_lifecycle_http_structural_sessions as structural
 from . import session_lifecycle_http_versions as version_http
+from . import session_lifecycle_http_codex_retire as retire_http
 from . import session_lifecycle_legacy_ingress_fence as ingress
 from .web_session_fork import ForkError, fork_conversation
 from . import web_message_versions as versions
@@ -122,10 +123,18 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None):
                 return blocked
             if ingress.current(request).enabled and versions.live_api_group_member(authority, session_id, relay_db=legacy.RELAY_DB):
                 return ingress.unavailable()
+            coordinator = getattr(getattr(runtime, "controller", None), "retire_coordinator", None)
+            def require_retire_coordinator(root_id, member_id):
+                raise ForkError("codex_generation_unavailable", 503)
+
+            codex_retire = coordinator.retire_group if coordinator is not None else None
+            if codex_retire is None and retire_http.fenced(request):
+                codex_retire = require_retire_coordinator
             return versions.delete_versions(
                 authority, session_id, relay_db=legacy.RELAY_DB,
                 upload_dir=os.environ.get('RELAY_UPLOAD_DIR') or None,
                 codex_store=runtime.config.store_path if runtime else None,
+                **({'codex_retire': codex_retire} if codex_retire is not None else {}),
                 **({'usage_ledger': usage_ledger} if usage_ledger is not None else {}),
             )
 

@@ -32,6 +32,7 @@ from backend import (
     provider_model_migration,
     provider_route_classification_probe,
     session_lifecycle_http_global_config as _gm02_http,
+    session_lifecycle_http_codex_retire as _gm02_retire,
     session_lifecycle_http_structural_sessions as _gm02_structural,
     session_lifecycle_http_versions as _gm02_versions,
     session_lifecycle_legacy_ingress_fence as _gm02_fence,
@@ -378,9 +379,17 @@ def _install_session_retire_route() -> None:
     if getattr(relay_app, "_P3_SESSION_RETIRE_INSTALLED", False):
         return
 
+    @app.get("/app/sessions/{session_id}/retire")
+    async def app_sessions_retire_basis(session_id: str, request: Request):
+        return await _gm02_retire.outer(request, relay_app, session_id, _gm02_retire.Origin.PUBLIC)
+
     @app.post("/app/sessions/{session_id}/retire")
     async def app_sessions_retire(session_id: str, request: Request):
+        if _gm02_retire.PROTOCOL_HEADER in request.headers:
+            return await _gm02_retire.outer(request, relay_app, session_id, _gm02_retire.Origin.PUBLIC)
         relay_app.check_auth(request)
+        if (blocked := _gm02_retire.rejection(request)) is not None:
+            return blocked
         try:
             sid = p3_session_retire.safe_session_id(session_id)
             before = relay_app.loop_json("/loop/sessions")
@@ -391,6 +400,8 @@ def _install_session_retire_route() -> None:
                     f"/loop/provider/canary/{encoded}/retire",
                     method="POST",
                 )
+                if isinstance(upstream, JSONResponse):
+                    return upstream
             except HTTPException as error:
                 p3_session_retire.raise_loop_retire_error(
                     error.status_code,

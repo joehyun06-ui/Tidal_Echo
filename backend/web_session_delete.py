@@ -334,12 +334,15 @@ def assert_codex_deletable(
 ) -> None:
     database = _codex_store_path(store_path)
     try:
-        session = codex_generation_store.get_session(database, session_id)
-        if session is None or session.get("provider") != "codex":
-            _raise(DELETE_CODEX_AUTHORITY_UNAVAILABLE)
-        if session.get("status") != "retired":
-            _raise(DELETE_REQUIRES_RETIREMENT)
-        with closing(codex_generation_store.connect(database)) as conn:
+        with closing(codex_generation_store.connect_read_only(database)) as conn:
+            conn.execute("BEGIN")
+            session = conn.execute(
+                "SELECT provider,status FROM codex_sessions WHERE api_session=?", (session_id,),
+            ).fetchone()
+            if session is None or session["provider"] != "codex":
+                _raise(DELETE_CODEX_AUTHORITY_UNAVAILABLE)
+            if session["status"] != "retired":
+                _raise(DELETE_REQUIRES_RETIREMENT)
             statuses = sorted(codex_generation_store.ACTIVE_JOB_STATUSES)
             placeholders = ",".join("?" for _ in statuses)
             row = conn.execute(
