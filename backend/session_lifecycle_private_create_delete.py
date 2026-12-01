@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 from .session_lifecycle_api_creation import (
     CREATE, POLICY as CREATE_POLICY, ApiSessionCreation, ApiSessionCreationAllocation,
+    _authorize as _authorize_creation, _verify_scope as _verify_creation_scope,
     _parameters as creation_parameters, prepare_api_session_creation, publish_api_session,
 )
 from .session_lifecycle_api_delete import (
@@ -182,7 +183,7 @@ class PrivateApiSessionCreate(_PacketFixture):
     """Persist and explicitly execute or recover one exact G creation request."""
 
     def prepare(self, *, request_id, session_id, title, created_at, activate, principal, auth_context,
-                access) -> PacketReference:
+                access, ingress=None) -> PacketReference:
         path, _ = self._resources()
         self._check_access(access, CREATE, session_id, request_id, principal, auth_context)
         with self._lock:
@@ -200,31 +201,52 @@ class PrivateApiSessionCreate(_PacketFixture):
             ))
             return self._store.prepare(
                 access, contract=CREATE_CONTRACT, contract_version=_CONTRACT_VERSION,
-                created_at=_packet_time(created_at), arguments=arguments,
+                created_at=_packet_time(created_at), arguments=arguments, ingress=ingress,
             )
 
-    def execute(self, session_id, reference, *, access, principal, auth_context, recover=False) -> WriteReceipt:
+    def _creation(self, args, access, path, session_id, created_at, principal, auth_context, recover=False):
+        check(args['canonical_path'] == str(path), 'Q packet canonical path mismatch')
+        fields = _fields(args['allocation'], *_TARGET_FIELDS)
+        fields['expected'] = _authority(fields['expected'])
+        allocation = ApiSessionCreationAllocation(principal=principal, auth_context=auth_context, **fields)
+        check((allocation.session_id, allocation.request_id, _packet_time(allocation.created_at)) ==
+              (session_id, access.request_id, created_at), 'Q packet creation allocation mismatch')
+        metadata = _metadata(args['metadata'], principal, auth_context)
+        fields, digest = _command_fields(args['command'], access, CREATE_POLICY, self._bindings)
+        parameters = creation_parameters(allocation, sha256(args['namespace']))
+        command = ConfigMutationCommand(principal=principal, auth_context=auth_context,
+                                        expected=allocation.expected, parameters=canonical_parameters(parameters),
+                                        **fields)
+        check(command.command_digest == digest, 'Q packet creation command digest mismatch')
+        return ApiSessionCreation(allocation, metadata, command, self._bindings, self._guard, path, recover=recover)
+
+    def retry_ingress_prepare(self, session_id, *, access, principal, auth_context, created_at, ingress):
+        """Reauthorize an exact original ingress prepare without taking a new snapshot."""
+        path, _ = self._resources()
+        self._check_access(access, CREATE, session_id, access.request_id, principal, auth_context)
+
+        def verify(arguments):
+            args = _fields(arguments, 'canonical_path', 'metadata', 'command', 'allocation', 'namespace')
+            creation = self._creation(args, access, path, session_id, _packet_time(created_at), principal, auth_context)
+            _verify_creation_scope(creation.allocation, creation.snapshot, self._bindings, self._guard, _SCOPE)
+            _authorize_creation(creation.allocation, creation.snapshot, self._guard, creation.command.command_digest)
+            self._bindings.authorize(creation.command)
+
+        with self._lock:
+            return self._store._retry_prepare(access, contract=CREATE_CONTRACT, contract_version=_CONTRACT_VERSION,
+                                              created_at=_packet_time(created_at), verify_original=verify,
+                                              ingress=ingress)
+
+    def execute(self, session_id, reference, *, access, principal, auth_context, recover=False,
+                ingress_scope=None) -> WriteReceipt:
         path, namespace = self._resources()
         check(type(reference) is PacketReference and type(recover) is bool, 'explicit Q packet reference required')
         self._check_access(access, CREATE, session_id, reference.request_id, principal, auth_context)
         with self._lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
             args = _packet_fields(packet, access, reference, CREATE_CONTRACT, path, 'allocation', 'namespace')
-            fields = _fields(args['allocation'], *_TARGET_FIELDS)
-            fields['expected'] = _authority(fields['expected'])
-            allocation = ApiSessionCreationAllocation(principal=principal, auth_context=auth_context, **fields)
-            check((allocation.session_id, allocation.request_id, _packet_time(allocation.created_at)) ==
-                  (session_id, reference.request_id, packet.created_at), 'Q packet creation allocation mismatch')
-            metadata = _metadata(args['metadata'], principal, auth_context)
-            fields, digest = _command_fields(args['command'], access, CREATE_POLICY, self._bindings)
-            parameters = creation_parameters(allocation, sha256(args['namespace']))
-            command = ConfigMutationCommand(
-                principal=principal, auth_context=auth_context, expected=allocation.expected,
-                parameters=canonical_parameters(parameters), **fields,
-            )
-            check(command.command_digest == digest, 'Q packet creation command digest mismatch')
-            creation = ApiSessionCreation(allocation, metadata, command, self._bindings, self._guard, path,
-                                          recover=recover)
+            creation = self._creation(args, access, path, session_id, packet.created_at, principal, auth_context, recover)
             return publish_api_session(self._bindings.writer.path, _SCOPE, creation, relay_path=path)
 
 

@@ -44,6 +44,7 @@ from starlette.concurrency import run_in_threadpool
 import httpx
 
 from backend import session_lifecycle_http_global_config as _gm02_http
+from backend import session_lifecycle_http_sessions as _gm02_sessions
 
 try:
     from . import (
@@ -3087,14 +3088,23 @@ async def set_loop_config(request: Request):
     return loop_json("/loop/config", method="POST", body=body)
 
 
+async def _gm02_session_relay(request, operation, target=None):
+    return await _gm02_sessions.outer(request, operation, target, check_auth=check_auth, relay_secret=SECRET,
+                                      internal_token=API_LOOP_INTERNAL_TOKEN, loop_origin=loop_base_url)
+
+
 @app.get("/app/sessions")
 async def app_sessions(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_relay(request, "basis")
     check_auth(request)
     return loop_json("/loop/sessions")
 
 
 @app.post("/app/sessions")
 async def app_sessions_create(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_relay(request, "create")
     check_auth(request)
     body = await request.json()
     if "since_id" not in body:
@@ -3109,6 +3119,8 @@ async def app_sessions_create(request: Request):
 
 @app.patch("/app/sessions/{session_id}")
 async def app_sessions_patch(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_relay(request, "patch", session_id)
     check_auth(request)
     return loop_json(f"/loop/sessions/{urllib.parse.quote(session_id)}", method="PATCH", body=await request.json())
 

@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend import session_lifecycle_http_global_config as _gm02_http
+from backend import session_lifecycle_http_sessions as _gm02_sessions
 
 from backend import (
     channel_store,
@@ -1359,8 +1360,21 @@ async def loop_provider_logout(request: Request):
     return await _provider_control(CODEX_CONTROL.logout)
 
 
+def install_gm02_session_http_candidate(*, create, metadata, principal, auth_context):
+    app.state.gm02_session_http = _gm02_sessions.SessionFixture(create, metadata, principal, auth_context)
+
+
+async def _gm02_session_loop(request, operation, target=None):
+    fixture = getattr(app.state, "gm02_session_http", None)
+    return await _gm02_sessions.inner(request, operation, target, check_auth=check_internal_auth,
+                                      relay_secret=RELAY_SECRET, internal_token=API_LOOP_INTERNAL_TOKEN,
+                                      fixture=fixture, config_path=LOOP_CONFIG, relay_db=RELAY_DB)
+
+
 @app.get("/loop/sessions")
 async def loop_sessions(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_loop(request, "basis")
     check_internal_auth(request)
     return sessions_public()
 
@@ -1428,6 +1442,8 @@ async def loop_session_memory_evidence(session_id: str, request: Request):
 
 @app.post("/loop/sessions")
 async def loop_sessions_create(request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_loop(request, "create")
     check_internal_auth(request)
     body = await read_internal_json(request)
     row = create_session(
@@ -1440,6 +1456,8 @@ async def loop_sessions_create(request: Request):
 
 @app.patch("/loop/sessions/{session_id}")
 async def loop_sessions_patch(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_session_loop(request, "patch", session_id)
     check_internal_auth(request)
     return patch_session(session_id, await read_internal_json(request))
 

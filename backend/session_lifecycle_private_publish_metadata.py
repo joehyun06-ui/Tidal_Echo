@@ -22,7 +22,7 @@ from .session_lifecycle_private_packets import (
     SCHEMA, VERSION, PacketAccess, PacketNamespace, PacketReference, PrivateRequestPacketStore, PrivateRequestPacketV1,
 )
 from .session_lifecycle_session_bulk import SAVE, POLICY as SAVE_POLICY, _authorize_metadata_save, metadata_save_parameters
-from .session_lifecycle_session_snapshot import MAX_SESSIONS
+from .session_lifecycle_session_snapshot import MAX_SESSIONS, snapshot_seal
 from .session_lifecycle_version_selection import _path
 from .web_session_provider_authority import WebSessionProviderAuthority, _safe_title
 
@@ -132,25 +132,28 @@ class _PacketFixture:
             auth_context=auth_context, native_path=self._native,
         )
 
-    def _prepare_packet(self, access, contract, created_at, arguments, native):
+    def _prepare_packet(self, access, contract, created_at, arguments, native, *, ingress=None):
         check(native == self._native_evidence(), 'native metadata evidence changed during prepare')
         return self._store.prepare(
             access, contract=contract, contract_version=_CONTRACT_VERSION, created_at=_packet_time(created_at),
-            arguments=_json_data(arguments | {'native_evidence': native}),
+            arguments=_json_data(arguments | {'native_evidence': native}), ingress=ingress,
         )
 
-    def _load_packet(self, reference, access, namespace, contract, *fields):
-        packet = self._store.load(reference, access, expected_namespace=namespace.binding)
+    def _load_packet(self, reference, access, namespace, contract, *fields, ingress_scope=None):
+        packet = self._store.load(reference, access, expected_namespace=namespace.binding, ingress_scope=ingress_scope)
         check(type(packet) is PrivateRequestPacketV1
               and (packet.schema, packet.version, packet.contract, packet.contract_version) ==
               (SCHEMA, VERSION, contract, _CONTRACT_VERSION)
-              and packet.access == access and packet.access.request_id == reference.request_id,
+              and packet.access == access,
               'invalid R packet contract or scope')
-        args = _fields(packet.arguments, 'metadata', 'command', 'native_evidence', *fields)
+        return packet, self._packet_arguments(packet.arguments, *fields)
+
+    def _packet_arguments(self, arguments, *fields):
+        args = _fields(arguments, 'metadata', 'command', 'native_evidence', *fields)
         native = args.pop('native_evidence')
         check((native is None or sha256(native)) and native == self._native_evidence(),
               'R packet native metadata evidence mismatch')
-        return packet, args
+        return args
 
 
 class PrivateApiRowPublish(_PacketFixture):
@@ -218,8 +221,13 @@ def _check_fence(snapshot, generation, seal, metadata_digest):
 class PrivateSessionMetadataSave(_PacketFixture):
     """Use the caller's editing fence before persisting a draft or executing it through F."""
 
+    def read_basis(self, *, principal, auth_context):
+        self._resources(allow_sidecar=True)
+        with self._lock:
+            return self._snapshot(principal, auth_context)
+
     def prepare(self, requested_rows, *, expected_generation, expected_snapshot_sha, request_id, principal,
-                auth_context, created_at, access, active=None, expected_metadata_digest=None) -> PacketReference:
+                auth_context, created_at, access, active=None, expected_metadata_digest=None, ingress=None) -> PacketReference:
         self._resources(allow_sidecar=True)
         _check_access(access, metadata_packet_access(self._bindings, request_id=request_id,
                                                      principal=principal, auth_context=auth_context))
@@ -242,31 +250,54 @@ class PrivateSessionMetadataSave(_PacketFixture):
                 fence=dict(generation=expected_generation, snapshot_sha=expected_snapshot_sha,
                            metadata_digest=snapshot.digest),
                 metadata=_without_identity(snapshot), rows=rows, active=active, command=_command_evidence(command),
-            ), native)
+            ), native, ingress=ingress)
 
-    def execute(self, reference, *, access, principal, auth_context, recover=False) -> WriteReceipt:
+    def _draft(self, args, access, principal, auth_context):
+        snapshot = _metadata(args['metadata'], principal, auth_context)
+        fence = _fields(args['fence'], 'generation', 'snapshot_sha', 'metadata_digest')
+        _check_fence(snapshot, fence['generation'], fence['snapshot_sha'], sha256(fence['metadata_digest']))
+        rows = []
+        for value in _array(args['rows']):
+            check(type(value) is MappingProxyType and 'id' in value and value.keys() <= {'id', 'title', 'pinned'},
+                  'invalid R draft row fields')
+            rows.append(_fields(value, *value.keys()))
+        active = args['active']
+        body = metadata_save_parameters(snapshot, rows, active)
+        fields, digest = _command_fields(args['command'], access, SAVE_POLICY, self._bindings)
+        command = ConfigMutationCommand(
+            principal=principal, auth_context=auth_context, expected=snapshot.authority,
+            parameters=canonical_parameters(body), **fields,
+        )
+        check(command.command_digest == digest, 'R metadata packet command digest mismatch')
+        return snapshot, rows, active, body, command
+
+    def retry_ingress_prepare(self, *, access, principal, auth_context, created_at, ingress):
+        """Compare ingress evidence and authorize the original F draft without observing new config."""
+        self._resources(allow_sidecar=True)
+        _check_access(access, metadata_packet_access(self._bindings, request_id=access.request_id,
+                                                     principal=principal, auth_context=auth_context))
+
+        def verify(arguments):
+            args = self._packet_arguments(arguments, 'fence', 'rows', 'active')
+            snapshot, _, _, body, command = self._draft(args, access, principal, auth_context)
+            check(snapshot.seal == snapshot_seal(self._bindings, snapshot), 'invalid session metadata seal')
+            self._bindings.authorize(command)
+            _authorize_metadata_save(snapshot, body, self._guard, command.command_digest)
+
+        with self._lock:
+            return self._store._retry_prepare(access, contract=METADATA_CONTRACT, contract_version=_CONTRACT_VERSION,
+                                              created_at=_packet_time(created_at), verify_original=verify,
+                                              ingress=ingress)
+
+    def execute(self, reference, *, access, principal, auth_context, recover=False, ingress_scope=None) -> WriteReceipt:
         namespace = self._resources(allow_sidecar=True)
         _check_reference(reference, recover)
         _check_access(access, metadata_packet_access(self._bindings, request_id=reference.request_id,
                                                      principal=principal, auth_context=auth_context))
         with self._lock:
-            _, args = self._load_packet(reference, access, namespace, METADATA_CONTRACT, 'fence', 'rows', 'active')
-            snapshot = _metadata(args['metadata'], principal, auth_context)
-            fence = _fields(args['fence'], 'generation', 'snapshot_sha', 'metadata_digest')
-            _check_fence(snapshot, fence['generation'], fence['snapshot_sha'], sha256(fence['metadata_digest']))
-            rows = []
-            for value in _array(args['rows']):
-                check(type(value) is MappingProxyType and 'id' in value and value.keys() <= {'id', 'title', 'pinned'},
-                      'invalid R draft row fields')
-                rows.append(_fields(value, *value.keys()))
-            active = args['active']
-            body = metadata_save_parameters(snapshot, rows, active)
-            fields, digest = _command_fields(args['command'], access, SAVE_POLICY, self._bindings)
-            command = ConfigMutationCommand(
-                principal=principal, auth_context=auth_context, expected=snapshot.authority,
-                parameters=canonical_parameters(body), **fields,
-            )
-            check(command.command_digest == digest, 'R metadata packet command digest mismatch')
+            _, args = self._load_packet(reference, access, namespace, METADATA_CONTRACT, 'fence', 'rows', 'active',
+                                        ingress_scope=ingress_scope)
+            snapshot, rows, active, _, command = self._draft(args, access, principal, auth_context)
             return self._authority.save_sessions(rows, active, snapshot=snapshot, command=command,
                                                  bindings=self._bindings, metadata_guard=self._guard, recover=recover,
                                                  native_path=self._native)
