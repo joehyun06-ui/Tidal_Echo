@@ -11,7 +11,7 @@ from .provider_model_migration import validate_model_request
 from .provider_settings import base_url
 from .session_lifecycle_codec import StorageError, check, fields, integer, sha256, strictly_load
 from .session_lifecycle_command_bindings import ConfigCommandBindings
-from .session_lifecycle_commands import ConfigMutationCommand
+from .session_lifecycle_commands import ConfigMutationCommand, _id
 from .session_lifecycle_config_writer import ConfigProof
 
 MIGRATE = 'provider.model.migrate.v1'
@@ -44,6 +44,31 @@ def _seal(bindings, request, generation, identity):
     return bindings.context_digest(['gm02e-committed-model', request, generation, identity])
 
 
+def _receipt_signature(bindings, value):
+    return bindings.context_digest(['gm02e-model-receipt', value])
+
+
+def validate_source_migration_receipt(bindings, source, principal):
+    """Check supplied receipt structure and signature without claiming it is current in the journal."""
+    check(type(source) is ModelReceipt, 'source migration receipt required')
+    _id(source.request_id)
+    check((source.action, source.target, source.completion, source.principal_digest) ==
+          (MIGRATE, TARGET, 'committed', bindings.context_digest(['gm02e-principal', _id(principal)])),
+          'source migration receipt scope mismatch')
+    check(integer(source.committed_generation) == integer(source.base_generation) + 1,
+          'invalid source migration generation')
+    for name in ('command_digest', 'route_digest', 'input_digest', 'input_config_digest',
+                 'output_config_digest', 'output_identity_digest', 'signature'):
+        sha256(getattr(source, name))
+    previous = validate_model_request({'model': source.previous_model})
+    migrated = validate_model_request({'model': source.migrated_model})
+    check(previous != migrated and all('://' not in model for model in (previous, migrated)),
+          'distinct model identifiers required')
+    value = asdict(source)
+    signature = value.pop('signature')
+    check(hmac.compare_digest(signature, _receipt_signature(bindings, value)), 'invalid source migration signature')
+
+
 def _receipt(bindings, committed):
     check(committed is not None, 'source migration receipt is not committed')
     check(hmac.compare_digest(committed.seal,
@@ -64,7 +89,7 @@ def _receipt(bindings, committed):
                  output_config_digest=sha256(committed.identity[-1]),
                  output_identity_digest=bindings.context_digest(['gm02e-output-identity', committed.identity]),
                  completion='committed', **proof)
-    return ModelReceipt(**value, signature=bindings.context_digest(['gm02e-model-receipt', value]))
+    return ModelReceipt(**value, signature=_receipt_signature(bindings, value))
 
 
 def _route(config):
