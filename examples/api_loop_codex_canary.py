@@ -28,6 +28,7 @@ from backend.codex_generation_routes import install_loop as install_generation_r
 from backend.codex_generation_runtime_config import load_generation_runtime_config
 from backend.usage_ledger_entrypoint import load_loop as load_ledger_services
 from backend import session_lifecycle_http_structural_sessions as _gm02_structural
+from backend import session_lifecycle_http_codex_retire as _gm02_retire
 from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
 from examples import api_loop as legacy
 
@@ -360,9 +361,7 @@ async def canary_status(session_id: str, request: Request):
     }
 
 
-@app.post("/loop/provider/canary/{session_id}/retire")
-async def retire_canary(session_id: str, request: Request):
-    legacy.check_internal_auth(request)
+def retire_canary(session_id: str):
     try:
         row = INTEGRATION.retire_canary_session(session_id)
     except CodexCanaryLoopIntegrationError as exc:
@@ -376,6 +375,8 @@ async def retire_canary(session_id: str, request: Request):
         },
     }
 
+
+_gm02_retire.install_loop(app, legacy, INTEGRATION, retire_canary)
 
 from backend import codex_session_model
 codex_session_model.install(app, legacy, RUNTIME, INTEGRATION)

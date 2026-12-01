@@ -508,7 +508,7 @@ class CodexCanaryLoopIntegration:
                 status_code=_authority_status(exc.category),
             ) from None
         try:
-            await self.runtime.controller.pin_session(sid)
+            pinned = await self.runtime.controller.pin_session(sid)
         except CodexCanaryControllerError as exc:
             raise CodexCanaryLoopIntegrationError(exc.category, status_code=503) from None
         try:
@@ -520,7 +520,11 @@ class CodexCanaryLoopIntegration:
                 )
         except Exception:
             try:
-                self.runtime.controller.retire_session(sid)
+                coordinator = getattr(self.runtime.controller, "retire_coordinator", None)
+                if coordinator is None:
+                    self.runtime.controller.retire_session(sid)
+                else:
+                    coordinator.compensate_publication(sid, pinned)
             except Exception:
                 pass
             raise

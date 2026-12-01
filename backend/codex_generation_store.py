@@ -193,15 +193,42 @@ MODEL_RECEIPT_SQL = """CREATE TABLE gm02ae_codex_model_receipts (
 
 
 def model_receipt_present(conn: sqlite3.Connection) -> bool:
+    return _receipt_present(conn, MODEL_RECEIPT_TABLE, MODEL_RECEIPT_SQL)
+
+
+RETIRE_RECEIPT_TABLE = "gm02af_codex_retire_receipts"
+RETIRE_RECEIPT_SQL = """CREATE TABLE gm02af_codex_retire_receipts (
+        request_id TEXT PRIMARY KEY NOT NULL,
+        request_sha TEXT NOT NULL,
+        api_session TEXT NOT NULL,
+        origin TEXT NOT NULL CHECK(origin IN ('http-session-retire','canary-admin-retire',
+            'version-group-retire','creation-publish-compensation')),
+        source_state_sha TEXT NOT NULL,
+        target_state_sha TEXT,
+        retired_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('prepared','committed')),
+        created_at TEXT NOT NULL,
+        committed_at TEXT,
+        receipt_seal TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK(version=1),
+        CHECK((state='prepared' AND target_state_sha IS NULL AND committed_at IS NULL)
+            OR (state='committed' AND target_state_sha IS NOT NULL AND committed_at IS NOT NULL)))"""
+
+
+def retire_receipt_present(conn: sqlite3.Connection) -> bool:
+    return _receipt_present(conn, RETIRE_RECEIPT_TABLE, RETIRE_RECEIPT_SQL)
+
+
+def _receipt_present(conn, table, schema):
     objects = conn.execute(
         "SELECT type, name, sql FROM sqlite_master WHERE name=? COLLATE NOCASE OR tbl_name=? COLLATE NOCASE",
-        (MODEL_RECEIPT_TABLE, MODEL_RECEIPT_TABLE),
+        (table, table),
     ).fetchall()
     if not objects:
         return False
     if {tuple(obj) for obj in objects} != {
-        ("table", MODEL_RECEIPT_TABLE, MODEL_RECEIPT_SQL),
-        ("index", "sqlite_autoindex_gm02ae_codex_model_receipts_1", None),
+        ("table", table, schema),
+        ("index", f"sqlite_autoindex_{table}_1", None),
     }:
         raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
     return True
@@ -306,9 +333,10 @@ def _validate_schema(conn: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if actual_tables - {"web_codex_compactions", MODEL_RECEIPT_TABLE} != expected_tables:
+    if actual_tables - {"web_codex_compactions", MODEL_RECEIPT_TABLE, RETIRE_RECEIPT_TABLE} != expected_tables:
         raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
     model_receipt_present(conn)
+    retire_receipt_present(conn)
     indexes = {
         str(row["name"])
         for row in conn.execute("PRAGMA index_list(codex_generation_jobs)")
@@ -881,9 +909,13 @@ def retire_session(path: str | os.PathLike[str], *, api_session: str) -> dict:
         if int(active["c"]) != 0:
             conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_session_busy")
+        if session["status"] == "retired":
+            return dict(session)
+        if session["status"] != "active" or session["provider"] != "codex":
+            raise CodexGenerationStoreError("codex_generation_session_conflict")
         conn.execute(
             """UPDATE codex_sessions SET status='retired',retired_at=?,updated_at=?
-               WHERE api_session=?""",
+               WHERE api_session=? AND status='active'""",
             (stamp, stamp, api_session),
         )
         row = conn.execute(

@@ -19,7 +19,7 @@ from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import codex_generation_store
+from . import codex_generation_store, session_lifecycle_http_codex_retire as retire_http
 from .codex_generation_runtime_config import load_generation_runtime_config
 
 
@@ -127,6 +127,9 @@ def _proxy(relay_module, path: str, *, method: str = "GET", body=None) -> Mappin
         raise _loop_error(exc) from None
     except Exception:
         raise CodexCanaryAdminProxyError("codex_canary_unavailable") from None
+    if (isinstance(result, JSONResponse) and result.status_code == 409
+            and result.body == b'{"ok":false,"error":"gm02_candidate_required"}'):
+        raise CodexCanaryAdminProxyError("gm02_candidate_required", status_code=409)
     if not isinstance(result, dict):
         raise CodexCanaryAdminProxyError("codex_canary_unavailable")
     return result
@@ -329,9 +332,17 @@ def install(relay_module) -> None:
         except CodexCanaryAdminProxyError as exc:
             return _error(exc)
 
+    @app.get("/provider/canary/{session_id}/retire")
+    async def retire_basis(session_id: str, request: Request):
+        return await retire_http.outer(request, relay_module, session_id, retire_http.Origin.ADMIN)
+
     @app.post("/provider/canary/{session_id}/retire")
     async def retire_canary(session_id: str, request: Request):
+        if retire_http.PROTOCOL_HEADER in request.headers:
+            return await retire_http.outer(request, relay_module, session_id, retire_http.Origin.ADMIN)
         relay_module.check_auth(request)
+        if (blocked := retire_http.rejection(request)) is not None:
+            return blocked
         try:
             sid = _session_id(session_id)
             return _project_retired(_proxy(

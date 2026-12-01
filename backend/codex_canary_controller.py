@@ -58,6 +58,7 @@ class CodexCanaryController:
         self.protocol = protocol
         self.persona_loader = persona_loader
         self.upload_dir = Path(upload_dir) if upload_dir is not None else None
+        self.retire_coordinator = None
 
     async def pin_session(self, api_session: str) -> Mapping[str, object]:
         persona = self.persona_loader()
@@ -107,7 +108,7 @@ class CodexCanaryController:
                 "codex_generation_store_unavailable"
             )
         try:
-            row = store.get_session(self.store_path, api_session)
+            row = store.get_session_readonly(self.store_path, api_session)
         except (OSError, sqlite3.Error, store.CodexGenerationStoreError):
             raise CodexCanaryControllerError(
                 "codex_generation_store_unavailable"
@@ -186,6 +187,10 @@ class CodexCanaryController:
 
     def retire_session(self, api_session: str) -> Mapping[str, object]:
         try:
+            if self.retire_coordinator is not None:
+                return self.retire_coordinator.retire_legacy(api_session)
             return store.retire_session(self.store_path, api_session=api_session)
         except store.CodexGenerationStoreError as exc:
             raise CodexCanaryControllerError(exc.category) from None
+        except (OSError, sqlite3.Error):
+            raise CodexCanaryControllerError("codex_generation_store_unavailable") from None
