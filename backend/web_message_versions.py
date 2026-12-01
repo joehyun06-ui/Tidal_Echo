@@ -10,6 +10,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import closing
+from pathlib import Path
 
 from .web_session_fork import ForkError
 
@@ -123,26 +124,80 @@ def public_state(authority, *, relay_db):
     with closing(connect(relay_db)) as conn:
         edges = [dict(r) for r in conn.execute('SELECT * FROM web_message_versions ORDER BY rowid')]
         selections = dict(conn.execute('SELECT root_id,version_id FROM web_version_selections'))
+    visible, rows = _visible_versions(authority, edges)
+    for edge in visible:
+        finish(authority, edge['version_id'], relay_db=relay_db)
+    return _version_projection(visible, rows, selections)
+
+
+def _open_readonly(relay_db):
+    path = Path(relay_db)
+    if not path.is_absolute():
+        raise ValueError("absolute relay database required")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=20, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _version_tables(conn):
+    return {row[0] for row in conn.execute(
+        "SELECT name FROM main.sqlite_schema WHERE type='table' "
+        "AND name IN ('web_message_versions', 'web_version_selections')"
+    )}
+
+
+def public_state_readonly(authority, *, relay_db):
+    """Project existing visible versions from one read-only SQLite snapshot."""
+    with closing(_open_readonly(relay_db)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        tables = _version_tables(conn)
+        edges = [dict(r) for r in conn.execute("SELECT * FROM web_message_versions ORDER BY rowid")
+                 ] if "web_message_versions" in tables else []
+        selections = dict(conn.execute("SELECT root_id,version_id FROM web_version_selections")
+                          ) if "web_version_selections" in tables else {}
+    visible, rows = _visible_versions(authority, edges)
+    return _version_projection(visible, rows, selections)
+
+
+def live_api_group_member(authority, root, *, relay_db):
+    """Detect an API row reached by a legacy native group operation."""
+    with closing(_open_readonly(relay_db)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        if "web_message_versions" not in _version_tables(conn):
+            return False
+        members = {row[0] for row in conn.execute(
+            "SELECT version_id FROM web_message_versions WHERE root_id=?", (root,)
+        )}
+    return any(row["provider"] == "api" and row["id"] in members for row in authority.session_rows())
+
+
+def _visible_versions(authority, edges):
     rows = {r['id']: r for r in authority.session_rows()}
     visible = []
     for edge in edges:
         root, target = rows.get(edge['root_id']), rows.get(edge['version_id'])
         if root and target and root['provider'] == target['provider']:
-            finish(authority, edge['version_id'], relay_db=relay_db)
             visible.append(edge)
+    return visible, rows
+
+
+def _version_projection(visible, rows, selections):
     valid = {e['version_id']: e['root_id'] for e in visible}
     return {'ok': True, 'versions': visible, 'selections': [
         {'root_id': root, 'version_id': target} for root, target in selections.items()
         if root in rows and (target == root or valid.get(target) == root)]}
 
 
-def select_version(authority, root_id, body, *, relay_db, selection=None):
+def select_version(authority, root_id, body, *, relay_db, selection=None, readonly_state=False):
     if selection is not None:
         from .session_lifecycle_version_selection import select_api_version
         return select_api_version(authority, root_id, body, relay_db, selection)
     if not isinstance(body, dict) or set(body) != {'version_id'} or not isinstance(body['version_id'], str):
         raise ForkError('invalid_version_selection', 400)
-    state = public_state(authority, relay_db=relay_db)
+    read_state = public_state_readonly if readonly_state else public_state
+    state = read_state(authority, relay_db=relay_db)
     root = authority.row_for_session(root_id)
     target = authority.row_for_session(body['version_id'])
     if (not root or not target or any(e['version_id'] == root_id for e in state['versions']) or root['provider'] != target['provider'] or

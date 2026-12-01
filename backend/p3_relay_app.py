@@ -34,6 +34,7 @@ from backend import (
     session_lifecycle_http_global_config as _gm02_http,
     session_lifecycle_http_structural_sessions as _gm02_structural,
     session_lifecycle_http_versions as _gm02_versions,
+    session_lifecycle_legacy_ingress_fence as _gm02_fence,
     web_provider_capabilities,
 )
 
@@ -353,6 +354,8 @@ def _install_provider_model_migration_route() -> None:
             except Exception as error:
                 return _gm02_http.candidate_error(error)
         relay_app.check_auth(request)
+        if (blocked := _gm02_fence.rejection(request, _gm02_fence.Operation.PROVIDER_MODEL)) is not None:
+            return blocked
         try:
             payload = await _read_provider_model_request(request)
             return provider_model_migration.migrate_primary_provider_model(
@@ -423,6 +426,10 @@ def _install_session_delete_route() -> None:
         if _gm02_http.PROTOCOL_HEADER in request.headers:
             return await _gm02_structural.outer(request, "delete", session_id, relay=relay_app)
         relay_app.check_auth(request)
+        if (blocked := _gm02_fence.relay_target_rejection(
+            request, _gm02_fence.Operation.SESSION_DELETE, session_id, relay_app.loop_json,
+        )) is not None:
+            return blocked
         encoded = urllib.parse.quote(session_id, safe="")
         return relay_app.loop_json(
             f"/loop/sessions/{encoded}",
@@ -437,12 +444,18 @@ async def app_sessions_fork(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_structural.outer(request, "fork", session_id, relay=relay_app)
     relay_app.check_auth(request)
+    if (blocked := _gm02_fence.relay_target_rejection(
+        request, _gm02_fence.Operation.SESSION_FORK, session_id, relay_app.loop_json,
+    )) is not None:
+        return blocked
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/fork", method="POST", body=await request.json())
 
 @app.get("/app/conversation-versions")
 async def app_conversation_versions(request: Request):
     relay_app.check_auth(request)
+    if _gm02_fence.current(request).enabled:
+        return relay_app.loop_json("/loop/conversation-versions", read_only=True)
     return relay_app.loop_json("/loop/conversation-versions")
 
 @app.post("/app/sessions/{session_id}/versions")
@@ -450,6 +463,10 @@ async def app_message_version(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_versions.outer(request, "create", session_id, relay=relay_app)
     relay_app.check_auth(request)
+    if (blocked := _gm02_fence.relay_target_rejection(
+        request, _gm02_fence.Operation.VERSION_CREATE, session_id, relay_app.loop_json,
+    )) is not None:
+        return blocked
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/versions", method="POST", body=await request.json())
 
@@ -458,6 +475,10 @@ async def app_version_selection(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_versions.outer(request, "selection", session_id, relay=relay_app)
     relay_app.check_auth(request)
+    if (blocked := _gm02_fence.relay_target_rejection(
+        request, _gm02_fence.Operation.VERSION_SELECTION, session_id, relay_app.loop_json,
+    )) is not None:
+        return blocked
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/version-selection", method="POST", body=await request.json())
 
@@ -466,6 +487,10 @@ async def app_conversation_delete(session_id: str, request: Request):
     if _gm02_http.PROTOCOL_HEADER in request.headers:
         return await _gm02_versions.outer(request, "group-delete", session_id, relay=relay_app)
     relay_app.check_auth(request)
+    if (blocked := _gm02_fence.relay_target_rejection(
+        request, _gm02_fence.Operation.VERSION_GROUP_DELETE, session_id, relay_app.loop_json,
+    )) is not None:
+        return blocked
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/conversations/{encoded}", method="DELETE")
 
