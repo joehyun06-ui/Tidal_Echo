@@ -1,6 +1,7 @@
 """Explicit private request packets for fixture-only API creation and deletion."""
 
 from dataclasses import asdict
+import hmac
 from pathlib import Path
 from _thread import RLock
 from types import MappingProxyType
@@ -12,6 +13,7 @@ from .session_lifecycle_api_creation import (
 )
 from .session_lifecycle_api_delete import (
     DELETE, POLICY as DELETE_POLICY, ApiDeleteSnapshot, ApiDeletion, ApiSessionDeletionRequest,
+    _authorize as _authorize_deletion, _scope as _deletion_scope, _seal_snapshot as _deletion_seal,
     _parameters as deletion_parameters, prepare_api_deletion, publish_api_deletion,
 )
 from .session_lifecycle_api_delete_plan import CleanupPlan, _MAX_ROWS
@@ -273,7 +275,7 @@ class PrivateApiSessionDelete(_PacketFixture):
     """Persist and explicitly execute or recover one exact I plain deletion."""
 
     def prepare(self, *, request_id, target, deleted_at, next_active, principal, auth_context,
-                access) -> PacketReference:
+                access, ingress=None) -> PacketReference:
         path, _ = self._resources()
         self._check_access(access, DELETE, target, request_id, principal, auth_context)
         with self._lock:
@@ -293,37 +295,62 @@ class PrivateApiSessionDelete(_PacketFixture):
             ))
             return self._store.prepare(
                 access, contract=DELETE_CONTRACT, contract_version=_CONTRACT_VERSION,
-                created_at=_packet_time(deleted_at), arguments=arguments,
+                created_at=_packet_time(deleted_at), arguments=arguments, ingress=ingress,
             )
 
+    def _deletion(self, args, access, path, target, created_at, principal, auth_context, recover=False):
+        check(args['canonical_path'] == str(path), 'Q packet canonical path mismatch')
+        fields = _fields(args['request'], *_DELETE_FIELDS)
+        fields.update(expected=_authority(fields['expected']), expected_target=_metadata_row(fields['expected_target']))
+        request = ApiSessionDeletionRequest(principal=principal, auth_context=auth_context, **fields)
+        check((request.target, request.request_id, _packet_time(request.deleted_at)) ==
+              (target, access.request_id, created_at), 'Q packet deletion request mismatch')
+        metadata = _metadata(args['metadata'], principal, auth_context)
+        evidence = _fields(args['snapshot'], 'cleanup', 'target_digest', 'published_digest', 'seal', 'version')
+        check(integer(evidence['version'], 1) == 1, 'invalid Q packet deletion version')
+        for name in ('target_digest', 'published_digest', 'seal'):
+            sha256(evidence[name])
+        evidence['cleanup'] = _cleanup(evidence['cleanup'])
+        snapshot = ApiDeleteSnapshot(metadata=metadata, **evidence)
+        fields, digest = _command_fields(args['command'], access, DELETE_POLICY, self._bindings)
+        command = ConfigMutationCommand(
+            principal=principal, auth_context=auth_context, expected=request.expected,
+            parameters=canonical_parameters(deletion_parameters(request, snapshot)), **fields,
+        )
+        check(command.command_digest == digest, 'Q packet deletion command digest mismatch')
+        return ApiDeletion(request, snapshot, command, self._bindings, self._guard, path, recover=recover)
+
+    def _retry_ingress_prepare(self, target, *, access, principal, auth_context, deleted_at, ingress):
+        """Reauthorize the saved I request and plan without observing or replanning cleanup."""
+        path, _ = self._resources()
+        self._check_access(access, DELETE, target, access.request_id, principal, auth_context)
+
+        def verify(arguments):
+            args = _fields(arguments, 'canonical_path', 'metadata', 'command', 'request', 'snapshot')
+            deletion = self._deletion(args, access, path, target, _packet_time(deleted_at), principal, auth_context)
+            request, snapshot, command = deletion.request, deletion.snapshot, deletion.command
+            next_row = _deletion_scope(request, snapshot.metadata, self._bindings, self._guard)
+            check(snapshot.version == 1 and hmac.compare_digest(
+                snapshot.seal, _deletion_seal(self._bindings, snapshot, request, path)), 'invalid deletion snapshot seal')
+            _authorize_deletion(request, snapshot.metadata, self._guard, next_row, command.command_digest)
+            self._bindings.authorize(command)
+
+        with self._lock:
+            return self._store._retry_prepare(access, contract=DELETE_CONTRACT, contract_version=_CONTRACT_VERSION,
+                                              created_at=_packet_time(deleted_at), verify_original=verify,
+                                              ingress=ingress)
+
     def execute(self, target, reference, *, access, principal, auth_context, recover=False,
-                upload_dir=None, codex_store=None, usage_ledger=None) -> WriteReceipt:
+                upload_dir=None, codex_store=None, usage_ledger=None, ingress_scope=None) -> WriteReceipt:
         path, namespace = self._resources()
         check(upload_dir is None and codex_store is None and usage_ledger is None,
               'external cleanup dependencies are unsupported')
         check(type(reference) is PacketReference and type(recover) is bool, 'explicit Q packet reference required')
         self._check_access(access, DELETE, target, reference.request_id, principal, auth_context)
         with self._lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
             args = _packet_fields(packet, access, reference, DELETE_CONTRACT, path, 'request', 'snapshot')
-            fields = _fields(args['request'], *_DELETE_FIELDS)
-            fields.update(expected=_authority(fields['expected']), expected_target=_metadata_row(fields['expected_target']))
-            request = ApiSessionDeletionRequest(principal=principal, auth_context=auth_context, **fields)
-            check((request.target, request.request_id, _packet_time(request.deleted_at)) ==
-                  (target, reference.request_id, packet.created_at), 'Q packet deletion request mismatch')
-            metadata = _metadata(args['metadata'], principal, auth_context)
-            evidence = _fields(args['snapshot'], 'cleanup', 'target_digest', 'published_digest', 'seal', 'version')
-            check(integer(evidence['version'], 1) == 1, 'invalid Q packet deletion version')
-            for name in ('target_digest', 'published_digest', 'seal'):
-                sha256(evidence[name])
-            evidence['cleanup'] = _cleanup(evidence['cleanup'])
-            snapshot = ApiDeleteSnapshot(metadata=metadata, **evidence)
-            fields, digest = _command_fields(args['command'], access, DELETE_POLICY, self._bindings)
-            command = ConfigMutationCommand(
-                principal=principal, auth_context=auth_context, expected=request.expected,
-                parameters=canonical_parameters(deletion_parameters(request, snapshot)), **fields,
-            )
-            check(command.command_digest == digest, 'Q packet deletion command digest mismatch')
-            deletion = ApiDeletion(request, snapshot, command, self._bindings, self._guard, path, recover=recover)
+            deletion = self._deletion(args, access, path, target, packet.created_at, principal, auth_context, recover)
             return publish_api_deletion(self._authority, target, path, deletion,
                                         upload_dir=None, codex_store=None, usage_ledger=None)

@@ -1,13 +1,15 @@
 """Explicit, fixture-only packet adapters for API branch and version selection."""
 
 from dataclasses import asdict
+import hmac
 from pathlib import Path
 from types import MappingProxyType
 
 from .session_lifecycle_api_creation import ApiSessionCreationAllocation
 from .session_lifecycle_api_fork import (
     BRANCH, POLICY as BRANCH_POLICY, ApiBranch, ApiBranchAllocation, ApiBranchSnapshot,
-    _MAX_BYTES, _MAX_MESSAGES, _parameters as branch_parameters, prepare_api_branch, publish_api_branch,
+    _MAX_BYTES, _MAX_MESSAGES, _authorize as _authorize_branch, _parameters as branch_parameters,
+    _scope as _branch_scope, _snapshot_seal as _branch_seal, prepare_api_branch, publish_api_branch,
 )
 from .session_lifecycle_codec import check, integer, sha256
 from .session_lifecycle_commands import ConfigMutationCommand, _id, canonical_parameters
@@ -168,9 +170,7 @@ def _branch_arguments(allocation, snapshot, command, path):
     ))
 
 
-def _decode_branch(packet, access, reference, source, principal, auth_context, path, bindings):
-    args = _packet_fields(packet, access, reference, BRANCH_CONTRACT, 'allocation', 'metadata',
-                          'snapshot', 'command', 'canonical_path')
+def _decode_branch(args, access, created_at, source, principal, auth_context, path, bindings):
     check(args['canonical_path'] == str(path), 'branch packet canonical path mismatch')
     allocation = _fields(args['allocation'], 'target', 'source', 'message_id', 'mode')
     target_fields = _fields(allocation.pop('target'), *_TARGET_FIELDS)
@@ -178,7 +178,7 @@ def _decode_branch(packet, access, reference, source, principal, auth_context, p
     target = ApiSessionCreationAllocation(principal=principal, auth_context=auth_context, **target_fields)
     branch = ApiBranchAllocation(target=target, **allocation)
     check((branch.source, target.session_id, target.request_id, _branch_time(target.created_at)) ==
-          (source, access.target, reference.request_id, packet.created_at), 'branch packet allocation mismatch')
+          (source, access.target, access.request_id, created_at), 'branch packet allocation mismatch')
     metadata = _metadata(args['metadata'], principal, auth_context)
     snap = _fields(args['snapshot'], 'message_ids', 'byte_count', 'version', *_BRANCH_DIGESTS)
     for name in _BRANCH_DIGESTS:
@@ -222,8 +222,15 @@ class PrivateApiFork:
         return _resources(self._enabled, self._authority, self._db, self._bindings,
                           self._guard, self._lock, self._store)
 
+    def _read_source_metadata(self, *, principal, auth_context):
+        self._resources()
+        with self._lock:
+            return self._authority.read_session_metadata_snapshot(
+                bindings=self._bindings, metadata_guard=self._guard, principal=principal, auth_context=auth_context,
+            )
+
     def prepare(self, *, source, message_id, target, request_id, title, created_at, principal, auth_context,
-                access) -> PacketReference:
+                access, ingress=None, expected_snapshot_sha=None) -> PacketReference:
         path, _ = self._resources()
         _check_access(access, branch_packet_access(self._bindings, target=target, request_id=request_id,
                                                    principal=principal, auth_context=auth_context))
@@ -231,6 +238,8 @@ class PrivateApiFork:
             metadata = self._authority.read_session_metadata_snapshot(
                 bindings=self._bindings, metadata_guard=self._guard, principal=principal, auth_context=auth_context,
             )
+            if expected_snapshot_sha is not None:
+                check(metadata.seal == sha256(expected_snapshot_sha), 'stale branch title snapshot')
             row = ApiSessionCreationAllocation(request_id, principal, auth_context, target, title, created_at, False,
                                                metadata.authority, metadata.digest, metadata.seal)
             allocation = ApiBranchAllocation(row, source, message_id)
@@ -238,18 +247,44 @@ class PrivateApiFork:
             self._bindings.authorize(command)
             return self._store.prepare(
                 access, contract=BRANCH_CONTRACT, contract_version=_CONTRACT_VERSION, created_at=_branch_time(created_at),
-                arguments=_branch_arguments(allocation, snapshot, command, path),
+                arguments=_branch_arguments(allocation, snapshot, command, path), ingress=ingress,
             )
 
-    def execute(self, source, target, reference, *, access, principal, auth_context, recover=False) -> WriteReceipt:
+    def _retry_ingress_prepare(self, source, target, *, access, principal, auth_context, created_at, ingress):
+        """Reauthorize the saved H branch while keeping the original title and boundary."""
+        path, _ = self._resources()
+        _check_access(access, branch_packet_access(self._bindings, target=target, request_id=access.request_id,
+                                                   principal=principal, auth_context=auth_context))
+
+        def verify(arguments):
+            args = _fields(arguments, 'allocation', 'metadata', 'snapshot', 'command', 'canonical_path')
+            allocation, snapshot, command = _decode_branch(
+                args, access, _branch_time(created_at), source, principal, auth_context, path, self._bindings,
+            )
+            source_row = _branch_scope(allocation, snapshot.metadata, self._bindings, self._guard)
+            check(hmac.compare_digest(snapshot.seal, _branch_seal(self._bindings, snapshot, allocation, path)),
+                  'branch snapshot seal mismatch')
+            _authorize_branch(allocation, snapshot.metadata, self._guard, source_row, command.command_digest)
+            self._bindings.authorize(command)
+
+        with self._lock:
+            return self._store._retry_prepare(access, contract=BRANCH_CONTRACT, contract_version=_CONTRACT_VERSION,
+                                              created_at=_branch_time(created_at), verify_original=verify,
+                                              ingress=ingress)
+
+    def execute(self, source, target, reference, *, access, principal, auth_context, recover=False,
+                ingress_scope=None) -> WriteReceipt:
         path, namespace = self._resources()
         _check_execute(reference, recover)
         _check_access(access, branch_packet_access(self._bindings, target=target, request_id=reference.request_id,
                                                    principal=principal, auth_context=auth_context))
         with self._lock:
-            packet = self._store.load(reference, access, expected_namespace=namespace.binding)
+            packet = self._store.load(reference, access, expected_namespace=namespace.binding,
+                                      ingress_scope=ingress_scope)
+            args = _packet_fields(packet, access, reference, BRANCH_CONTRACT, 'allocation', 'metadata',
+                                  'snapshot', 'command', 'canonical_path')
             allocation, snapshot, command = _decode_branch(
-                packet, access, reference, source, principal, auth_context, path, self._bindings,
+                args, access, packet.created_at, source, principal, auth_context, path, self._bindings,
             )
             branch = ApiBranch(allocation, snapshot, command, self._bindings, self._guard, path, recover=recover)
             body = dict(request_id=allocation.target.request_id, message_id=allocation.message_id, mode='branch')

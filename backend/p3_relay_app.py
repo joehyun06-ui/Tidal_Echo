@@ -32,6 +32,7 @@ from backend import (
     provider_model_migration,
     provider_route_classification_probe,
     session_lifecycle_http_global_config as _gm02_http,
+    session_lifecycle_http_structural_sessions as _gm02_structural,
     web_provider_capabilities,
 )
 
@@ -418,6 +419,8 @@ def _install_session_delete_route() -> None:
 
     @app.delete("/app/sessions/{session_id}")
     async def app_sessions_delete(session_id: str, request: Request):
+        if _gm02_http.PROTOCOL_HEADER in request.headers:
+            return await _gm02_structural.outer(request, "delete", session_id, relay=relay_app)
         relay_app.check_auth(request)
         encoded = urllib.parse.quote(session_id, safe="")
         return relay_app.loop_json(
@@ -430,6 +433,8 @@ def _install_session_delete_route() -> None:
 
 @app.post("/app/sessions/{session_id}/fork")
 async def app_sessions_fork(session_id: str, request: Request):
+    if _gm02_http.PROTOCOL_HEADER in request.headers:
+        return await _gm02_structural.outer(request, "fork", session_id, relay=relay_app)
     relay_app.check_auth(request)
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/fork", method="POST", body=await request.json())
