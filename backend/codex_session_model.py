@@ -25,6 +25,15 @@ def public_selection(row):
             "reasoning_effort": row.get("reasoning_effort"), "effective": "next_message"}
 
 
+def require_idle(conn, session_id):
+    busy = conn.execute(
+        "SELECT 1 FROM codex_generation_jobs WHERE api_session=? AND status NOT IN ('completed','failed') LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if busy or store.compaction_pending(conn, session_id):
+        fail("codex_generation_busy")
+
+
 def save_selection(path, session_id, selection):
     valid_session_id(session_id)
     with closing(store.connect(path)) as conn:
@@ -32,12 +41,7 @@ def save_selection(path, session_id, selection):
         try:
             row = conn.execute("SELECT * FROM codex_sessions WHERE api_session=?", (session_id,)).fetchone()
             public_selection(dict(row) if row else None)
-            busy = conn.execute(
-                "SELECT 1 FROM codex_generation_jobs WHERE api_session=? AND status NOT IN ('completed','failed') LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            if busy or store.compaction_pending(conn, session_id):
-                fail("codex_generation_busy")
+            require_idle(conn, session_id)
             conn.execute(
                 "UPDATE codex_sessions SET model=?,reasoning_effort=?,updated_at=? WHERE api_session=?",
                 (selection.model, selection.reasoning_effort, store.now_iso(), session_id),
@@ -51,19 +55,24 @@ def save_selection(path, session_id, selection):
 
 
 def install(app, legacy, runtime, integration):
-    def require_session(session_id):
+    from . import session_lifecycle_http_codex_model as candidate
+    from . import session_lifecycle_native_ingress_fence as ingress
+
+    def require_session(session_id, *, read_session=store.get_session):
         valid_session_id(session_id)
         if not runtime.generation_enabled:
             fail("codex_generation_disabled")
         if integration.provider_for_session(session_id) != "codex":
             fail("codex_session_unavailable")
-        return public_selection(store.get_session(runtime.config.store_path, session_id))
+        return public_selection(read_session(runtime.config.store_path, session_id))
 
     @app.get("/loop/sessions/{session_id}/model")
     async def get_model(session_id: str, request: Request):
+        if candidate.PROTOCOL_HEADER in request.headers:
+            return await candidate.inner(request, legacy, runtime, integration, session_id)
         legacy.check_internal_auth(request)
         try:
-            return require_session(session_id)
+            return require_session(session_id, read_session=store.get_session_readonly)
         except HTTPException:
             raise
         except Exception:
@@ -71,7 +80,11 @@ def install(app, legacy, runtime, integration):
 
     @app.post("/loop/sessions/{session_id}/model")
     async def set_model(session_id: str, request: Request):
+        if candidate.PROTOCOL_HEADER in request.headers:
+            return await candidate.inner(request, legacy, runtime, integration, session_id)
         legacy.check_internal_auth(request)
+        if (blocked := ingress.rejection(request)) is not None:
+            return blocked
         body = await read_body(request)
         if (not isinstance(body, dict) or set(body) - {"model", "reasoning_effort"}
                 or not isinstance(body.get("model"), str) or not body["model"]
