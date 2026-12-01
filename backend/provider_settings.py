@@ -9,6 +9,8 @@ import httpx
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from . import session_lifecycle_legacy_ingress_fence as ingress
+
 ERRORS = {
     "provider_settings_invalid": 400,
     "provider_key_required": 400,
@@ -59,20 +61,24 @@ def api_config(legacy):
             "has_key": bool(route.get("key")), "scope": "all_api_sessions"}
 
 
-def save_api_config(legacy, body):
+def api_config_fields(body):
     if not isinstance(body, dict) or set(body) - {"url", "key", "model"} or not {"url", "model"} <= set(body):
         fail("provider_settings_invalid")
-    url, model = base_url(body["url"]), text(body["model"])
-    routes = legacy.main_chain()
+    return base_url(body["url"]), text(body["model"]), body.get("key")
+
+
+def inherited_api_material(url, routes):
     previous = routes[0] if len(routes) == 1 else {}
-    key = body.get("key")
-    if key is None or key == "":
-        # Never silently forward an existing credential to a newly supplied URL.
-        if url != str(previous.get("url", "")).rstrip("/") or not previous.get("key"):
-            fail("provider_key_required")
-        key = previous["key"]
-    else:
-        key = text(key, 8192)
+    # Never silently forward an existing credential to a newly supplied URL.
+    if url != str(previous.get("url", "")).rstrip("/") or not previous.get("key"):
+        fail("provider_key_required")
+    return previous["key"]
+
+
+def save_api_config(legacy, body):
+    url, model, key = api_config_fields(body)
+    routes = legacy.main_chain()
+    key = inherited_api_material(url, routes) if key is None or key == "" else text(key, 8192)
     try:
         legacy.update_config({"main_chain": [{"url": url, "key": key, "model": model}]})
     except Exception:
@@ -142,15 +148,25 @@ def install_loop(app, legacy):
         legacy.check_internal_auth(request)
         return api_config(legacy)
 
-    @app.post("/loop/provider/api/config")
-    async def set_config(request: Request):
-        legacy.check_internal_auth(request)
-        return save_api_config(legacy, await read_body(request))
+    install_loop_config_write(app, legacy)
 
     @app.get("/loop/provider/api/models")
     async def get_models(request: Request):
         legacy.check_internal_auth(request)
         return await api_models(legacy)
+
+
+def install_loop_config_write(app, legacy):
+    from . import session_lifecycle_http_provider_config as candidate
+
+    @app.post("/loop/provider/api/config")
+    async def set_config(request: Request):
+        if candidate.PROTOCOL_HEADER in request.headers:
+            return await candidate.inner(request, legacy)
+        legacy.check_internal_auth(request)
+        if (blocked := ingress.rejection(request, ingress.Operation.PROVIDER_API_CONFIG)) is not None:
+            return blocked
+        return save_api_config(legacy, await read_body(request))
 
 
 async def proxy(relay, path, method="GET", body=None):
@@ -171,6 +187,8 @@ async def proxy(relay, path, method="GET", body=None):
 
 
 def install_relay(app, relay):
+    from . import session_lifecycle_http_provider_config as candidate
+
     @app.get("/app/provider/api/config")
     async def get_config(request: Request):
         relay.check_auth(request)
@@ -178,7 +196,11 @@ def install_relay(app, relay):
 
     @app.post("/app/provider/api/config")
     async def set_config(request: Request):
+        if candidate.PROTOCOL_HEADER in request.headers:
+            return await candidate.outer(request, relay)
         relay.check_auth(request)
+        if (blocked := ingress.rejection(request, ingress.Operation.PROVIDER_API_CONFIG)) is not None:
+            return blocked
         return await proxy(relay, "/loop/provider/api/config", "POST", await read_body(request))
 
     @app.get("/app/provider/api/models")

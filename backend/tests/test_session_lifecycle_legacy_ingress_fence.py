@@ -462,8 +462,8 @@ class IngressFenceHttpTests(unittest.TestCase):
         self.denied(self.request('POST', f'/app/sessions/{ROOT}/versions', w.headers('prepare', w.RID), w.EDIT),
                     'unavailable', 503)
         payload = {'url': u.ROUTE_URL, 'key': 'synthetic-new-provider-fixture-value', 'model': 'unfenced'}
-        self.success(self.call('POST', '/provider/api/config', payload))
-        self.assertEqual(self.raw()['main_chain'], [payload])
+        self.denied(self.call('POST', '/provider/api/config', payload))
+        self.assertEqual(self.raw()['main_chain'], w.INITIAL['main_chain'])
         self.success(self.call('PATCH', f'/sessions/{ROOT}/context',
                      {'revision': 0, 'config': web_session_context.defaults() | {'tone': 'unfenced'}}))
         self.assertEqual(web_session_context.get(self.db, ROOT)['config']['tone'], 'unfenced')

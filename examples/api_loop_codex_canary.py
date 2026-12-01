@@ -385,5 +385,7 @@ if LEDGER_SERVICES is not None:
 
 # The shared POST uses the fence on the serving wrapper, including on direct internal requests.
 app.add_api_route("/loop/config", legacy.loop_config_update, methods=["POST"])
+from backend import provider_settings
+provider_settings.install_loop_config_write(app, legacy)
 app.mount("/", legacy.app)
 

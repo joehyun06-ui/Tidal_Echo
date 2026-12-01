@@ -18,6 +18,7 @@ from .web_session_provider_authority import (
 class Operation(Enum):
     GLOBAL_CONFIG = "global-config"
     PROVIDER_MODEL = "provider-model"
+    PROVIDER_API_CONFIG = "provider-api-config"
     SESSION_CREATE = "session-create"
     SESSION_PATCH = "session-patch"
     SESSION_DELETE = "session-delete"
@@ -52,7 +53,8 @@ class LegacyApiIngressFence:
             raise TypeError("fixed ingress operation required")
         if not self.enabled:
             return
-        if operation in (Operation.GLOBAL_CONFIG, Operation.PROVIDER_MODEL) or provider == API_PROVIDER:
+        if (operation in (Operation.GLOBAL_CONFIG, Operation.PROVIDER_MODEL, Operation.PROVIDER_API_CONFIG)
+                or provider == API_PROVIDER):
             raise _Rejection(_REQUIRED)
         if provider != CODEX_PROVIDER:
             raise _Rejection(_UNAVAILABLE)
