@@ -77,7 +77,7 @@ def _read_only_connection(path: str | Path) -> sqlite3.Connection:
 def latest_job_snapshot(store_path: str | Path) -> dict[str, object]:
     """Return only bounded lifecycle metadata for the newest durable Codex job."""
     try:
-        with closing(store.connect(store_path)) as conn:
+        with closing(store.connect_read_only(store_path)) as conn:
             row = conn.execute(
                 """SELECT status,attempt_count,recovery_count,turn_id,
                           assistant_message_id,created_at,updated_at
@@ -129,7 +129,7 @@ def recent_ingress_receipt(
                    ORDER BY id DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
-        with closing(store.connect(store_path)) as codex_conn:
+        with closing(store.connect_read_only(store_path)) as codex_conn:
             projected = []
             for row in reversed(rows):
                 message_id = _safe_message_id(row["id"])
@@ -174,7 +174,7 @@ def recent_codex_continuity_receipt(
     if isinstance(limit, bool) or not isinstance(limit, int) or not 2 <= limit <= _MAX_RECEIPT_ROWS:
         return {"state": "unavailable"}
     try:
-        with closing(store.connect(store_path)) as conn:
+        with closing(store.connect_read_only(store_path)) as conn:
             rows = conn.execute(
                 """SELECT canonical_message_id,api_session,thread_attempt_id,thread_id,
                           status,created_at

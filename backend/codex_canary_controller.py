@@ -59,6 +59,7 @@ class CodexCanaryController:
         self.persona_loader = persona_loader
         self.upload_dir = Path(upload_dir) if upload_dir is not None else None
         self.retire_coordinator = None
+        self.admission_coordinator = None
 
     async def pin_session(self, api_session: str) -> Mapping[str, object]:
         persona = self.persona_loader()
@@ -123,10 +124,26 @@ class CodexCanaryController:
 
     def is_pinned(self, api_session: str) -> bool:
         try:
-            row = store.get_session(self.store_path, api_session)
+            row = store.get_session_readonly(self.store_path, api_session)
         except (OSError, sqlite3.Error, store.CodexGenerationStoreError):
             return False
         return row is not None and row.get("status") == "active"
+
+    def _canonical_input_digest(self, message_id, api_session, ingress_text):
+        if self.upload_dir is not None:
+            canonical_input = load_image_web_message(
+                self.relay_db, canonical_message_id=message_id,
+                api_session=api_session, upload_dir=self.upload_dir,
+                expected_text=ingress_text, include_context=True,
+            )
+            return input_digest(canonical_input)
+        canonical_text = codex_canary_ingress.load_text_only_web_message(
+            self.relay_db, canonical_message_id=message_id, api_session=api_session,
+            expected_digest=input_digest(ingress_text),
+        )
+        if canonical_text != ingress_text:
+            raise CodexCanaryControllerError("codex_canary_input_contract_changed")
+        return input_digest(canonical_text)
 
     def admit_if_pinned(
         self,
@@ -136,6 +153,11 @@ class CodexCanaryController:
         ingress_text: str,
         continuity_status: str,
     ) -> Mapping[str, object] | None:
+        if self.admission_coordinator is not None:
+            return self.admission_coordinator.admit(
+                api_session=api_session, canonical_message_id=canonical_message_id,
+                ingress_text=ingress_text, continuity_status=continuity_status,
+            )
         session = store.get_session(self.store_path, api_session)
         if session is None or session.get("status") == "retired":
             return None
@@ -143,21 +165,7 @@ class CodexCanaryController:
             raise CodexCanaryControllerError("codex_canary_session_unavailable")
         try:
             codex_canary_ingress.require_continuity_empty(continuity_status)
-            if self.upload_dir is not None:
-                canonical_input = load_image_web_message(
-                    self.relay_db, canonical_message_id=canonical_message_id,
-                    api_session=api_session, upload_dir=self.upload_dir,
-                    expected_text=ingress_text, include_context=True,
-                )
-                digest = input_digest(canonical_input)
-            else:
-                digest = input_digest(ingress_text)
-                canonical_text = codex_canary_ingress.load_text_only_web_message(
-                    self.relay_db, canonical_message_id=canonical_message_id,
-                    api_session=api_session, expected_digest=digest,
-                )
-                if canonical_text != ingress_text:
-                    raise CodexCanaryControllerError("codex_canary_input_contract_changed")
+            digest = self._canonical_input_digest(canonical_message_id, api_session, ingress_text)
             generation_id, client_message_id, callback_identity = _stable_ids(
                 canonical_message_id
             )
