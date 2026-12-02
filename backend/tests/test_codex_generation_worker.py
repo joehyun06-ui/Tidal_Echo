@@ -169,7 +169,7 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.callbacks, [])
         self.assertIsNone(store.claim_next_job(self.store_path))
 
-    async def test_unresolved_recovery_fails_closed_without_requeue_or_callback(self):
+    async def test_unbound_recovery_quarantines_without_reconciliation_or_callback(self):
         worker = self.worker()
         claimed = store.claim_next_job(self.store_path)
         cwd = str(self.workspace / "sessions" / "api-canary" / "attempt-1")
@@ -191,8 +191,9 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.protocol.resume_page = {"data": []}
         await worker.run_once()
         job = store.get_job(self.store_path, claimed["id"])
-        self.assertEqual(job["status"], "failed")
-        self.assertEqual(job["error_category"], "codex_generation_reconcile_unresolved")
+        self.assertEqual(job["status"], "dispatch_uncertain")
+        self.assertEqual(job["error_category"], store.TURN_START_UNCERTAIN)
+        self.assertNotIn("thread/resume", [item[0] for item in self.protocol.calls])
         self.assertEqual(self.callbacks, [])
         self.assertIsNone(store.claim_next_job(self.store_path))
 

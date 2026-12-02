@@ -80,7 +80,10 @@ class CodexGenerationRecoveryRulesTest(unittest.TestCase):
                 cwd = str(Path(temp) / "workspace" / "attempt-1")
                 store.begin_thread_dispatch(path, job_id=job["id"], thread_attempt_id="attempt-1", cwd=cwd)
                 store.bind_session_thread(path, job_id=job["id"], thread_attempt_id="attempt-1", thread_id="thr-1", cwd=cwd)
-                store.begin_turn_dispatch(path, job_id=job["id"])
+                session = store.get_session_readonly(path, job["api_session"])
+                basis = store.TurnDispatchBasis.freeze(job, session, input_digest=job["input_digest"])
+                store.begin_turn_dispatch(path, job_id=job["id"], claim=job.claim, basis=basis)
+                store.record_turn_started(path, job_id=job["id"], turn_id="turn-1", claim=job.claim, basis=basis)
                 store.mark_dispatch_uncertain(path, job_id=job["id"])
                 reconciled = store.record_reconciled_turn(
                     path,

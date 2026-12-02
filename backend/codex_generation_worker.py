@@ -13,6 +13,7 @@ import logging
 import math
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Protocol
 
@@ -25,6 +26,7 @@ from .codex_generation_protocol import (
     CodexGenerationProtocol,
     CodexProcessActivityGate,
     CodexThreadStartNotSent,
+    CodexTurnStartNotSent,
     GenerationNotification,
     correlated_turn_from_page,
     deterministic_workspace,
@@ -32,6 +34,7 @@ from .codex_generation_protocol import (
 )
 
 _LOG = logging.getLogger(__name__)
+_TURN_LEASE_TASK: ContextVar[asyncio.Task | None] = ContextVar("turn_lease_task", default=None)
 
 
 class CanonicalMessageLoader(Protocol):
@@ -107,6 +110,7 @@ class CodexGenerationEventInbox:
         *,
         timeout_seconds: float,
         paused=None,
+        thread_id: str | None = None,
     ) -> tuple[GenerationNotification, Mapping[str, int] | None]:
         async with self._lock:
             queue = self._queues.get(turn_id)
@@ -130,6 +134,8 @@ class CodexGenerationEventInbox:
                 if event is None:
                     if remaining <= 0:
                         raise TimeoutError
+                    continue
+                if thread_id is not None and event.thread_id != thread_id:
                     continue
                 if event.usage is not None:
                     usage = event.usage
@@ -208,11 +214,15 @@ class CodexGenerationWorker:
         claim = job.claim
 
         async def run():
-            store.assert_job_claim(self.store_path, claim)
-            await operation(job, claim=claim)
+            token = _TURN_LEASE_TASK.set(heartbeat)
+            try:
+                store.assert_job_claim(self.store_path, claim)
+                await operation(job, claim=claim)
+            finally:
+                _TURN_LEASE_TASK.reset(token)
 
-        work = asyncio.create_task(run(), name="codex-claimed-work")
         heartbeat = asyncio.create_task(self._heartbeat(claim), name="codex-lease-heartbeat")
+        work = asyncio.create_task(run(), name="codex-claimed-work")
         try:
             done, _ = await asyncio.wait((work, heartbeat), return_when=asyncio.FIRST_COMPLETED)
             if work in done:
@@ -350,28 +360,75 @@ class CodexGenerationWorker:
             self.store_path, job_id=job_id, claim=claim, category=store.THREAD_START_UNCERTAIN,
         )
 
+    @staticmethod
+    def _require_live_turn_worker() -> None:
+        # Renewal can fail while SQLite still shows time on the last lease.
+        # Reject late returns even when a transport suppresses cancellation.
+        heartbeat = _TURN_LEASE_TASK.get()
+        task = asyncio.current_task()
+        if (heartbeat is not None and heartbeat.done()) or (task is not None and task.cancelling()):
+            raise store.JobLeaseLost()
+
     async def _dispatch_turn(
         self,
         job_id: int,
         session: Mapping[str, object],
-        text: str,
+        text: str | ImageMessageInput,
         persona: str,
         *,
         claim: store.JobClaim,
     ) -> None:
-        job = store.begin_turn_dispatch(self.store_path, claim=claim, job_id=job_id)
+        self._require_live_turn_worker()
+        job = store.get_job(self.store_path, job_id)
+        if job is None:
+            raise store.JobLeaseLost()
+        basis = store.TurnDispatchBasis.freeze(job, session, input_digest=input_digest(text))
+        try:
+            job = store.begin_turn_dispatch(self.store_path, claim=claim, job_id=job_id, basis=basis)
+        except store.JobLeaseLost:
+            raise
+        except store.CodexGenerationStoreError as exc:
+            if exc.category == "codex_generation_turn_basis_changed":
+                store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
+            return
+
+        def before_send():
+            self._require_live_turn_worker()
+            store.assert_turn_dispatch(self.store_path, claim=claim, basis=basis)
+
         try:
             started = await self.protocol.start_turn(
-                thread_id=str(session["thread_id"]),
+                thread_id=str(job["thread_id"]),
                 client_message_id=str(job["client_message_id"]),
                 text=text,
                 model=str(session["model"]),
                 reasoning_effort=session.get("reasoning_effort"),
+                before_send=before_send,
             )
-        except Exception:
-            store.mark_dispatch_uncertain(self.store_path, claim=claim, job_id=job_id)
+        except CodexTurnStartNotSent as exc:
+            self._require_live_turn_worker()
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             return
-        store.record_turn_started(self.store_path, claim=claim, job_id=job_id, turn_id=started.turn_id)
+        except store.JobLeaseLost:
+            raise
+        except Exception:
+            self._require_live_turn_worker()
+            store.quarantine_turn_start(self.store_path, claim=claim)
+            return
+        self._require_live_turn_worker()
+        try:
+            store.record_turn_started(
+                self.store_path, claim=claim, job_id=job_id, turn_id=started.turn_id, basis=basis,
+            )
+        except store.JobLeaseLost:
+            raise
+        except store.CodexGenerationStoreError:
+            store.quarantine_turn_start(self.store_path, claim=claim)
+            return
+        except (OSError, sqlite3.Error):
+            # Read the durable outcome after lease expiry if COMMIT was uncertain.
+            _LOG.warning("codex_turn_binding_unconfirmed")
+            return
         await self._await_or_recover_terminal(job_id, started.turn_id, session, persona, claim=claim)
 
     async def _await_or_recover_terminal(
@@ -385,7 +442,7 @@ class CodexGenerationWorker:
     ) -> None:
         try:
             _event, usage = await self.event_inbox.wait_terminal(
-                turn_id, timeout_seconds=self.turn_timeout_seconds
+                turn_id, timeout_seconds=self.turn_timeout_seconds, thread_id=str(session["thread_id"]),
             )
         except TimeoutError:
             store.assert_job_claim(self.store_path, claim)
@@ -405,8 +462,15 @@ class CodexGenerationWorker:
         if status == "thread_dispatching" and not job.get("thread_id"):
             self._mark_thread_start_uncertain(job_id, claim=claim)
             return
+        if status == "turn_dispatching" or (
+            status == "dispatch_uncertain" and job.get("thread_id") and not job.get("turn_id")
+        ):
+            store.quarantine_turn_start(self.store_path, claim=claim)
+            return
         session = store.get_session(self.store_path, str(job["api_session"]))
-        if session is None or not session.get("thread_id"):
+        if session is None or not job.get("turn_id") or any(
+            job[key] != session[key] for key in ("thread_id", "thread_attempt_id", "cwd")
+        ):
             return
         if session.get("model_provider") == provider_binding.UNRESOLVED_MODEL_PROVIDER:
             store.mark_failed(
@@ -434,7 +498,7 @@ class CodexGenerationWorker:
         claim: store.JobClaim,
     ) -> None:
         job = store.get_job(self.store_path, job_id)
-        if job is None:
+        if job is None or not job["turn_id"]:
             return
         store.assert_job_claim(self.store_path, claim)
         try:
@@ -449,7 +513,7 @@ class CodexGenerationWorker:
         except Exception:
             return
         correlated = correlated_turn_from_page(page, str(job["client_message_id"]))
-        if correlated is None:
+        if correlated is None or correlated.turn_id != job["turn_id"]:
             if job["status"] in {"turn_dispatching", "dispatch_uncertain"}:
                 store.mark_failed(
                     self.store_path,

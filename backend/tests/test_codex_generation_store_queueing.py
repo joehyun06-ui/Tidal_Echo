@@ -66,8 +66,12 @@ class CodexGenerationQueueingTest(unittest.TestCase):
             thread_id="thr-1",
             cwd=cwd,
         )
-        store.begin_turn_dispatch(self.path, job_id=first["id"])
-        store.record_turn_started(self.path, job_id=first["id"], turn_id="turn-1")
+        session = store.get_session_readonly(self.path, first["api_session"])
+        basis = store.TurnDispatchBasis.freeze(first, session, input_digest=first["input_digest"])
+        store.begin_turn_dispatch(self.path, job_id=first["id"], claim=first.claim, basis=basis)
+        store.record_turn_started(
+            self.path, job_id=first["id"], turn_id="turn-1", claim=first.claim, basis=basis,
+        )
         store.mark_callback_pending(self.path, job_id=first["id"], turn_id="turn-1")
         store.mark_completed(self.path, job_id=first["id"], assistant_message_id=99)
 

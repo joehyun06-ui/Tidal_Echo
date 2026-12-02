@@ -60,8 +60,8 @@ class ToolAwareInbox:
     def __init__(self, inbox, manager):
         self.inbox, self.manager = inbox, manager
 
-    async def wait_terminal(self, turn_id, *, timeout_seconds):
-        return await self.inbox.wait_terminal(turn_id, timeout_seconds=timeout_seconds,
+    async def wait_terminal(self, turn_id, *, timeout_seconds, thread_id=None):
+        return await self.inbox.wait_terminal(turn_id, timeout_seconds=timeout_seconds, thread_id=thread_id,
                                               paused=lambda: bool(self.manager.running))
 
     async def discard(self, turn_id):

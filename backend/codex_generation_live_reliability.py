@@ -219,7 +219,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
     ) -> None:
         for attempt in range(_RECONCILE_ATTEMPTS):
             job = store.get_job(self.store_path, job_id)
-            if job is None:
+            if job is None or not job["turn_id"]:
                 return
             store.assert_job_claim(self.store_path, claim)
             try:
@@ -234,7 +234,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             except Exception:
                 return
             correlated = correlated_turn_from_page(page, str(job["client_message_id"]))
-            if correlated is None:
+            if correlated is None or correlated.turn_id != job["turn_id"]:
                 if attempt + 1 < _RECONCILE_ATTEMPTS:
                     await asyncio.sleep(_RECONCILE_GRACE_SECONDS * (attempt + 1))
                     continue
