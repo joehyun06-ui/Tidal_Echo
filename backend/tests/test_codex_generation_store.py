@@ -273,7 +273,7 @@ class CodexGenerationStoreTest(unittest.TestCase):
         self.assertEqual(held["turn_id"], "turn-1")
         self.assertIsNone(store.claim_recovery_job(self.path))
 
-    def test_completion_is_idempotent_for_same_relay_message_only(self):
+    def test_completion_cannot_use_legacy_callback_pending(self):
         self.pin()
         job = self.enqueue()
         with closing(store.connect(self.path)) as conn:
@@ -281,12 +281,11 @@ class CodexGenerationStoreTest(unittest.TestCase):
                 "UPDATE codex_generation_jobs SET status='callback_pending',thread_id='thr-1',turn_id='turn-1' WHERE id=?",
                 (job["id"],),
             )
-        first = store.mark_completed(self.path, job_id=job["id"], assistant_message_id=77)
-        second = store.mark_completed(self.path, job_id=job["id"], assistant_message_id=77)
-        self.assertEqual(first["status"], "completed")
-        self.assertEqual(second["assistant_message_id"], 77)
-        with self.assertRaisesRegex(store.CodexGenerationStoreError, "completion_conflict"):
-            store.mark_completed(self.path, job_id=job["id"], assistant_message_id=78)
+        pending = store.get_job(self.path, job["id"])
+        for message_id in (77, 77, 78):
+            with self.assertRaisesRegex(store.CodexGenerationStoreError, "blocked_by_upstream_capability"):
+                store.mark_completed(self.path, job_id=job["id"], assistant_message_id=message_id)
+            self.assertEqual(store.get_job(self.path, job["id"]), pending)
 
     def test_retire_is_single_way_and_blocked_by_nonterminal_job(self):
         self.pin()

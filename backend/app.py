@@ -43,6 +43,7 @@ from starlette.concurrency import run_in_threadpool
 
 import httpx
 
+from backend import codex_completion_ceiling as _codex_completion_ceiling
 from backend import session_lifecycle_http_global_config as _gm02_http
 from backend import session_lifecycle_legacy_ingress_fence as _gm02_fence
 from backend import session_lifecycle_http_sessions as _gm02_sessions
@@ -536,7 +537,17 @@ def init_db() -> None:
         )
 
 
+def _reject_native_reply(kind: str, meta: object) -> None:
+    if kind == "reply" and _codex_completion_ceiling.is_native_completion_metadata(meta):
+        try:
+            _codex_completion_ceiling.require_native_automatic_completion()
+        except _codex_completion_ceiling.NativeAutomaticCompletionBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
 def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
+    if direction == "out":
+        _reject_native_reply(kind, meta)
     ts = meta.get("ts") or now_iso()
     with db() as conn:
         cur = conn.execute(
@@ -874,6 +885,7 @@ def telegram_completion_for(msg: dict) -> dict | None:
     if msg.get("kind") != "reply":
         return None
     meta = msg.get("meta") or {}
+    _reject_native_reply("reply", meta)
     result = channel_store.complete_telegram_generation(DB_PATH, meta=meta, text=msg.get("text") or "", kind="reply")
     if result:
         return result
@@ -912,6 +924,10 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     if not draft:
         draft = {"text": "", "meta": meta, "ts": now_iso(), "updated_at": now_ts}
         stream_drafts[key] = draft
+    draft["native_completion"] = (
+        draft.get("native_completion", False)
+        or _codex_completion_ceiling.is_native_completion_metadata(meta)
+    )
     draft["text"] += chunk
     if done and isinstance(body.get("final_text"), str):
         draft["text"] = body.get("final_text") or ""
@@ -931,11 +947,12 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
 
     text = draft.get("text") or ""
     stream_drafts.pop(key, None)
+    final_meta = dict(draft.get("meta") or {})
+    _reject_native_reply(base_kind, {"provider": "codex"} if draft["native_completion"] else final_meta)
     if not text:
         if (draft.get("meta") or {}).get("channel") == "telegram":
             raise HTTPException(status_code=422, detail="empty Telegram reply")
         return {"ok": True, "stream_id": stream_id, "saved": False}
-    final_meta = dict(draft.get("meta") or {})
     completion = telegram_completion_for({"kind": base_kind, "text": text, "meta": final_meta})
     if completion:
         msg = completion["message"]
@@ -2633,6 +2650,7 @@ async def channel_out(request: Request):
         return {"id": target_id, "reactions": reactions}
     text = body.get("text", "")
     meta = {k: v for k, v in body.items() if k not in ("type", "text")}
+    _reject_native_reply(kind, meta)
     completion = telegram_completion_for({"kind": kind, "text": text, "meta": meta})
     if completion:
         msg = completion["message"]

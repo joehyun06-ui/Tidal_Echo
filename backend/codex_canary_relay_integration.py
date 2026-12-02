@@ -12,7 +12,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 
-from . import codex_generation_store, codex_web_completion
+from . import codex_completion_ceiling as ceiling
+from . import codex_generation_store
 from .codex_canary_controller import _stable_ids
 
 
@@ -34,44 +35,13 @@ _REQUIRED_QUEUED_ACK = frozenset({
 })
 
 
-def _codex_meta_candidate(meta: object) -> bool:
-    if not isinstance(meta, dict):
-        return False
-    return any(
-        key in meta
-        for key in (
-            "codex_callback_identity",
-            "client_message_id",
-        )
-    ) or meta.get("provider") == "codex" or meta.get("source") == "codex_generation"
-
-
 def _complete_codex_reply(relay_module, msg: Mapping[str, object]) -> dict | None:
-    if msg.get("kind") != "reply":
+    if msg.get("kind") != "reply" or not ceiling.is_native_completion_metadata(msg.get("meta")):
         return None
-    meta = msg.get("meta")
-    if not _codex_meta_candidate(meta):
-        return None
-    if not isinstance(meta, dict):
-        raise CodexCanaryRelayIntegrationError("codex_web_completion_invalid")
-    if meta.get("channel") != "web" or meta.get("provider") != "codex" or meta.get("source") != "codex_generation":
-        raise CodexCanaryRelayIntegrationError("codex_web_completion_invalid")
     try:
-        return codex_web_completion.complete_codex_web_generation(
-            relay_module.DB_PATH,
-            callback_identity=meta.get("codex_callback_identity"),
-            generation_id=meta.get("generation_id"),
-            client_message_id=meta.get("client_message_id"),
-            api_session=meta.get("api_session"),
-            reply_to=meta.get("reply_to"),
-            text=msg.get("text") or "",
-            ts=meta.get("ts") or relay_module.now_iso(),
-            usage=meta.get("usage") if isinstance(meta.get("usage"), dict) else None,
-            finish_reason=meta.get("finish_reason", "completed"),
-            timeout_seconds=float(relay_module.DEPLOYMENT.sqlite_busy_timeout_seconds),
-        )
-    except codex_web_completion.CodexWebCompletionError as exc:
-        raise CodexCanaryRelayIntegrationError(exc.category) from None
+        ceiling.require_native_automatic_completion()
+    except ceiling.NativeAutomaticCompletionBlocked as exc:
+        raise CodexCanaryRelayIntegrationError(str(exc)) from None
 
 
 def _admission_ack(payload: dict, msg: Mapping[str, object]) -> dict:

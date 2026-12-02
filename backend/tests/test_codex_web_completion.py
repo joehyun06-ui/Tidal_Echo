@@ -52,79 +52,35 @@ class CodexWebCompletionTest(unittest.TestCase):
             usage={"input_tokens": 4, "output_tokens": 2},
         )
 
-    def test_first_completion_inserts_canonical_reply(self):
-        result = self.complete()
-        self.assertFalse(result["duplicate"])
-        msg = result["message"]
-        self.assertEqual((msg["direction"], msg["kind"], msg["text"]), ("out", "reply", "answer"))
-        self.assertEqual(msg["meta"]["provider"], "codex")
-        self.assertEqual(msg["meta"]["codex_callback_identity"], "codex-callback-1")
-        self.assertEqual(msg["meta"]["reply_to"], "41")
+    def test_completion_cannot_insert_canonical_reply(self):
+        before = self.path.read_bytes()
+        for text in ("answer", "different"):
+            with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError,
+                                        "blocked_by_upstream_capability"):
+                self.complete(text=text)
+        self.assertEqual(self.path.read_bytes(), before)
 
-    def test_same_callback_identity_is_idempotent_and_returns_original_message(self):
-        first = self.complete()
-        second = self.complete()
-        self.assertTrue(second["duplicate"])
-        self.assertEqual(second["message"]["id"], first["message"]["id"])
+    def test_cached_legacy_reply_cannot_be_replayed_or_overwritten(self):
         with sqlite3.connect(self.path) as conn:
-            self.assertEqual(
-                conn.execute("SELECT COUNT(*) FROM messages WHERE direction='out'").fetchone()[0],
-                1,
-            )
-
-    def test_same_identity_with_different_text_is_conflict(self):
-        self.complete()
-        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError, "completion_conflict"):
-            self.complete(text="different")
-
-    def test_same_identity_with_different_correlation_is_conflict(self):
-        self.complete()
-        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError, "completion_conflict"):
-            codex_web_completion.complete_codex_web_generation(
-                self.path,
-                callback_identity="codex-callback-1",
-                generation_id="codex-gen-other",
-                client_message_id="codex-client-other",
-                api_session="api-canary",
-                reply_to=41,
-                text="answer",
-                ts="2026-08-27T12:00:00+00:00",
-            )
-
-    def test_duplicate_rows_are_fail_closed_as_corruption(self):
-        first = self.complete()
-        meta = first["message"]["meta"]
-        with sqlite3.connect(self.path) as conn:
-            conn.execute(
-                "INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
-                ("2026-08-27T12:00:01+00:00", "out", "reply", "answer", json.dumps(meta)),
-            )
-        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError, "completion_corrupt"):
+            conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
+                         ("fixture", "out", "reply", "legacy answer",
+                          json.dumps({"codex_callback_identity": "codex-callback-1"})))
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError,
+                                    "blocked_by_upstream_capability"):
             self.complete()
+        self.assertEqual(self.path.read_bytes(), before)
 
-    def test_callback_requires_matching_canonical_web_source(self):
-        with sqlite3.connect(self.path) as conn:
-            conn.execute(
-                "UPDATE messages SET meta=? WHERE id=41",
-                (json.dumps({"channel": "telegram", "source": "relay", "api_session": "api-canary"}),),
-            )
-        with self.assertRaisesRegex(
-            codex_web_completion.CodexWebCompletionError,
-            "codex_web_source_message_mismatch",
-        ):
+    def test_missing_completion_database_is_not_created(self):
+        self.path.unlink()
+        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError,
+                                    "blocked_by_upstream_capability"):
             self.complete()
-
-    def test_callback_requires_existing_source_message(self):
-        with sqlite3.connect(self.path) as conn:
-            conn.execute("DELETE FROM messages WHERE id=41")
-        with self.assertRaisesRegex(
-            codex_web_completion.CodexWebCompletionError,
-            "codex_web_source_message_missing",
-        ):
-            self.complete()
+        self.assertFalse(self.path.exists())
 
     def test_no_new_table_or_index_is_required(self):
-        self.complete()
+        with self.assertRaises(codex_web_completion.CodexWebCompletionError):
+            self.complete()
         with sqlite3.connect(self.path) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
             indexes = list(conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"))

@@ -13,7 +13,7 @@ def h(text: str) -> str:
 
 
 class CodexGenerationStoreTerminalOrderingTest(unittest.TestCase):
-    def test_callback_pending_blocks_later_message_until_completion(self):
+    def test_blocked_callback_pending_keeps_later_message_queued(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "codex-generation.db"
             store.initialize(path)
@@ -51,8 +51,10 @@ class CodexGenerationStoreTerminalOrderingTest(unittest.TestCase):
                     (first["id"],),
                 )
             self.assertIsNone(store.claim_next_job(path))
-            store.mark_completed(path, job_id=first["id"], assistant_message_id=50)
-            self.assertEqual(store.claim_next_job(path)["id"], second["id"])
+            with self.assertRaisesRegex(store.CodexGenerationStoreError, "blocked_by_upstream_capability"):
+                store.mark_completed(path, job_id=first["id"], assistant_message_id=50)
+            self.assertIsNone(store.claim_next_job(path))
+            self.assertEqual(store.get_job(path, second["id"])["status"], "queued")
 
 
 if __name__ == "__main__":

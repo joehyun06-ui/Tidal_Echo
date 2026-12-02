@@ -12,6 +12,8 @@ import asyncio
 import datetime as dt
 import uuid
 from collections.abc import Mapping
+
+from . import codex_completion_ceiling as ceiling
 from threading import RLock
 
 from . import web_session_provider_authority
@@ -64,32 +66,10 @@ class LegacyControlAdapter:
 
 def build_completion_callback(legacy):
     async def completion_callback(job: Mapping[str, object], text: str, usage):
-        payload = {
-            "type": "reply",
-            "text": text,
-            "channel": "web",
-            "source": "codex_generation",
-            "provider": "codex",
-            "api_session": str(job["api_session"]),
-            "reply_to": str(job["canonical_message_id"]),
-            "generation_id": str(job["generation_id"]),
-            "stream_id": str(job["generation_id"]),
-            "finish_reason": "interrupted" if job.get("error_category") == "codex_turn_interrupted" else "completed",
-            "client_message_id": str(job["client_message_id"]),
-            "codex_callback_identity": str(job["callback_identity"]),
-        }
-        if usage:
-            payload["usage"] = dict(usage)
-        ok, body, uncertain = await legacy.relay_out(payload)
-        if not ok:
-            category = "codex_callback_uncertain" if uncertain else "codex_callback_failed"
-            raise CodexCanaryLoopIntegrationError(category, status_code=504 if uncertain else 502)
-        if not isinstance(body, dict):
-            raise CodexCanaryLoopIntegrationError("codex_callback_invalid", status_code=502)
-        message_id = body.get("id")
-        if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
-            raise CodexCanaryLoopIntegrationError("codex_callback_invalid", status_code=502)
-        return message_id
+        try:
+            ceiling.require_native_automatic_completion()
+        except ceiling.NativeAutomaticCompletionBlocked as exc:
+            raise CodexCanaryLoopIntegrationError(str(exc), status_code=409) from None
 
     return completion_callback
 

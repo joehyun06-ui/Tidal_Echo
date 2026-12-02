@@ -348,7 +348,7 @@ class SnapshotFences(unittest.IsolatedAsyncioTestCase):
         self.fixture.sql("UPDATE codex_generation_jobs SET status='callback_pending'")
         self.fixture.expire()
         self.assertTrue(await worker(self.fixture, self.upstream).run_once())
-        self.check(0, 1, HELD)
+        self.check(0, 0, HELD)
 
     async def test_session_binding_rechecked_at_write(self):
         async def change_session():

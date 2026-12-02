@@ -126,6 +126,56 @@ print("ok")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("ok", completed.stdout)
 
+    def test_native_terminal_replies_cannot_reach_relay_or_canonical_writer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = self._base_env(Path(temp))
+            script = r'''
+import asyncio
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+from fastapi import HTTPException
+from backend import p3_codex_relay_app as module
+from backend.codex_completion_ceiling import ERROR_CATEGORY
+
+relay = module.bridge.relay_app
+relay.init_db()
+
+async def run():
+    transport = httpx.ASGITransport(app=module.app)
+    headers = {"Authorization": "Bearer test-relay-secret"}
+    native = {"type": "reply", "text": "cached answer", "provider": "codex"}
+    with patch.object(relay, "telegram_completion_for", Mock()) as callback:
+        with patch.object(relay, "broadcast", AsyncMock()) as fanout:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers) as client:
+                reply = await client.post("/channel/out", json=native)
+                delta = {"type": "reply_delta", "stream_id": "legacy-stream", "provider": "codex", "text": "advisory"}
+                observed = await client.post("/channel/out", json=delta)
+                assert observed.status_code == 200, observed.text
+                final = await client.post(
+                    "/channel/out", json={**delta, "provider": "api", "done": True, "text": "untrusted"},
+                )
+                for result in (reply, final):
+                    assert result.status_code == 409, result.text
+                    assert result.json()["detail"] == ERROR_CATEGORY, result.text
+            fanout.assert_awaited_once()
+        callback.assert_not_called()
+    try:
+        relay.save_message("out", "reply", "cached", {"generation_id": "codex-gen-1"})
+    except HTTPException as exc:
+        assert (exc.status_code, exc.detail) == (409, ERROR_CATEGORY)
+    else:
+        raise AssertionError("direct writer accepted Native completion")
+    with relay.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE direction='out'").fetchone()[0] == 0
+
+asyncio.run(run())
+'''
+            completed = subprocess.run(
+                [sys.executable, "-c", script], cwd=ROOT, env=env, text=True, capture_output=True, timeout=30,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_production_entrypoint_source_does_not_import_admin_modules(self):
         source = (ROOT / "backend" / "p3_codex_relay_app.py").read_text(encoding="utf-8")
         self.assertIn("codex_canary_relay_integration", source)
