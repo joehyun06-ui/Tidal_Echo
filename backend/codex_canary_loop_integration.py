@@ -411,16 +411,21 @@ class CodexCanaryLoopIntegration:
                 "codex_generation_disabled",
                 status_code=503,
             )
-        pinned = bool(session_id and self.runtime.controller.is_pinned(session_id))
-        if not pinned:
+        controller = self.runtime.controller
+        admission = getattr(controller, "admission_coordinator", None)
+        if admission is None and not (session_id and controller.is_pinned(session_id)):
             raise CodexCanaryLoopIntegrationError(
                 "web_session_provider_authority_mismatch",
                 status_code=409,
             )
+        if admission is not None and any(
+            name in body for name in ("generation_id", "client_message_id", "callback_identity")
+        ):
+            raise CodexCanaryLoopIntegrationError("codex_canary_message_invalid", status_code=409)
         if bool(body.get("dry")):
             raise CodexCanaryLoopIntegrationError("codex_canary_dry_unsupported", status_code=409)
         msg_id = body.get("id")
-        if isinstance(msg_id, bool):
+        if isinstance(msg_id, bool) or admission is not None and type(msg_id) is not int:
             raise CodexCanaryLoopIntegrationError("codex_canary_message_invalid", status_code=409)
         try:
             canonical_message_id = int(msg_id)
@@ -433,19 +438,25 @@ class CodexCanaryLoopIntegration:
             text=text,
         )
         try:
-            accepted = self.runtime.controller.admit_if_pinned(
+            accepted = controller.admit_if_pinned(
                 canonical_message_id=canonical_message_id,
                 api_session=session_id,
                 ingress_text=text,
                 continuity_status=continuity_status,
             )
         except CodexCanaryControllerError as exc:
-            raise CodexCanaryLoopIntegrationError(exc.category, status_code=409) from None
+            unavailable = admission is not None and exc.category in {
+                "codex_generation_disabled", "codex_generation_store_unavailable",
+                "codex_generation_store_schema_invalid", "codex_canary_relay_unavailable",
+            }
+            raise CodexCanaryLoopIntegrationError(exc.category, status_code=503 if unavailable else 409) from None
         if accepted is None:
             raise CodexCanaryLoopIntegrationError(
                 "web_session_provider_authority_mismatch",
                 status_code=409,
             )
+        if admission is not None:
+            return dict(accepted)
         return {
             "ok": True,
             "queued": True,

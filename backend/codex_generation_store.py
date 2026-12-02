@@ -538,6 +538,27 @@ def get_job(path: str | os.PathLike[str], job_id: int) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def get_job_by_canonical_message_readonly(path: str | os.PathLike[str], canonical_message_id: int) -> dict | None:
+    mid = _safe_canonical_message_id(canonical_message_id)
+    with closing(connect_read_only(path)) as conn:
+        conn.execute("BEGIN")
+        _validate_schema(conn)
+        schema = conn.execute(
+            """SELECT type,sql FROM sqlite_master WHERE name IN
+               ('codex_generation_schema','codex_sessions','codex_generation_jobs',
+                'idx_codex_generation_jobs_claim','idx_codex_generation_jobs_session')
+               OR (type='trigger' AND tbl_name IN ('codex_sessions','codex_generation_jobs'))"""
+        ).fetchall()
+        if ({(row["type"], row["sql"]) for row in schema}
+                != {("table" if sql.startswith("CREATE TABLE ") else "index", sql) for sql in SCHEMA_SQL}
+                or [row[0] for row in conn.execute("SELECT version FROM codex_generation_schema")] != [SCHEMA_VERSION]):
+            raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
+        row = conn.execute(
+            "SELECT * FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def claim_next_job(
     path: str | os.PathLike[str],
     *,

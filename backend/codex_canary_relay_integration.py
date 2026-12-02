@@ -12,7 +12,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 
-from . import codex_web_completion
+from . import codex_generation_store, codex_web_completion
+from .codex_canary_controller import _stable_ids
 
 
 class CodexCanaryRelayIntegrationError(RuntimeError):
@@ -73,7 +74,32 @@ def _complete_codex_reply(relay_module, msg: Mapping[str, object]) -> dict | Non
         raise CodexCanaryRelayIntegrationError(exc.category) from None
 
 
-def _queued_ack(payload: object, *, msg: Mapping[str, object]) -> dict | None:
+def _admission_ack(payload: dict, msg: Mapping[str, object]) -> dict:
+    meta = msg.get("meta")
+    mid = msg.get("id")
+    if (type(mid) is not int or mid <= 0 or not isinstance(meta, dict)
+            or not isinstance(meta.get("api_session"), str) or not meta["api_session"]
+            or meta.get("api_generation_id") == f"api-gen-{mid}"):
+        raise CodexCanaryRelayIntegrationError("loop_queued_ack_correlation_mismatch")
+    generation_id, client_id, callback_id = _stable_ids(mid)
+    status = payload.get("current_status")
+    if (payload.get("ok") is not True or payload.get("admission_state") != "committed"
+            or payload.get("provider") != "codex" or payload.get("generation_provider") != "codex"
+            or payload.get("api_session") != meta["api_session"]
+            or type(payload.get("canonical_message_id")) is not int or payload["canonical_message_id"] != mid
+            or payload.get("generation_id") != generation_id or payload.get("client_message_id") != client_id
+            or payload.get("callback_identity") != callback_id
+            or type(status) is not str or status not in codex_generation_store.JOB_STATUSES
+            or "queued" in payload or "status" in payload):
+        raise CodexCanaryRelayIntegrationError("loop_queued_ack_correlation_mismatch")
+    return payload
+
+
+def _queued_ack(payload: object, *, msg: Mapping[str, object], admission_candidate=False) -> dict | None:
+    if isinstance(payload, dict) and "admission_state" in payload:
+        if not admission_candidate:
+            raise CodexCanaryRelayIntegrationError("loop_queued_ack_invalid")
+        return _admission_ack(payload, msg)
     if not isinstance(payload, dict) or payload.get("queued") is not True:
         return None
     if not _REQUIRED_QUEUED_ACK.issubset(payload):
@@ -150,7 +176,7 @@ def _forward_web_to_loop_sync(relay_module, msg: Mapping[str, object]) -> dict:
     if not isinstance(body, dict):
         raise relay_module.LoopDispatchError("loop_invalid_ack", True)
     try:
-        queued = _queued_ack(body, msg=msg)
+        queued = _queued_ack(body, msg=msg, admission_candidate=getattr(relay_module, "_CODEX_ADMISSION_ACK_ENABLED", False))
     except CodexCanaryRelayIntegrationError as exc:
         raise relay_module.LoopDispatchError(exc.category, False) from None
     if queued is not None:
@@ -169,6 +195,13 @@ def _forward_web_to_loop_sync(relay_module, msg: Mapping[str, object]) -> dict:
     if str(body.get("api_session") or "") != str(payload["session_id"] or ""):
         raise relay_module.LoopDispatchError("loop_ack_correlation_mismatch", False)
     return body
+
+
+def install_admission_ack(relay_module) -> None:
+    """Explicitly accept AG native admission projections from the trusted loop."""
+    if not getattr(relay_module, "_CODEX_CANARY_RELAY_INSTALLED", False):
+        raise TypeError("Codex canary relay integration required")
+    relay_module._CODEX_ADMISSION_ACK_ENABLED = True
 
 
 def install(relay_module) -> None:

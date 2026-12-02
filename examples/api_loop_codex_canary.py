@@ -63,6 +63,15 @@ API_GENERATIONS = ApiWebRuntime(legacy, **(LEDGER_SERVICES.api_runtime_kwargs() 
 INTEGRATION.api_generations = API_GENERATIONS
 
 
+def install_codex_admission_candidate():
+    """Install the default-off AG coordinator on this authenticated loop."""
+    from backend.session_lifecycle_native_codex_admission import CodexGenerationAdmissionCoordinator, install
+
+    coordinator = CodexGenerationAdmissionCoordinator(INTEGRATION)
+    install(INTEGRATION, coordinator)
+    return coordinator
+
+
 def _upload_dir() -> Path | None:
     raw = str(os.environ.get("RELAY_UPLOAD_DIR", "")).strip()
     return Path(raw) if raw else None
