@@ -26,6 +26,7 @@ def bind_first_thread_and_provider(
     thread_id: str,
     cwd: str,
     model_provider: str,
+    claim: store.JobClaim | None = None,
 ) -> dict:
     if not isinstance(model_provider, str) or _SAFE_PROVIDER.fullmatch(model_provider) is None:
         raise store.CodexGenerationStoreError("codex_generation_provider_invalid")
@@ -40,6 +41,7 @@ def bind_first_thread_and_provider(
     stamp = store.now_iso()
     with closing(store.connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        store._require_job_claim(conn, job_id, claim)
         job = conn.execute(
             "SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)
         ).fetchone()
