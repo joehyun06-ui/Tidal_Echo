@@ -232,7 +232,7 @@ class ClaimStoreTests(unittest.TestCase):
     def test_reconciliation_keeps_live_lease_through_wait_and_callback(self):
         enqueue(self.path)
         job = store.claim_next_job(self.path)
-        sql(self.path, "UPDATE codex_generation_jobs SET status='turn_dispatching',"
+        sql(self.path, "UPDATE codex_generation_jobs SET status='in_progress',turn_id='t1',"
             "thread_attempt_id='a',thread_id='t',cwd='/workspace' WHERE id=?", (job["id"],))
         for status, expected in (("inProgress", "in_progress"), ("completed", "callback_pending")):
             updated = store.record_reconciled_turn(

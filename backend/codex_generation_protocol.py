@@ -85,6 +85,10 @@ class CodexThreadStartNotSent(CodexGenerationError):
     """The local preparation failed before entering the thread/start transport."""
 
 
+class CodexTurnStartNotSent(CodexGenerationError):
+    """Local turn preparation failed before entering the transport."""
+
+
 class CodexRpcTransport(Protocol):
     """Private shared App Server transport contract expected by this facade."""
 
@@ -580,26 +584,38 @@ class CodexGenerationProtocol:
         text: str | ImageMessageInput,
         model: str,
         reasoning_effort: str | None,
+        before_send: Callable[[], None] | None = None,
     ) -> TurnStartResult:
-        thread_id = _safe_id(thread_id, "codex_generation_thread_invalid")
-        client_message_id = _safe_id(
-            client_message_id, "codex_generation_client_id_invalid"
-        )
-        input_digest(text)
-        params: dict[str, object] = {
-            "threadId": thread_id,
-            "input": text.wire_items() if isinstance(text, ImageMessageInput) else [{"type": "text", "text": text}],
-            "clientUserMessageId": client_message_id,
-            "model": _safe_model(model),
-            "environments": [],
-        }
-        if reasoning_effort is not None:
-            params["effort"] = reasoning_effort
-        raw = _mapping(
-            await self._request("turn/start", params),
-            "codex_generation_turn_start_failed",
-        )
+        try:
+            self._require_enabled()
+            thread_id = _safe_id(thread_id, "codex_generation_thread_invalid")
+            client_message_id = _safe_id(
+                client_message_id, "codex_generation_client_id_invalid"
+            )
+            input_digest(text)
+            params: dict[str, object] = {
+                "threadId": thread_id,
+                "input": text.wire_items() if isinstance(text, ImageMessageInput) else [{"type": "text", "text": text}],
+                "clientUserMessageId": client_message_id,
+                "model": _safe_model(model),
+                "environments": [],
+            }
+            if reasoning_effort is not None:
+                params["effort"] = reasoning_effort
+        except CodexGenerationError as exc:
+            raise CodexTurnStartNotSent(exc.category) from None
+        if before_send is not None:
+            before_send()
+        try:
+            response = await self._request("turn/start", params)
+        except CodexTurnStartNotSent as exc:
+            raise CodexGenerationError(exc.category) from None
+        raw = _mapping(response, "codex_generation_turn_start_failed")
         turn = _mapping(raw.get("turn"), "codex_generation_turn_start_failed")
+        for payload in (raw, turn):
+            for key, expected in (("threadId", thread_id), ("clientUserMessageId", client_message_id)):
+                if key in payload and payload[key] != expected:
+                    raise CodexGenerationError("codex_generation_turn_contract_mismatch")
         turn_id = _safe_id(turn.get("id"), "codex_generation_turn_start_failed")
         status = turn.get("status")
         if status != "inProgress":

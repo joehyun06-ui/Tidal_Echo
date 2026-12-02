@@ -22,6 +22,7 @@ DEFAULT_LEASE_SECONDS = 180
 MAX_LEASE_SECONDS = 900
 MAX_ERROR_CATEGORY = 96
 THREAD_START_UNCERTAIN = "codex_thread_start_uncertain"
+TURN_START_UNCERTAIN = "codex_turn_start_uncertain"
 
 JOB_STATUSES = frozenset({
     "queued",
@@ -766,10 +767,10 @@ def claim_recovery_job(
         row = conn.execute(
             f"""SELECT * FROM codex_generation_jobs
                 WHERE status IN ({placeholders}) AND
-                  error_category IS NOT ? AND
+                  error_category IS NOT ? AND error_category IS NOT ? AND
                   (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))
                 ORDER BY id LIMIT 1""",
-            (*statuses, THREAD_START_UNCERTAIN, stamp),
+            (*statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, stamp),
         ).fetchone()
         if row is None:
             conn.execute("COMMIT")
@@ -778,9 +779,9 @@ def claim_recovery_job(
             f"""UPDATE codex_generation_jobs
                 SET lease_until=?,recovery_count=recovery_count+1,updated_at=?
                 WHERE id=? AND status IN ({placeholders})
-                  AND error_category IS NOT ?
+                  AND error_category IS NOT ? AND error_category IS NOT ?
                   AND (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))""",
-            (lease_until, stamp, row["id"], *statuses, THREAD_START_UNCERTAIN, stamp),
+            (lease_until, stamp, row["id"], *statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, stamp),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -847,23 +848,87 @@ def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: 
     return dict(row)
 
 
+_TURN_JOB_IDENTITY = (
+    "id", "api_session", "canonical_message_id", "generation_id", "client_message_id",
+    "input_digest", "attempt_count", "recovery_count",
+)
+_TURN_SESSION_IDENTITY = (
+    "api_session", "status", "provider", "thread_id", "thread_attempt_id", "cwd",
+    "model", "model_provider", "reasoning_effort", "persona_hash", "created_at",
+)
+_TURN_THREAD_BINDING = ("thread_id", "thread_attempt_id", "cwd")
+
+
+@dataclass(frozen=True, repr=False)
+class TurnDispatchBasis:
+    """Live witness for one send. Recovery never reconstructs it to send again."""
+
+    input_digest: str
+    job_identity: tuple
+    session_identity: tuple
+
+    @classmethod
+    def freeze(cls, job, session, *, input_digest):
+        return cls(
+            input_digest,
+            tuple(job[key] for key in _TURN_JOB_IDENTITY),
+            tuple(session[key] for key in _TURN_SESSION_IDENTITY),
+        )
+
+
+def _require_turn_basis(job, session, basis):
+    if (
+        not isinstance(basis, TurnDispatchBasis)
+        or job is None
+        or session is None
+        or not all(session[key] for key in _TURN_THREAD_BINDING)
+        or session["status"] != "active"
+        or session["model_provider"] == "unresolved"
+        or job["turn_id"] is not None
+        or any(job[key] is not None and job[key] != session[key] for key in _TURN_THREAD_BINDING)
+        or (job["status"] == "turn_dispatching" and job["thread_id"] is None)
+        or job["input_digest"] != basis.input_digest
+        or TurnDispatchBasis.freeze(job, session, input_digest=basis.input_digest) != basis
+    ):
+        raise CodexGenerationStoreError("codex_generation_turn_basis_changed")
+
+
+def _turn_rows(conn, job_id):
+    job = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
+    session = None if job is None else conn.execute(
+        "SELECT * FROM codex_sessions WHERE api_session=?", (job["api_session"],),
+    ).fetchone()
+    return job, session
+
+
+def assert_turn_dispatch(path, *, claim: JobClaim, basis: TurnDispatchBasis) -> None:
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    with closing(connect_read_only(path)) as conn:
+        conn.execute("BEGIN")
+        _require_job_claim(conn, claim.job_id, claim)
+        job, session = _turn_rows(conn, claim.job_id)
+        if job is None or job["status"] != "turn_dispatching":
+            raise CodexGenerationStoreError("codex_generation_state_conflict")
+        _require_turn_basis(job, session, basis)
+
+
 def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int,
-    claim: JobClaim | None = None,
+    claim: JobClaim | None = None, basis: TurnDispatchBasis | None = None,
 ) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_job_claim(conn, job_id, claim)
-        job = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
+        job, session = _turn_rows(conn, job_id)
         if job is None or job["status"] != "processing":
             conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_state_conflict")
-        session = conn.execute(
-            "SELECT * FROM codex_sessions WHERE api_session=?", (job["api_session"],)
-        ).fetchone()
         if session is None or session["status"] != "active" or not session["thread_id"]:
             conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_thread_missing")
+        if claim is not None or basis is not None:
+            _require_turn_basis(job, session, basis)
         conn.execute(
             """UPDATE codex_generation_jobs
                SET status='turn_dispatching',thread_attempt_id=?,thread_id=?,cwd=?,updated_at=?
@@ -879,17 +944,20 @@ def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int,
 
 
 def record_turn_started(path: str | os.PathLike[str], *, job_id: int, turn_id: str,
-    claim: JobClaim | None = None,
+    claim: JobClaim | None = None, basis: TurnDispatchBasis | None = None,
 ) -> dict:
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_job_claim(conn, job_id, claim)
+        _require_turn_basis(*_turn_rows(conn, job_id), basis)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='in_progress',turn_id=?,updated_at=?
-               WHERE id=? AND status='turn_dispatching' AND thread_id IS NOT NULL""",
+               WHERE id=? AND status='turn_dispatching' AND thread_id IS NOT NULL AND turn_id IS NULL""",
             (turn_id, stamp, job_id),
         )
         if updated.rowcount != 1:
@@ -924,11 +992,11 @@ def record_reconciled_turn(
         _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
-               SET status=?,turn_id=?,error_category=?,
+               SET status=?,error_category=?,
                    lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,updated_at=?
-               WHERE id=? AND status IN
-                 ('turn_dispatching','in_progress','dispatch_uncertain','callback_pending')""",
-            (target, turn_id, error, claim is not None and target != "failed", stamp, job_id),
+               WHERE id=? AND turn_id=? AND thread_id IS NOT NULL AND status IN
+                 ('in_progress','dispatch_uncertain','callback_pending')""",
+            (target, error, claim is not None and target != "failed", stamp, job_id, turn_id),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -941,23 +1009,29 @@ def record_reconciled_turn(
 def requeue_after_verified_turn_absent(path: str | os.PathLike[str], *, job_id: int,
     claim: JobClaim | None = None,
 ) -> dict:
-    stamp = now_iso()
+    """The legacy entry point cannot use a missing result as proof of no send."""
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_job_claim(conn, job_id, claim)
+        raise CodexGenerationStoreError("codex_generation_turn_send_unproven")
+
+
+def quarantine_turn_start(path, *, claim: JobClaim) -> None:
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    with closing(connect(path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, claim.job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
-               SET status='processing',turn_id=NULL,lease_until=NULL,error_category=NULL,updated_at=?
-               WHERE id=? AND status IN ('turn_dispatching','dispatch_uncertain')
-                 AND thread_id IS NOT NULL""",
-            (stamp, job_id),
+               SET status='dispatch_uncertain',error_category=?,lease_until=NULL,updated_at=?
+               WHERE id=? AND turn_id IS NULL AND error_category IS NOT ?
+               AND (status='turn_dispatching' OR (status='dispatch_uncertain' AND thread_id IS NOT NULL))""",
+            (TURN_START_UNCERTAIN, now_iso(), claim.job_id, THREAD_START_UNCERTAIN),
         )
         if updated.rowcount != 1:
-            conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_state_conflict")
-        row = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         conn.execute("COMMIT")
-    return dict(row)
 
 
 def mark_dispatch_uncertain(
@@ -996,9 +1070,9 @@ def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id:
         _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
-               SET status='callback_pending',turn_id=?,lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,error_category=NULL,updated_at=?
-               WHERE id=? AND status IN ('in_progress','turn_dispatching','dispatch_uncertain')""",
-            (turn_id, claim is not None, stamp, job_id),
+               SET status='callback_pending',lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,error_category=NULL,updated_at=?
+               WHERE id=? AND turn_id=? AND status IN ('in_progress','dispatch_uncertain')""",
+            (claim is not None, stamp, job_id, turn_id),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")

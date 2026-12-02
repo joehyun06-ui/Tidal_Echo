@@ -76,8 +76,12 @@ class GenerationControlsTest(unittest.IsolatedAsyncioTestCase):
         cwd = str(Path(self.temp.name) / "workspace")
         store.begin_thread_dispatch(self.path, job_id=job["id"], thread_attempt_id="attempt-1", cwd=cwd)
         store.bind_session_thread(self.path, job_id=job["id"], thread_attempt_id="attempt-1", thread_id="thr-1", cwd=cwd)
-        store.begin_turn_dispatch(self.path, job_id=job["id"])
-        store.record_turn_started(self.path, job_id=job["id"], turn_id="turn-1")
+        session = store.get_session_readonly(self.path, job["api_session"])
+        basis = store.TurnDispatchBasis.freeze(job, session, input_digest=job["input_digest"])
+        store.begin_turn_dispatch(self.path, job_id=job["id"], claim=job.claim, basis=basis)
+        store.record_turn_started(
+            self.path, job_id=job["id"], turn_id="turn-1", claim=job.claim, basis=basis,
+        )
 
     async def test_queued_stop_is_atomic_and_survives_reopen(self):
         result = await self.controls.stop("a", "codex-gen-1")

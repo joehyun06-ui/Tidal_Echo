@@ -40,8 +40,12 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         jobs.begin_thread_dispatch(self.gen, job_id=self.job['id'], thread_attempt_id='attempt', cwd=str(self.root))
         jobs.bind_session_thread(self.gen, job_id=self.job['id'], thread_attempt_id='attempt', thread_id='thread', cwd=str(self.root))
         self.manager.record_thread('thread/start', {}, {'thread': {'id': 'thread'}})
-        jobs.begin_turn_dispatch(self.gen, job_id=self.job['id'])
-        jobs.record_turn_started(self.gen, job_id=self.job['id'], turn_id='turn')
+        session = jobs.get_session_readonly(self.gen, self.job['api_session'])
+        self.turn_basis = jobs.TurnDispatchBasis.freeze(self.job, session, input_digest=self.job['input_digest'])
+        jobs.begin_turn_dispatch(self.gen, job_id=self.job['id'], claim=self.job.claim, basis=self.turn_basis)
+        jobs.record_turn_started(
+            self.gen, job_id=self.job['id'], turn_id='turn', claim=self.job.claim, basis=self.turn_basis,
+        )
         self.calls = []
         self.execution_fails = False
         def wire(_plugin, **kw):
@@ -124,7 +128,9 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             conn.execute("UPDATE codex_generation_jobs SET status='turn_dispatching',turn_id=NULL WHERE id=?", (self.job['id'],))
         task = asyncio.create_task(self.manager.handle(self.params()))
         await asyncio.sleep(.06); self.assertEqual(self.store.actions('chat')['actions'], [])
-        jobs.record_turn_started(self.gen, job_id=self.job['id'], turn_id='turn')
+        jobs.record_turn_started(
+            self.gen, job_id=self.job['id'], turn_id='turn', claim=self.job.claim, basis=self.turn_basis,
+        )
         row = await self.pending(); self.store.decision('chat', row['id'], {'revision': 0, 'decision': 'deny'})
         self.assertFalse((await task)['success']); self.assertEqual(self.calls, [])
 

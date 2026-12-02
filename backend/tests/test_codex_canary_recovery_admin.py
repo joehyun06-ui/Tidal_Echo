@@ -55,8 +55,12 @@ class RecoveryStoreTest(unittest.TestCase):
             thread_id="thr-1",
             cwd=self.cwd,
         )
-        store.begin_turn_dispatch(self.store_path, job_id=job["id"])
-        store.record_turn_started(self.store_path, job_id=job["id"], turn_id="turn-1")
+        session = store.get_session_readonly(self.store_path, job["api_session"])
+        basis = store.TurnDispatchBasis.freeze(claimed, session, input_digest=job["input_digest"])
+        store.begin_turn_dispatch(self.store_path, job_id=job["id"], claim=claimed.claim, basis=basis)
+        store.record_turn_started(
+            self.store_path, job_id=job["id"], turn_id="turn-1", claim=claimed.claim, basis=basis,
+        )
         store.mark_failed(
             self.store_path,
             job_id=job["id"],

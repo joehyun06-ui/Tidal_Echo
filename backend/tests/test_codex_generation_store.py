@@ -222,7 +222,7 @@ class CodexGenerationStoreTest(unittest.TestCase):
         recovered = store.claim_recovery_job(self.path)
         self.assertEqual(recovered["id"], first["id"])
 
-    def test_verified_absent_turn_can_return_to_pre_dispatch_processing(self):
+    def test_missing_turn_cannot_return_to_pre_dispatch_processing(self):
         self.pin()
         job = self.enqueue()
         job = store.claim_next_job(self.path)
@@ -239,9 +239,11 @@ class CodexGenerationStoreTest(unittest.TestCase):
         )
         store.begin_turn_dispatch(self.path, job_id=job["id"])
         store.mark_dispatch_uncertain(self.path, job_id=job["id"])
-        job = store.requeue_after_verified_turn_absent(self.path, job_id=job["id"])
-        self.assertEqual(job["status"], "processing")
-        self.assertEqual(job["thread_id"], "thr-1")
+        parked = store.get_job(self.path, job["id"])
+        with self.assertRaisesRegex(store.CodexGenerationStoreError, "turn_send_unproven"):
+            store.requeue_after_verified_turn_absent(self.path, job_id=job["id"])
+        self.assertEqual(store.get_job(self.path, job["id"]), parked)
+        self.assertIsNone(store.claim_next_job(self.path))
 
     def test_reconciled_completed_turn_moves_to_callback_pending(self):
         self.pin()
@@ -258,7 +260,10 @@ class CodexGenerationStoreTest(unittest.TestCase):
             thread_id="thr-1",
             cwd=cwd,
         )
-        store.begin_turn_dispatch(self.path, job_id=job["id"])
+        session = store.get_session_readonly(self.path, job["api_session"])
+        basis = store.TurnDispatchBasis.freeze(job, session, input_digest=job["input_digest"])
+        store.begin_turn_dispatch(self.path, job_id=job["id"], claim=job.claim, basis=basis)
+        store.record_turn_started(self.path, job_id=job["id"], turn_id="turn-1", claim=job.claim, basis=basis)
         store.mark_dispatch_uncertain(self.path, job_id=job["id"])
         job = store.record_reconciled_turn(
             self.path, job_id=job["id"], turn_id="turn-1", status="completed"

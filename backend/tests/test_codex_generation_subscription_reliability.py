@@ -122,8 +122,12 @@ class SubscriptionReliabilityTest(unittest.IsolatedAsyncioTestCase):
             thread_id="thr-1",
             cwd=str(cwd),
         )
-        store.begin_turn_dispatch(self.store_path, job_id=seed["id"])
-        store.record_turn_started(self.store_path, job_id=seed["id"], turn_id="turn-1")
+        session = store.get_session_readonly(self.store_path, seed["api_session"])
+        basis = store.TurnDispatchBasis.freeze(claimed, session, input_digest=seed["input_digest"])
+        store.begin_turn_dispatch(self.store_path, job_id=seed["id"], claim=claimed.claim, basis=basis)
+        store.record_turn_started(
+            self.store_path, job_id=seed["id"], turn_id="turn-1", claim=claimed.claim, basis=basis,
+        )
         store.record_reconciled_turn(
             self.store_path,
             job_id=seed["id"],
