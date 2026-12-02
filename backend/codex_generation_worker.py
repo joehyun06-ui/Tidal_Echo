@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import logging
+import math
+import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Protocol
@@ -26,6 +29,8 @@ from .codex_generation_protocol import (
     deterministic_workspace,
     input_digest,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 class CanonicalMessageLoader(Protocol):
@@ -151,6 +156,8 @@ class CodexGenerationWorker:
         completion_callback: CompletionCallback,
         event_inbox: CodexGenerationEventInbox | None = None,
         turn_timeout_seconds: float = 120.0,
+        lease_seconds: int = store.DEFAULT_LEASE_SECONDS,
+        lease_renew_interval_seconds: float | None = None,
     ) -> None:
         self.store_path = Path(store_path)
         self.protocol = protocol
@@ -162,20 +169,65 @@ class CodexGenerationWorker:
         if turn_timeout_seconds <= 0 or turn_timeout_seconds > 900:
             raise ValueError("invalid_codex_generation_turn_timeout")
         self.turn_timeout_seconds = float(turn_timeout_seconds)
+        self.lease_seconds = store._lease_seconds(lease_seconds)
+        interval = self.lease_seconds / 3 if lease_renew_interval_seconds is None else lease_renew_interval_seconds
+        if (type(interval) not in (int, float) or not math.isfinite(interval)
+                or not 0 < interval <= self.lease_seconds / 3):
+            raise ValueError("invalid_codex_generation_lease_renew_interval")
+        self.lease_renew_interval_seconds = float(interval)
 
     async def on_generation_event(self, event: GenerationNotification) -> None:
         await self.event_inbox.on_event(event)
 
     async def run_once(self) -> bool:
-        recovery = store.claim_recovery_job(self.store_path)
+        recovery = store.claim_recovery_job(self.store_path, lease_seconds=self.lease_seconds)
         if recovery is not None:
-            await self._recover(recovery)
+            await self._run_with_lease(recovery, self._recover)
             return True
-        job = store.claim_next_job(self.store_path)
+        job = store.claim_next_job(self.store_path, lease_seconds=self.lease_seconds)
         if job is None:
             return False
-        await self._process(job)
+        await self._run_with_lease(job, self._process)
         return True
+
+    async def _heartbeat(self, claim: store.JobClaim) -> None:
+        while True:
+            await asyncio.sleep(self.lease_renew_interval_seconds)
+            renewal = asyncio.create_task(asyncio.to_thread(
+                store.renew_job_lease, self.store_path, claim, lease_seconds=self.lease_seconds,
+            ))
+            try:
+                await asyncio.shield(renewal)
+            except asyncio.CancelledError:
+                # Cancellation cannot stop an already-running SQLite transaction.
+                await asyncio.gather(renewal, return_exceptions=True)
+                raise
+
+    async def _run_with_lease(self, job: store.ClaimedJob, operation) -> None:
+        claim = job.claim
+
+        async def run():
+            store.assert_job_claim(self.store_path, claim)
+            await operation(job, claim=claim)
+
+        work = asyncio.create_task(run(), name="codex-claimed-work")
+        heartbeat = asyncio.create_task(self._heartbeat(claim), name="codex-lease-heartbeat")
+        try:
+            done, _ = await asyncio.wait((work, heartbeat), return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                await work
+            else:
+                try:
+                    await heartbeat
+                except (store.CodexGenerationStoreError, OSError, sqlite3.Error):
+                    raise store.JobLeaseLost() from None
+        except store.JobLeaseLost:
+            _LOG.warning("codex_generation_lease_lost")
+        finally:
+            for task in (work, heartbeat):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, heartbeat, return_exceptions=True)
 
     def _load_persona(self, session: Mapping[str, object]) -> str:
         persona = self.persona_loader()
@@ -193,40 +245,43 @@ class CodexGenerationWorker:
             raise CodexGenerationError("codex_generation_input_contract_changed")
         return text
 
-    async def _process(self, job: Mapping[str, object]) -> None:
+    async def _process(self, job: Mapping[str, object], *, claim: store.JobClaim) -> None:
         job_id = int(job["id"])
         session = store.get_session(self.store_path, str(job["api_session"]))
         if session is None or session.get("status") != "active":
-            store.mark_failed(self.store_path, job_id=job_id, category="session_unavailable")
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category="session_unavailable")
             return
         try:
             persona = self._load_persona(session)
             text = await self._load_input(job)
         except CodexGenerationError as exc:
-            store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             return
 
         async with self.activity_gate.generation():
             session = store.get_session(self.store_path, str(job["api_session"])) or session
             if not session.get("thread_id"):
-                ok = await self._create_thread(job, session, persona)
+                ok = await self._create_thread(job, session, persona, claim=claim)
                 if not ok:
                     return
                 session = store.get_session(self.store_path, str(job["api_session"])) or session
             if session.get("model_provider") == provider_binding.UNRESOLVED_MODEL_PROVIDER:
                 store.mark_failed(
                     self.store_path,
+                    claim=claim,
                     job_id=job_id,
                     category="codex_generation_provider_contract_changed",
                 )
                 return
-            await self._dispatch_turn(job_id, session, text, persona)
+            await self._dispatch_turn(job_id, session, text, persona, claim=claim)
 
     async def _create_thread(
         self,
         job: Mapping[str, object],
         session: Mapping[str, object],
         persona: str,
+        *,
+        claim: store.JobClaim,
     ) -> bool:
         job_id = int(job["id"])
         attempt_id = f"attempt-{job_id}-{int(job['attempt_count'])}"
@@ -237,6 +292,7 @@ class CodexGenerationWorker:
         )
         store.begin_thread_dispatch(
             self.store_path,
+            claim=claim,
             job_id=job_id,
             thread_attempt_id=attempt_id,
             cwd=str(cwd),
@@ -250,13 +306,13 @@ class CodexGenerationWorker:
             )
         except CodexGenerationError as exc:
             if exc.category in _FATAL_PRE_TURN_CATEGORIES:
-                store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+                store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             else:
-                store.abandon_thread_attempt_and_requeue(self.store_path, job_id=job_id)
+                store.abandon_thread_attempt_and_requeue(self.store_path, claim=claim, job_id=job_id)
             return False
         if result.model != session.get("model"):
             store.mark_failed(
-                self.store_path, job_id=job_id, category="codex_generation_model_contract_changed"
+                self.store_path, claim=claim, job_id=job_id, category="codex_generation_model_contract_changed"
             )
             return False
         pinned_provider = session.get("model_provider")
@@ -265,16 +321,17 @@ class CodexGenerationWorker:
             and result.model_provider != pinned_provider
         ):
             store.mark_failed(
-                self.store_path, job_id=job_id, category="codex_generation_provider_contract_changed"
+                self.store_path, claim=claim, job_id=job_id, category="codex_generation_provider_contract_changed"
             )
             return False
         if result.reasoning_effort != session.get("reasoning_effort"):
             store.mark_failed(
-                self.store_path, job_id=job_id, category="codex_generation_effort_contract_changed"
+                self.store_path, claim=claim, job_id=job_id, category="codex_generation_effort_contract_changed"
             )
             return False
         provider_binding.bind_first_thread_and_provider(
             self.store_path,
+            claim=claim,
             job_id=job_id,
             thread_attempt_id=attempt_id,
             thread_id=result.thread_id,
@@ -289,8 +346,10 @@ class CodexGenerationWorker:
         session: Mapping[str, object],
         text: str,
         persona: str,
+        *,
+        claim: store.JobClaim,
     ) -> None:
-        job = store.begin_turn_dispatch(self.store_path, job_id=job_id)
+        job = store.begin_turn_dispatch(self.store_path, claim=claim, job_id=job_id)
         try:
             started = await self.protocol.start_turn(
                 thread_id=str(session["thread_id"]),
@@ -300,10 +359,10 @@ class CodexGenerationWorker:
                 reasoning_effort=session.get("reasoning_effort"),
             )
         except Exception:
-            store.mark_dispatch_uncertain(self.store_path, job_id=job_id)
+            store.mark_dispatch_uncertain(self.store_path, claim=claim, job_id=job_id)
             return
-        store.record_turn_started(self.store_path, job_id=job_id, turn_id=started.turn_id)
-        await self._await_or_recover_terminal(job_id, started.turn_id, session, persona)
+        store.record_turn_started(self.store_path, claim=claim, job_id=job_id, turn_id=started.turn_id)
+        await self._await_or_recover_terminal(job_id, started.turn_id, session, persona, claim=claim)
 
     async def _await_or_recover_terminal(
         self,
@@ -311,27 +370,30 @@ class CodexGenerationWorker:
         turn_id: str,
         session: Mapping[str, object],
         persona: str,
+        *,
+        claim: store.JobClaim,
     ) -> None:
         try:
             _event, usage = await self.event_inbox.wait_terminal(
                 turn_id, timeout_seconds=self.turn_timeout_seconds
             )
         except TimeoutError:
+            store.assert_job_claim(self.store_path, claim)
             try:
                 await self.protocol.interrupt(thread_id=str(session["thread_id"]), turn_id=turn_id)
             except Exception:
                 pass
-            store.mark_dispatch_uncertain(self.store_path, job_id=job_id)
+            store.mark_dispatch_uncertain(self.store_path, claim=claim, job_id=job_id)
             return
         finally:
             await self.event_inbox.discard(turn_id)
-        await self._reconcile_and_maybe_deliver(job_id, session, persona, usage)
+        await self._reconcile_and_maybe_deliver(job_id, session, persona, usage, claim=claim)
 
-    async def _recover(self, job: Mapping[str, object]) -> None:
+    async def _recover(self, job: Mapping[str, object], *, claim: store.JobClaim) -> None:
         job_id = int(job["id"])
         status = str(job["status"])
         if status == "thread_dispatching" and not job.get("thread_id"):
-            store.abandon_thread_attempt_and_requeue(self.store_path, job_id=job_id)
+            store.abandon_thread_attempt_and_requeue(self.store_path, claim=claim, job_id=job_id)
             return
         session = store.get_session(self.store_path, str(job["api_session"]))
         if session is None or not session.get("thread_id"):
@@ -339,6 +401,7 @@ class CodexGenerationWorker:
         if session.get("model_provider") == provider_binding.UNRESOLVED_MODEL_PROVIDER:
             store.mark_failed(
                 self.store_path,
+                claim=claim,
                 job_id=job_id,
                 category="codex_generation_provider_contract_changed",
             )
@@ -346,10 +409,10 @@ class CodexGenerationWorker:
         try:
             persona = self._load_persona(session)
         except CodexGenerationError as exc:
-            store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             return
         async with self.activity_gate.generation():
-            await self._reconcile_and_maybe_deliver(job_id, session, persona, None)
+            await self._reconcile_and_maybe_deliver(job_id, session, persona, None, claim=claim)
 
     async def _reconcile_and_maybe_deliver(
         self,
@@ -357,10 +420,13 @@ class CodexGenerationWorker:
         session: Mapping[str, object],
         persona: str,
         usage: Mapping[str, int] | None,
+        *,
+        claim: store.JobClaim,
     ) -> None:
         job = store.get_job(self.store_path, job_id)
         if job is None:
             return
+        store.assert_job_claim(self.store_path, claim)
         try:
             page = await self.protocol.resume_thread(
                 thread_id=str(session["thread_id"]),
@@ -377,12 +443,14 @@ class CodexGenerationWorker:
             if job["status"] in {"turn_dispatching", "dispatch_uncertain"}:
                 store.mark_failed(
                     self.store_path,
+                    claim=claim,
                     job_id=job_id,
                     category="codex_generation_reconcile_unresolved",
                 )
             return
         updated = store.record_reconciled_turn(
             self.store_path,
+            claim=claim,
             job_id=job_id,
             turn_id=correlated.turn_id,
             status=correlated.status,
@@ -395,26 +463,30 @@ class CodexGenerationWorker:
             return
         if updated["status"] == "in_progress":
             await self._await_or_recover_terminal(
-                job_id, correlated.turn_id, session, persona
+                job_id, correlated.turn_id, session, persona, claim=claim
             )
             return
         if updated["status"] != "callback_pending":
             return
         if not correlated.final_answer:
             store.mark_failed(
-                self.store_path, job_id=job_id, category="codex_generation_empty_response"
+                self.store_path, claim=claim, job_id=job_id, category="codex_generation_empty_response"
             )
             return
+        store.assert_job_claim(self.store_path, claim)
         try:
             assistant_message_id = await _maybe_await(
                 self.completion_callback(updated, correlated.final_answer, usage)
             )
         except Exception:
+            store.release_callback_lease(self.store_path, claim=claim)
             return
         if isinstance(assistant_message_id, bool) or not isinstance(assistant_message_id, int):
+            store.release_callback_lease(self.store_path, claim=claim)
             return
         store.mark_completed(
             self.store_path,
+            claim=claim,
             job_id=job_id,
             assistant_message_id=assistant_message_id,
         )

@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -62,6 +64,71 @@ class CodexGenerationStoreError(RuntimeError):
 
     def __repr__(self) -> str:
         return f"<CodexGenerationStoreError category={self.category!r}>"
+
+
+@dataclass(frozen=True)
+class JobClaim:
+    job_id: int
+    attempt_count: int
+    recovery_count: int
+
+
+class ClaimedJob(dict):
+    """A compatible row snapshot with an internal, immutable claim identity."""
+
+    def __init__(self, row: Mapping[str, object]):
+        super().__init__(row)
+        self._claim = JobClaim(row["id"], row["attempt_count"], row["recovery_count"])
+
+    @property
+    def claim(self) -> JobClaim:
+        return self._claim
+
+
+class JobLeaseLost(CodexGenerationStoreError):
+    def __init__(self):
+        super().__init__("codex_generation_lease_lost")
+
+
+_RUNNING_STATUSES = tuple(sorted(RUNNING_JOB_STATUSES))
+_RUNNING_STATUS_PARAMS = ",".join("?" for _ in _RUNNING_STATUSES)
+
+
+def _canonical_lease(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.utcoffset() == timedelta(0) and parsed.astimezone(timezone.utc).isoformat() == value
+    except (ValueError, OverflowError):
+        return False
+
+
+def _require_job_claim(conn, job_id, claim):
+    """Check ownership under the caller's write lock before any job or session write."""
+    if claim is None:
+        return
+    if not isinstance(claim, JobClaim) or claim.job_id != job_id:
+        raise JobLeaseLost()
+    row = conn.execute(
+        f"""SELECT lease_until FROM codex_generation_jobs
+            WHERE id=? AND attempt_count=? AND recovery_count=?
+              AND status IN ({_RUNNING_STATUS_PARAMS}) AND lease_until>=?""",
+        (job_id, claim.attempt_count, claim.recovery_count, *_RUNNING_STATUSES, now_iso()),
+    ).fetchone()
+    if row is None or not _canonical_lease(row["lease_until"]):
+        raise JobLeaseLost()
+
+
+def assert_job_claim(path: str | os.PathLike[str], claim: JobClaim) -> None:
+    """Read-only preflight before a worker starts an existing external step."""
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    try:
+        with closing(connect_read_only(path)) as conn:
+            _require_job_claim(conn, claim.job_id, claim)
+    except (OSError, sqlite3.Error):
+        raise JobLeaseLost() from None
 
 
 def now_iso() -> str:
@@ -421,6 +488,7 @@ def bind_session_thread(
     thread_attempt_id: str,
     thread_id: str,
     cwd: str,
+    claim: JobClaim | None = None,
 ) -> dict:
     thread_attempt_id = _safe_id(thread_attempt_id, "codex_generation_attempt_invalid")
     thread_id = _safe_id(thread_id, "codex_generation_thread_invalid")
@@ -429,6 +497,7 @@ def bind_session_thread(
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         job = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         if job is None or job["status"] != "thread_dispatching":
             conn.execute("ROLLBACK")
@@ -542,21 +611,70 @@ def get_job_by_canonical_message_readonly(path: str | os.PathLike[str], canonica
     mid = _safe_canonical_message_id(canonical_message_id)
     with closing(connect_read_only(path)) as conn:
         conn.execute("BEGIN")
-        _validate_schema(conn)
-        schema = conn.execute(
-            """SELECT type,sql FROM sqlite_master WHERE name IN
-               ('codex_generation_schema','codex_sessions','codex_generation_jobs',
-                'idx_codex_generation_jobs_claim','idx_codex_generation_jobs_session')
-               OR (type='trigger' AND tbl_name IN ('codex_sessions','codex_generation_jobs'))"""
-        ).fetchall()
-        if ({(row["type"], row["sql"]) for row in schema}
-                != {("table" if sql.startswith("CREATE TABLE ") else "index", sql) for sql in SCHEMA_SQL}
-                or [row[0] for row in conn.execute("SELECT version FROM codex_generation_schema")] != [SCHEMA_VERSION]):
-            raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
+        _validate_job_store_schema(conn)
         row = conn.execute(
             "SELECT * FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,),
         ).fetchone()
     return dict(row) if row is not None else None
+
+
+def _validate_job_store_schema(conn):
+    _validate_schema(conn)
+    schema = conn.execute(
+        """SELECT type,sql FROM sqlite_master WHERE name IN
+           ('codex_generation_schema','codex_sessions','codex_generation_jobs',
+            'idx_codex_generation_jobs_claim','idx_codex_generation_jobs_session')
+           OR (type='trigger' AND tbl_name IN ('codex_sessions','codex_generation_jobs'))"""
+    ).fetchall()
+    if ({(row["type"], row["sql"]) for row in schema}
+            != {("table" if sql.startswith("CREATE TABLE ") else "index", sql) for sql in SCHEMA_SQL}
+            or [row[0] for row in conn.execute("SELECT version FROM codex_generation_schema")] != [SCHEMA_VERSION]):
+        raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
+
+
+def renew_job_lease(path: str | os.PathLike[str], claim: JobClaim, *,
+                    lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
+    lease_seconds = _lease_seconds(lease_seconds)
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    database = _validate_path(path)
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
+                                     timeout=1.0, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.create_function("canonical_lease", 1, _canonical_lease, deterministic=True)
+            conn.execute("BEGIN IMMEDIATE")
+            _validate_job_store_schema(conn)
+            now = datetime.now(timezone.utc)
+            updated = conn.execute(
+                f"""UPDATE codex_generation_jobs SET lease_until=MAX(lease_until,?)
+                    WHERE id=? AND attempt_count=? AND recovery_count=?
+                      AND status IN ({_RUNNING_STATUS_PARAMS})
+                      AND lease_until>=? AND canonical_lease(lease_until)""",
+                ((now + timedelta(seconds=lease_seconds)).isoformat(), claim.job_id,
+                 claim.attempt_count, claim.recovery_count, *_RUNNING_STATUSES, now.isoformat()),
+            )
+            if updated.rowcount != 1:
+                raise JobLeaseLost()
+            conn.execute("COMMIT")
+    except (CodexGenerationStoreError, OSError, sqlite3.Error):
+        raise JobLeaseLost() from None
+
+
+def release_callback_lease(path: str | os.PathLike[str], claim: JobClaim) -> None:
+    """Hand off a pending callback after this owner has finished its delivery attempt."""
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    with closing(connect(path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, claim.job_id, claim)
+        updated = conn.execute(
+            "UPDATE codex_generation_jobs SET lease_until=NULL WHERE id=? AND status='callback_pending'",
+            (claim.job_id,),
+        )
+        if updated.rowcount != 1:
+            raise JobLeaseLost()
+        conn.execute("COMMIT")
 
 
 def claim_next_job(
@@ -564,28 +682,33 @@ def claim_next_job(
     *,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     max_attempts: int = 3,
-) -> dict | None:
+) -> ClaimedJob | None:
     lease_seconds = _lease_seconds(lease_seconds)
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1 or max_attempts > 20:
         raise CodexGenerationStoreError("codex_generation_max_attempts_invalid")
-    now = datetime.now(timezone.utc)
-    stamp = now.isoformat()
-    lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
     running = tuple(sorted(RUNNING_JOB_STATUSES))
     placeholders = ",".join("?" for _ in running)
     with closing(connect(path)) as conn:
+        conn.create_function("canonical_lease", 1, _canonical_lease, deterministic=True)
         conn.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat()
+        lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
         conn.execute(
             """UPDATE codex_generation_jobs
                SET status='failed',error_category='max_attempts',lease_until=NULL,updated_at=?
-               WHERE status IN ('queued','processing') AND attempt_count>=?""",
-            (stamp, max_attempts),
+               WHERE attempt_count>=? AND (
+                 status='queued' OR (status='processing' AND
+                 (lease_until IS NULL OR (lease_until<? AND canonical_lease(lease_until))))
+               )""",
+            (stamp, max_attempts, stamp),
         )
         row = conn.execute(
             f"""SELECT j.* FROM codex_generation_jobs AS j
                 WHERE j.attempt_count < ? AND (
                     j.status='queued'
-                    OR (j.status='processing' AND (j.lease_until IS NULL OR j.lease_until < ?))
+                    OR (j.status='processing' AND
+                        (j.lease_until IS NULL OR (j.lease_until < ? AND canonical_lease(j.lease_until))))
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM codex_generation_jobs AS active
@@ -604,7 +727,8 @@ def claim_next_job(
                     error_category=NULL,updated_at=?
                 WHERE id=? AND attempt_count < ? AND (
                     status='queued'
-                    OR (status='processing' AND (lease_until IS NULL OR lease_until < ?))
+                    OR (status='processing' AND
+                        (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until))))
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM codex_generation_jobs AS active
@@ -621,25 +745,27 @@ def claim_next_job(
             "SELECT * FROM codex_generation_jobs WHERE id=?", (row["id"],)
         ).fetchone()
         conn.execute("COMMIT")
-    return dict(claimed)
+    return ClaimedJob(claimed)
 
 
 def claim_recovery_job(
     path: str | os.PathLike[str],
     *,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
-) -> dict | None:
+) -> ClaimedJob | None:
     lease_seconds = _lease_seconds(lease_seconds)
-    now = datetime.now(timezone.utc)
-    stamp = now.isoformat()
-    lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
     placeholders = ",".join("?" for _ in RECOVERY_JOB_STATUSES)
     statuses = tuple(sorted(RECOVERY_JOB_STATUSES))
     with closing(connect(path)) as conn:
+        conn.create_function("canonical_lease", 1, _canonical_lease, deterministic=True)
         conn.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat()
+        lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
         row = conn.execute(
             f"""SELECT * FROM codex_generation_jobs
-                WHERE status IN ({placeholders}) AND (lease_until IS NULL OR lease_until < ?)
+                WHERE status IN ({placeholders}) AND
+                  (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))
                 ORDER BY id LIMIT 1""",
             (*statuses, stamp),
         ).fetchone()
@@ -650,7 +776,7 @@ def claim_recovery_job(
             f"""UPDATE codex_generation_jobs
                 SET lease_until=?,recovery_count=recovery_count+1,updated_at=?
                 WHERE id=? AND status IN ({placeholders})
-                  AND (lease_until IS NULL OR lease_until < ?)""",
+                  AND (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))""",
             (lease_until, stamp, row["id"], *statuses, stamp),
         )
         if updated.rowcount != 1:
@@ -660,7 +786,7 @@ def claim_recovery_job(
             "SELECT * FROM codex_generation_jobs WHERE id=?", (row["id"],)
         ).fetchone()
         conn.execute("COMMIT")
-    return dict(claimed)
+    return ClaimedJob(claimed)
 
 
 def begin_thread_dispatch(
@@ -669,6 +795,7 @@ def begin_thread_dispatch(
     job_id: int,
     thread_attempt_id: str,
     cwd: str,
+    claim: JobClaim | None = None,
 ) -> dict:
     thread_attempt_id = _safe_id(thread_attempt_id, "codex_generation_attempt_invalid")
     if not isinstance(cwd, str) or not cwd or len(cwd) > 4096 or not Path(cwd).is_absolute():
@@ -676,6 +803,7 @@ def begin_thread_dispatch(
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='thread_dispatching',thread_attempt_id=?,cwd=?,updated_at=?
@@ -690,10 +818,13 @@ def begin_thread_dispatch(
     return dict(row)
 
 
-def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: int) -> dict:
+def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: int,
+    claim: JobClaim | None = None,
+) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='queued',lease_until=NULL,thread_attempt_id=NULL,cwd=NULL,
@@ -710,10 +841,13 @@ def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: 
     return dict(row)
 
 
-def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int) -> dict:
+def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int,
+    claim: JobClaim | None = None,
+) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         job = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         if job is None or job["status"] != "processing":
             conn.execute("ROLLBACK")
@@ -738,11 +872,14 @@ def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int) -> dict:
     return dict(row)
 
 
-def record_turn_started(path: str | os.PathLike[str], *, job_id: int, turn_id: str) -> dict:
+def record_turn_started(path: str | os.PathLike[str], *, job_id: int, turn_id: str,
+    claim: JobClaim | None = None,
+) -> dict:
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='in_progress',turn_id=?,updated_at=?
@@ -764,6 +901,7 @@ def record_reconciled_turn(
     turn_id: str,
     status: str,
     deliver_partial: bool = False,
+    claim: JobClaim | None = None,
 ) -> dict:
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
     if status not in {"inProgress", "completed", "failed", "interrupted"}:
@@ -777,12 +915,14 @@ def record_reconciled_turn(
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
-               SET status=?,turn_id=?,error_category=?,lease_until=NULL,updated_at=?
+               SET status=?,turn_id=?,error_category=?,
+                   lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,updated_at=?
                WHERE id=? AND status IN
                  ('turn_dispatching','in_progress','dispatch_uncertain','callback_pending')""",
-            (target, turn_id, error, stamp, job_id),
+            (target, turn_id, error, claim is not None and target != "failed", stamp, job_id),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -792,10 +932,13 @@ def record_reconciled_turn(
     return dict(row)
 
 
-def requeue_after_verified_turn_absent(path: str | os.PathLike[str], *, job_id: int) -> dict:
+def requeue_after_verified_turn_absent(path: str | os.PathLike[str], *, job_id: int,
+    claim: JobClaim | None = None,
+) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='processing',turn_id=NULL,lease_until=NULL,error_category=NULL,updated_at=?
@@ -816,11 +959,13 @@ def mark_dispatch_uncertain(
     *,
     job_id: int,
     category: str = "codex_dispatch_uncertain",
+    claim: JobClaim | None = None,
 ) -> dict:
     category = _safe_error_category(category)
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='dispatch_uncertain',error_category=?,lease_until=NULL,updated_at=?
@@ -835,16 +980,19 @@ def mark_dispatch_uncertain(
     return dict(row)
 
 
-def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id: str) -> dict:
+def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id: str,
+    claim: JobClaim | None = None,
+) -> dict:
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
-               SET status='callback_pending',turn_id=?,lease_until=NULL,error_category=NULL,updated_at=?
+               SET status='callback_pending',turn_id=?,lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,error_category=NULL,updated_at=?
                WHERE id=? AND status IN ('in_progress','turn_dispatching','dispatch_uncertain')""",
-            (turn_id, stamp, job_id),
+            (turn_id, claim is not None, stamp, job_id),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -859,11 +1007,13 @@ def mark_completed(
     *,
     job_id: int,
     assistant_message_id: int,
+    claim: JobClaim | None = None,
 ) -> dict:
     assistant_message_id = _safe_assistant_message_id(assistant_message_id)
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         existing = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         if existing is None:
             conn.execute("ROLLBACK")
@@ -888,11 +1038,14 @@ def mark_completed(
     return dict(row)
 
 
-def mark_failed(path: str | os.PathLike[str], *, job_id: int, category: str) -> dict:
+def mark_failed(path: str | os.PathLike[str], *, job_id: int, category: str,
+    claim: JobClaim | None = None,
+) -> dict:
     category = _safe_error_category(category)
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _require_job_claim(conn, job_id, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='failed',error_category=?,lease_until=NULL,updated_at=?

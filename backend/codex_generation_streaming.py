@@ -25,7 +25,7 @@ class GenerationControlError(RuntimeError):
 def find_job(path, api_session, generation_id=None):
     if not safe_id(api_session) or (generation_id is not None and not safe_id(generation_id)):
         raise GenerationControlError("generation_request_invalid", 400)
-    with closing(store.connect(path)) as conn:
+    with closing(store.connect_read_only(path)) as conn:
         row = conn.execute(
             "SELECT * FROM codex_generation_jobs WHERE api_session=?"
             + (" AND generation_id=?" if generation_id else "")
@@ -190,7 +190,7 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
                 if sent.get(key) == record["revision"]:
                     continue
                 try:
-                    with closing(store.connect(self.config.store_path)) as conn:
+                    with closing(store.connect_read_only(self.config.store_path)) as conn:
                         row = conn.execute(
                             "SELECT * FROM codex_generation_jobs WHERE thread_id=? AND turn_id=? "
                             "AND status IN ('in_progress','dispatch_uncertain') ORDER BY id DESC LIMIT 1",

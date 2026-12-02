@@ -23,24 +23,24 @@ from .codex_generation_protocol import CodexGenerationError
 class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
     """Rejoin an already-bound durable thread before dispatching its next turn."""
 
-    async def _process(self, job: Mapping[str, object]) -> None:
+    async def _process(self, job: Mapping[str, object], *, claim: store.JobClaim) -> None:
         job_id = int(job["id"])
         session = store.get_session(self.store_path, str(job["api_session"]))
         if session is None or session.get("status") != "active":
-            store.mark_failed(self.store_path, job_id=job_id, category="session_unavailable")
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category="session_unavailable")
             return
 
         # A freshly pinned session still uses the reviewed first-turn path.  Thread
         # start subscribes this connection, so an extra resume would be redundant.
         if not session.get("thread_id"):
-            await super()._process(job)
+            await super()._process(job, claim=claim)
             return
 
         try:
             persona = self._load_persona(session)
             text = await self._load_input(job)
         except CodexGenerationError as exc:
-            store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+            store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             return
 
         async with self.activity_gate.generation():
@@ -48,6 +48,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
             if not session.get("thread_id") or not session.get("cwd"):
                 store.mark_failed(
                     self.store_path,
+                    claim=claim,
                     job_id=job_id,
                     category="codex_generation_session_unavailable",
                 )
@@ -55,6 +56,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
             if session.get("model_provider") == provider_binding.UNRESOLVED_MODEL_PROVIDER:
                 store.mark_failed(
                     self.store_path,
+                    claim=claim,
                     job_id=job_id,
                     category="codex_generation_provider_contract_changed",
                 )
@@ -63,6 +65,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
             # The previous successful delivery unsubscribed this connection from the
             # durable thread.  Resume is the pinned App Server contract for rejoining it and makes
             # subsequent turn notifications observable again.
+            store.assert_job_claim(self.store_path, claim)
             try:
                 await self.protocol.resume_thread(
                     thread_id=str(session["thread_id"]),
@@ -73,17 +76,18 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
                     persona=persona,
                 )
             except CodexGenerationError as exc:
-                store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+                store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
                 return
             except Exception:
                 store.mark_failed(
                     self.store_path,
+                    claim=claim,
                     job_id=job_id,
                     category="codex_generation_rejoin_unavailable",
                 )
                 return
 
-            await self._dispatch_turn(job_id, session, text, persona)
+            await self._dispatch_turn(job_id, session, text, persona, claim=claim)
 
 
 class ResubscribingCodexGenerationRuntime(ReliableCodexGenerationRuntime):

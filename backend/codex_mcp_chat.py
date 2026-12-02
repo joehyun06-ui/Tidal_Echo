@@ -181,14 +181,14 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
-    async def _process(self, job):
+    async def _process(self, job, *, claim: jobs.JobClaim):
         try:
             try:
                 await self.chat_mcp.begin(job)
             except Exception:
-                jobs.mark_failed(self.store_path, job_id=int(job['id']), category='codex_mcp_unavailable')
+                jobs.mark_failed(self.store_path, claim=claim, job_id=int(job['id']), category='codex_mcp_unavailable')
                 return
-            await super()._process(job)
+            await super()._process(job, claim=claim)
         finally:
             await self.chat_mcp.finish()
 
@@ -203,5 +203,6 @@ def install(runtime):
         store_path=worker.store_path, protocol=worker.protocol, activity_gate=worker.activity_gate,
         persona_loader=worker.persona_loader, canonical_message_loader=worker.canonical_message_loader,
         completion_callback=worker.completion_callback, event_inbox=ToolAwareInbox(runtime.event_inbox, manager),
-        turn_timeout_seconds=worker.turn_timeout_seconds)
+        turn_timeout_seconds=worker.turn_timeout_seconds, lease_seconds=worker.lease_seconds,
+        lease_renew_interval_seconds=worker.lease_renew_interval_seconds)
     runtime.worker.chat_mcp = manager

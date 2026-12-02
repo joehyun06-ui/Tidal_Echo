@@ -114,18 +114,24 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         answer: str,
         usage: Mapping[str, int] | None,
         session: Mapping[str, object],
+        *,
+        claim: store.JobClaim,
     ) -> None:
+        store.assert_job_claim(self.store_path, claim)
         try:
             assistant_message_id = await _maybe_await(
                 self.completion_callback(job, answer, usage)
             )
         except Exception:
             # ``callback_pending`` remains recoverable and idempotent.
+            store.release_callback_lease(self.store_path, claim=claim)
             return
         if isinstance(assistant_message_id, bool) or not isinstance(assistant_message_id, int):
+            store.release_callback_lease(self.store_path, claim=claim)
             return
         store.mark_completed(
             self.store_path,
+            claim=claim,
             job_id=int(job["id"]),
             assistant_message_id=assistant_message_id,
         )
@@ -137,6 +143,8 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         event: GenerationNotification | RichGenerationNotification,
         session: Mapping[str, object],
         usage: Mapping[str, int] | None,
+        *,
+        claim: store.JobClaim,
     ) -> bool:
         status = getattr(event, "turn_status", None)
         if event.method != "turn/completed" or status not in {
@@ -151,6 +159,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             return False
         updated = store.record_reconciled_turn(
             self.store_path,
+            claim=claim,
             job_id=job_id,
             turn_id=event.turn_id,
             status=str(status),
@@ -165,7 +174,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         if not isinstance(answer, str) or not answer:
             # The projection may lag the completion notification by a few hundred ms.
             return False
-        await self._deliver_answer(updated, answer, usage, session)
+        await self._deliver_answer(updated, answer, usage, session, claim=claim)
         return True
 
     async def _await_or_recover_terminal(
@@ -174,6 +183,8 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         turn_id: str,
         session: Mapping[str, object],
         persona: str,
+        *,
+        claim: store.JobClaim,
     ) -> None:
         try:
             event, usage = await self.event_inbox.wait_terminal(
@@ -181,6 +192,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 timeout_seconds=self.turn_timeout_seconds,
             )
         except TimeoutError:
+            store.assert_job_claim(self.store_path, claim)
             try:
                 await self.protocol.interrupt(
                     thread_id=str(session["thread_id"]),
@@ -188,13 +200,13 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 )
             except Exception:
                 pass
-            store.mark_dispatch_uncertain(self.store_path, job_id=job_id)
+            store.mark_dispatch_uncertain(self.store_path, claim=claim, job_id=job_id)
             return
         finally:
             await self.event_inbox.discard(turn_id)
-        if await self._handle_completed_notification(job_id, event, session, usage):
+        if await self._handle_completed_notification(job_id, event, session, usage, claim=claim):
             return
-        await self._reconcile_and_maybe_deliver(job_id, session, persona, usage)
+        await self._reconcile_and_maybe_deliver(job_id, session, persona, usage, claim=claim)
 
     async def _reconcile_and_maybe_deliver(
         self,
@@ -202,11 +214,14 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         session: Mapping[str, object],
         persona: str,
         usage: Mapping[str, int] | None,
+        *,
+        claim: store.JobClaim,
     ) -> None:
         for attempt in range(_RECONCILE_ATTEMPTS):
             job = store.get_job(self.store_path, job_id)
             if job is None:
                 return
+            store.assert_job_claim(self.store_path, claim)
             try:
                 page = await self.protocol.resume_thread(
                     thread_id=str(session["thread_id"]),
@@ -231,12 +246,14 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 }:
                     store.mark_failed(
                         self.store_path,
+                        claim=claim,
                         job_id=job_id,
                         category="codex_generation_reconcile_unresolved",
                     )
                 return
             updated = store.record_reconciled_turn(
                 self.store_path,
+                claim=claim,
                 job_id=job_id,
                 turn_id=correlated.turn_id,
                 status=correlated.status,
@@ -250,7 +267,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                     job_id,
                     correlated.turn_id,
                     session,
-                    persona,
+                    persona, claim=claim,
                 )
                 return
             if updated["status"] != "callback_pending":
@@ -260,7 +277,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                     updated,
                     correlated.final_answer,
                     usage,
-                    session,
+                    session, claim=claim,
                 )
                 return
             if attempt + 1 < _RECONCILE_ATTEMPTS:
@@ -268,6 +285,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 continue
             store.mark_failed(
                 self.store_path,
+                claim=claim,
                 job_id=job_id,
                 category="codex_generation_empty_response",
             )

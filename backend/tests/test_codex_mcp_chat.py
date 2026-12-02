@@ -214,7 +214,9 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             completion_callback=complete, event_inbox=native.ToolAwareInbox(inbox, self.manager), turn_timeout_seconds=.05)
         session = jobs.get_session(self.gen, 'chat')
         call = asyncio.create_task(self.manager.handle(self.params())); row = await self.pending()
-        reply = asyncio.create_task(worker._await_or_recover_terminal(self.job['id'], 'turn', session, 'persona'))
+        reply = asyncio.create_task(worker._await_or_recover_terminal(
+            self.job['id'], 'turn', session, 'persona', claim=self.job.claim,
+        ))
         await asyncio.sleep(.08); self.assertFalse(reply.done())
         self.store.decision('chat', row['id'], {'revision': 0, 'decision': 'approve'})
         self.assertTrue((await call)['success'])
