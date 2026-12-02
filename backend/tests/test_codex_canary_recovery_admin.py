@@ -68,36 +68,16 @@ class RecoveryStoreTest(unittest.TestCase):
         )
         self.job_id = job["id"]
 
-    def arm(self):
-        with (
-            patch.object(admin, "_store_path", return_value=self.store_path),
-            patch.dict(os.environ, {"CODEX_GENERATION_ENABLED": "false"}, clear=False),
-        ):
-            return admin._arm_existing_completion_recovery("api-canary")
-
-    def test_arms_only_existing_failed_turn_and_never_changes_attempt_count(self):
-        payload = self.arm()
-        self.assertEqual(payload["recovery"]["status"], "armed")
-        self.assertEqual(payload["recovery"]["attempt_count"], 1)
-        job = store.get_job(self.store_path, self.job_id)
-        self.assertEqual(job["status"], "dispatch_uncertain")
-        self.assertEqual(job["attempt_count"], 1)
-        self.assertEqual(job["recovery_count"], 0)
-        self.assertEqual(job["turn_id"], "turn-1")
-        self.assertIsNone(job["assistant_message_id"])
-        self.assertEqual(job["error_category"], "codex_generation_recovery_armed")
-
-    def test_arm_is_idempotent_while_frozen(self):
-        first = self.arm()
-        second = self.arm()
-        self.assertEqual(first, second)
-        job = store.get_job(self.store_path, self.job_id)
-        self.assertEqual(job["attempt_count"], 1)
-        self.assertEqual(job["status"], "dispatch_uncertain")
+    def test_repeated_requests_cannot_rearm_legacy_failed_turn(self):
+        before = store.get_job(self.store_path, self.job_id)
+        with patch.dict(os.environ, {"CODEX_GENERATION_ENABLED": "false"}, clear=False):
+            for _ in range(2):
+                with self.assertRaisesRegex(admin.CodexCanaryRecoveryAdminError, "blocked_by_upstream_capability"):
+                    admin._arm_existing_completion_recovery("api-canary")
+                self.assertEqual(store.get_job(self.store_path, self.job_id), before)
 
     def test_recovery_requires_generation_off(self):
         with (
-            patch.object(admin, "_store_path", return_value=self.store_path),
             patch.dict(os.environ, {"CODEX_GENERATION_ENABLED": "true"}, clear=False),
             self.assertRaises(admin.CodexCanaryRecoveryAdminError) as raised,
         ):
@@ -108,15 +88,14 @@ class RecoveryStoreTest(unittest.TestCase):
         )
         self.assertEqual(store.get_job(self.store_path, self.job_id)["status"], "failed")
 
-    def test_wrong_failure_category_is_not_eligible(self):
+    def test_wrong_failure_category_cannot_bypass_ceiling(self):
         store.mark_failed(self.store_path, job_id=self.job_id, category="different_failure")
         with (
-            patch.object(admin, "_store_path", return_value=self.store_path),
             patch.dict(os.environ, {"CODEX_GENERATION_ENABLED": "false"}, clear=False),
             self.assertRaises(admin.CodexCanaryRecoveryAdminError) as raised,
         ):
             admin._arm_existing_completion_recovery("api-canary")
-        self.assertEqual(raised.exception.category, "codex_canary_recovery_not_eligible")
+        self.assertEqual(raised.exception.category, "codex_completion_blocked_by_upstream_capability")
 
 
 class RecoveryRouteTest(unittest.IsolatedAsyncioTestCase):
@@ -144,28 +123,15 @@ class RecoveryRouteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 401)
         arm.assert_not_called()
 
-    async def test_route_returns_only_bounded_recovery_state(self):
-        payload = {
-            "ok": True,
-            "provider": "codex",
-            "recovery": {
-                "api_session": "api-canary",
-                "status": "armed",
-                "attempt_count": 1,
-                "recovery_count": 0,
-                "turn_bound": True,
-                "assistant_message_bound": False,
-            },
-        }
-        with patch.object(admin, "_arm_existing_completion_recovery", return_value=payload) as arm:
+    async def test_route_returns_only_bounded_rejection(self):
+        with patch.dict(os.environ, {"CODEX_GENERATION_ENABLED": "false"}, clear=False):
             response = await self.request(
                 method="POST",
                 url="/provider/canary/api-canary/recover-existing",
                 headers={"Authorization": "Bearer test-secret"},
             )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), payload)
-        arm.assert_called_once_with("api-canary")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"ok": False, "error": "codex_completion_blocked_by_upstream_capability"})
         self.assertNotIn("thread_id", response.text)
         self.assertNotIn("turn_id", response.text)
         self.assertNotIn("callback_identity", response.text)

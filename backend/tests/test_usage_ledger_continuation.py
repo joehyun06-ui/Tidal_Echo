@@ -71,11 +71,11 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(self.stages(),['target_created','content_unverified'])
         self.assertIsNone(self.events()[-1]['snapshot']['success'])
 
-    def test_native_completion_requires_callback_commit_and_exact_all_identities(self):
+    def test_legacy_native_callback_and_canonical_reply_cannot_advance_success(self):
         self.register('codex'); self.incoming(mode='codex'); self.completed('codex',status='callback_pending')
         self.assertEqual(self.stages('codex'),['target_created','message_received'])
         with sqlite3.connect(self.native) as conn:conn.execute("UPDATE codex_generation_jobs SET status='completed'")
-        self.assertEqual(self.stages('codex')[-1],'reply_completed')
+        self.assertEqual(self.stages('codex'),['target_created','message_received'])
         self.assertEqual(self.ledger.events('api'),[])
 
     def test_wrong_native_callback_or_partial_reply_never_becomes_success(self):

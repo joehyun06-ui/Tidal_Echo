@@ -359,47 +359,28 @@ class CodexCanaryLoopIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CompletionCallbackTest(unittest.IsolatedAsyncioTestCase):
-    async def test_callback_uses_stable_codex_correlation(self):
-        seen = []
-        class Legacy:
-            async def relay_out(self, payload):
-                seen.append(payload)
-                return True, {"id": 77}, False
-        callback = build_completion_callback(Legacy())
-        result = await callback(
-            {
-                "api_session": "api-canary",
-                "canonical_message_id": 41,
-                "generation_id": "codex-gen-41",
-                "client_message_id": "codex-client-41",
-                "callback_identity": "codex-callback-41",
-            },
-            "answer",
-            {"input_tokens": 4},
-        )
-        self.assertEqual(result, 77)
-        self.assertEqual(seen[0]["reply_to"], "41")
-        self.assertEqual(seen[0]["codex_callback_identity"], "codex-callback-41")
-        self.assertEqual(seen[0]["provider"], "codex")
-        self.assertEqual(seen[0]["channel"], "web")
+    async def test_completion_callback_cannot_call_legacy_relay(self):
+        from unittest.mock import AsyncMock
 
-    async def test_uncertain_callback_raises_without_fabricating_message_id(self):
         class Legacy:
-            async def relay_out(self, _payload):
-                return False, {"error": "callback_uncertain"}, True
-        callback = build_completion_callback(Legacy())
-        with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, "callback_uncertain"):
-            await callback(
-                {
-                    "api_session": "api-canary",
-                    "canonical_message_id": 41,
-                    "generation_id": "codex-gen-41",
-                    "client_message_id": "codex-client-41",
-                    "callback_identity": "codex-callback-41",
-                },
-                "answer",
-                None,
-            )
+            relay_out = AsyncMock()
+
+        legacy = Legacy()
+        call = build_completion_callback(legacy)
+        for usage in (None, {"input_tokens": 4}):
+            with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, "blocked_by_upstream_capability"):
+                await call(
+                    {
+                        "api_session": "api-canary",
+                        "canonical_message_id": 41,
+                        "generation_id": "codex-gen-41",
+                        "client_message_id": "codex-client-41",
+                        "callback_identity": "codex-callback-41",
+                    },
+                    "answer",
+                    usage,
+                )
+        legacy.relay_out.assert_not_awaited()
 
 
 if __name__ == "__main__":

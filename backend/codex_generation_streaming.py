@@ -7,6 +7,7 @@ from contextlib import closing
 
 from pathlib import Path
 
+from . import codex_completion_ceiling as ceiling
 from . import codex_generation_store as store
 from .codex_canary_ingress import CodexCanaryIngressError
 from .codex_generation_images import load_image_web_message
@@ -47,6 +48,11 @@ class GenerationControls:
         if job is None:
             return {"ok": True, "contract_version": 1, "api_session": api_session, "generation": None}
         status = job["status"]
+        completion_blocked = status == "callback_pending" or (
+            status == "dispatch_uncertain" and job["error_category"] == store.BOUND_SNAPSHOT_UNVERIFIED
+        )
+        if completion_blocked:
+            status = "dispatch_uncertain"
         terminal = status in {"completed", "failed"}
         if terminal:
             self.stops.pop(job["generation_id"], None)
@@ -58,11 +64,17 @@ class GenerationControls:
         generation = {
             "id": job["generation_id"], "status": status, "terminal": terminal,
             "canonical_message_id": job["canonical_message_id"],
-            "assistant_message_id": job.get("assistant_message_id"),
+            "assistant_message_id": None if completion_blocked else job.get("assistant_message_id"),
             "can_stop": not terminal and job["generation_id"] not in self.stops
                 and (job["status"] == "queued" or (job["status"] == "in_progress" and bool(job.get("turn_id")))),
             "updated_at": job["updated_at"],
         }
+        if completion_blocked:
+            generation["completion"] = {
+                "status": ceiling.BLOCKED_BY_UPSTREAM_CAPABILITY,
+                "evidence": "unavailable",
+                "manual_reconciliation_required": True,
+            }
         return {
             "ok": True, "contract_version": 1, "api_session": api_session,
             "generation": generation,

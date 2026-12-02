@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from . import codex_completion_ceiling as ceiling
 from .usage_ledger import LedgerError, identifier
 
 
@@ -92,12 +93,14 @@ class Continuations:
         else:
             if self.native_db is None: return None,None
             with closing(readonly(self.native_db)) as native:
-                job=native.execute('SELECT status,assistant_message_id,generation_id,callback_identity,client_message_id FROM codex_generation_jobs WHERE api_session=? AND canonical_message_id=?',(row['target_id'],mid)).fetchone()
+                job=native.execute('SELECT status,assistant_message_id FROM codex_generation_jobs WHERE api_session=? AND canonical_message_id=?',(row['target_id'],mid)).fetchone()
                 if not job: return None,None
                 if job['status']=='failed': return 'failed',None
                 if job['status']!='completed' or not job['assistant_message_id']: return None,None
-                reply_id=job['assistant_message_id']
-                extra={'generation_id':job['generation_id'],'codex_callback_identity':job['callback_identity'],'client_message_id':job['client_message_id']}
+                try:
+                    ceiling.require_native_automatic_completion()
+                except ceiling.NativeAutomaticCompletionBlocked:
+                    return None,None
         reply=relay.execute("SELECT direction,kind,meta,length(trim(text)) AS text_length FROM messages WHERE id=?",(reply_id,)).fetchone()
         if not reply or reply['direction']!='out' or reply['kind']!='reply' or not reply['text_length']: return None,None
         meta=json.loads(reply['meta'])

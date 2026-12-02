@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import codex_completion_ceiling as ceiling
+
 
 SCHEMA_VERSION = 1
 DEFAULT_LEASE_SECONDS = 180
@@ -1095,6 +1097,27 @@ def mark_dispatch_uncertain(
     return dict(row)
 
 
+def park_legacy_callback_pending(
+    path: str | os.PathLike[str], *, job_id: int, turn_id: str,
+    expected_session: Mapping[str, object], claim: JobClaim,
+) -> None:
+    """Quarantine an old callback candidate without accepting its completion evidence."""
+    if not isinstance(claim, JobClaim):
+        raise JobLeaseLost()
+    with closing(connect(path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_bound_turn(conn, job_id, turn_id, expected_session, claim)
+        updated = conn.execute(
+            """UPDATE codex_generation_jobs
+               SET status='dispatch_uncertain',error_category=?,lease_until=NULL,updated_at=?
+               WHERE id=? AND status='callback_pending'""",
+            (BOUND_SNAPSHOT_UNVERIFIED, now_iso(), job_id),
+        )
+        if updated.rowcount != 1:
+            raise CodexGenerationStoreError("codex_generation_state_conflict")
+        conn.execute("COMMIT")
+
+
 def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id: str,
     claim: JobClaim | None = None,
 ) -> dict:
@@ -1102,7 +1125,10 @@ def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id:
     _safe_id(turn_id, "codex_generation_turn_invalid")
     with closing(connect_read_only(path)) as conn:
         _require_job_claim(conn, job_id, claim)
-        raise CodexGenerationStoreError(BOUND_SNAPSHOT_UNVERIFIED)
+        try:
+            ceiling.require_native_automatic_completion()
+        except ceiling.NativeAutomaticCompletionBlocked as exc:
+            raise CodexGenerationStoreError(BOUND_SNAPSHOT_UNVERIFIED) from exc
 
 
 def mark_completed(
@@ -1112,33 +1138,22 @@ def mark_completed(
     assistant_message_id: int,
     claim: JobClaim | None = None,
 ) -> dict:
+    """Fence the legacy completion writer, including already-pending rows."""
     assistant_message_id = _safe_assistant_message_id(assistant_message_id)
-    stamp = now_iso()
-    with closing(connect(path)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with closing(connect_read_only(path)) as conn:
+        conn.execute("BEGIN")
         _require_job_claim(conn, job_id, claim)
         existing = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         if existing is None:
-            conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_job_not_found")
-        if existing["status"] == "completed":
-            if existing["assistant_message_id"] != assistant_message_id:
-                conn.execute("ROLLBACK")
-                raise CodexGenerationStoreError("codex_generation_completion_conflict")
-        elif existing["status"] == "callback_pending":
-            conn.execute(
-                """UPDATE codex_generation_jobs
-                   SET status='completed',assistant_message_id=?,lease_until=NULL,
-                       error_category=CASE WHEN error_category='codex_turn_interrupted'
-                         THEN error_category ELSE NULL END,updated_at=? WHERE id=?""",
-                (assistant_message_id, stamp, job_id),
-            )
-        else:
-            conn.execute("ROLLBACK")
+        if existing["status"] not in {"completed", "callback_pending"}:
             raise CodexGenerationStoreError("codex_generation_state_conflict")
-        row = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
-        conn.execute("COMMIT")
-    return dict(row)
+        if existing["status"] == "completed" and existing["assistant_message_id"] != assistant_message_id:
+            raise CodexGenerationStoreError("codex_generation_completion_conflict")
+        try:
+            ceiling.require_native_automatic_completion()
+        except ceiling.NativeAutomaticCompletionBlocked as exc:
+            raise CodexGenerationStoreError(exc.category) from exc
 
 
 def mark_failed(path: str | os.PathLike[str], *, job_id: int, category: str,

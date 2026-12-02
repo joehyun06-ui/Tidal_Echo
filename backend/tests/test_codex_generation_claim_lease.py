@@ -476,7 +476,8 @@ class ClaimWriterAuditTests(unittest.TestCase):
         writers = {"begin_thread_dispatch", "bind_session_thread", "bind_first_thread_and_provider",
                    "abandon_thread_attempt_and_requeue", "begin_turn_dispatch", "record_turn_started",
                    "record_reconciled_turn", "requeue_after_verified_turn_absent", "mark_dispatch_uncertain",
-                   "mark_callback_pending", "mark_failed", "mark_completed", "release_callback_lease"}
+                   "mark_callback_pending", "mark_failed", "mark_completed", "release_callback_lease",
+                   "park_legacy_callback_pending"}
         root = Path(__file__).resolve().parents[1]
         seen = set()
         for file in files:

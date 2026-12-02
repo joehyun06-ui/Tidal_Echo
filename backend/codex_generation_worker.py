@@ -490,6 +490,12 @@ class CodexGenerationWorker:
             job[key] != session[key] for key in ("thread_id", "thread_attempt_id", "cwd")
         ):
             return
+        if status == "callback_pending":
+            store.park_legacy_callback_pending(
+                self.store_path, job_id=job_id, turn_id=str(job["turn_id"]),
+                expected_session=session, claim=claim,
+            )
+            return
         if session.get("model_provider") == provider_binding.UNRESOLVED_MODEL_PROVIDER:
             store.mark_failed(
                 self.store_path,

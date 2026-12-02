@@ -154,7 +154,7 @@ class RelayIntegrationTest(unittest.TestCase):
         self.assertEqual(raised.exception.category, "loop_queued_ack_correlation_mismatch")
         self.assertFalse(raised.exception.uncertain)
 
-    def test_codex_web_completion_uses_exactly_once_primitive(self):
+    def test_codex_web_completion_cannot_fall_through_to_legacy(self):
         msg = {
             "kind": "reply",
             "text": "answer",
@@ -169,11 +169,10 @@ class RelayIntegrationTest(unittest.TestCase):
                 "codex_callback_identity": "codex-callback-41",
             },
         }
-        first = self.relay.telegram_completion_for(msg)
-        second = self.relay.telegram_completion_for(msg)
-        self.assertFalse(first["duplicate"])
-        self.assertTrue(second["duplicate"])
-        self.assertEqual(first["message"]["id"], second["message"]["id"])
+        for _ in range(2):
+            with self.assertRaisesRegex(integration.CodexCanaryRelayIntegrationError,
+                                        "blocked_by_upstream_capability"):
+                self.relay.telegram_completion_for(msg)
         self.assertEqual(self.original_completion_calls, [])
 
     def test_non_codex_completion_preserves_original_behavior(self):
@@ -186,7 +185,7 @@ class RelayIntegrationTest(unittest.TestCase):
         msg = {"kind": "reply", "text": "answer", "meta": {"provider": "codex"}}
         with self.assertRaisesRegex(
             integration.CodexCanaryRelayIntegrationError,
-            "codex_web_completion_invalid",
+            "codex_completion_blocked_by_upstream_capability",
         ):
             self.relay.telegram_completion_for(msg)
         self.assertEqual(self.original_completion_calls, [])

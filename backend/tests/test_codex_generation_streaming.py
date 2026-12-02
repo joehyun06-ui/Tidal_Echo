@@ -17,7 +17,7 @@ from backend.codex_generation_live_reliability import enrich_generation_notifica
 from backend.tests import test_codex_generation_live_reliability as worker_fixture
 from backend.tests import test_codex_web_completion as completion_fixture
 from backend.tests import test_codex_generation_runtime as runtime_fixture
-from backend.codex_web_completion import complete_codex_web_generation
+from backend.codex_web_completion import CodexWebCompletionError, complete_codex_web_generation
 
 
 class ReplyProgressTest(unittest.TestCase):
@@ -215,11 +215,10 @@ class StreamingRuntimeTest(unittest.IsolatedAsyncioTestCase):
 class InterruptedCompletionTest(unittest.TestCase):
     setUp = completion_fixture.CodexWebCompletionTest.setUp
 
-    def test_stopped_partial_persists_once_with_stream_identity(self):
+    def test_stopped_partial_does_not_persist_or_return_completion(self):
         args = dict(callback_identity="codex-callback-41", generation_id="codex-gen-41", client_message_id="codex-client-41", api_session="api-canary", reply_to=41, text="partial", ts="2026-10-07T00:00:00Z", finish_reason="interrupted")
-        first = complete_codex_web_generation(self.path, **args)
-        second = complete_codex_web_generation(self.path, **args)
-        self.assertEqual(first["message"]["id"], second["message"]["id"])
-        self.assertTrue(second["duplicate"])
-        self.assertEqual(first["message"]["meta"]["stream_id"], "codex-gen-41")
-        self.assertEqual(first["message"]["meta"]["finish_reason"], "interrupted")
+        before = self.path.read_bytes()
+        for _ in range(2):
+            with self.assertRaisesRegex(CodexWebCompletionError, "blocked_by_upstream_capability"):
+                complete_codex_web_generation(self.path, **args)
+        self.assertEqual(self.path.read_bytes(), before)
