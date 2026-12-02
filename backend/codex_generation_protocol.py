@@ -19,7 +19,7 @@ import asyncio
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,6 +79,10 @@ class CodexGenerationError(RuntimeError):
 
     def __repr__(self) -> str:
         return f"<CodexGenerationError category={self.category!r}>"
+
+
+class CodexThreadStartNotSent(CodexGenerationError):
+    """The local preparation failed before entering the thread/start transport."""
 
 
 class CodexRpcTransport(Protocol):
@@ -453,13 +457,17 @@ class CodexGenerationProtocol:
         attempt_id: str,
         persona: str,
         selection: ModelSelection | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> ThreadStartResult:
-        if not isinstance(persona, str) or not persona.strip() or len(persona) > 131_072:
-            raise CodexGenerationError("codex_generation_persona_invalid")
-        selection = await self.qualify() if selection is None else await self.qualify(
-            selection.model, selection.reasoning_effort
-        )
-        cwd = deterministic_workspace(self.config.workspace_root, api_session, attempt_id)
+        try:
+            if not isinstance(persona, str) or not persona.strip() or len(persona) > 131_072:
+                raise CodexGenerationError("codex_generation_persona_invalid")
+            selection = await self.qualify() if selection is None else await self.qualify(
+                selection.model, selection.reasoning_effort
+            )
+            cwd = deterministic_workspace(self.config.workspace_root, api_session, attempt_id)
+        except CodexGenerationError as exc:
+            raise CodexThreadStartNotSent(exc.category) from None
         params: dict[str, object] = {
             "model": selection.model,
             "cwd": str(cwd),
@@ -469,10 +477,14 @@ class CodexGenerationProtocol:
         }
         if selection.reasoning_effort is not None:
             params["config"] = {"model_reasoning_effort": selection.reasoning_effort}
-        raw = _mapping(
-            await self._request("thread/start", params),
-            "codex_generation_thread_start_failed",
-        )
+        if before_send is not None:
+            before_send()
+        try:
+            response = await self._request("thread/start", params)
+        except CodexThreadStartNotSent as exc:
+            # Only this facade's preflight can establish that the request was unsent.
+            raise CodexGenerationError(exc.category) from None
+        raw = _mapping(response, "codex_generation_thread_start_failed")
         thread = _mapping(raw.get("thread"), "codex_generation_thread_start_failed")
         thread_id = _safe_id(thread.get("id"), "codex_generation_thread_start_failed")
         if thread.get("ephemeral") is not False or thread.get("historyMode") != "paginated":

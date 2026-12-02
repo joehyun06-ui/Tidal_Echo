@@ -24,6 +24,7 @@ from .codex_generation_protocol import (
     CodexGenerationError,
     CodexGenerationProtocol,
     CodexProcessActivityGate,
+    CodexThreadStartNotSent,
     GenerationNotification,
     correlated_turn_from_page,
     deterministic_workspace,
@@ -303,42 +304,51 @@ class CodexGenerationWorker:
                 attempt_id=attempt_id,
                 persona=persona,
                 selection=ModelSelection(str(session["model"]), session.get("reasoning_effort")),
+                before_send=lambda: store.assert_job_claim(self.store_path, claim),
             )
-        except CodexGenerationError as exc:
+        except CodexThreadStartNotSent as exc:
             if exc.category in _FATAL_PRE_TURN_CATEGORIES:
                 store.mark_failed(self.store_path, claim=claim, job_id=job_id, category=exc.category)
             else:
-                store.abandon_thread_attempt_and_requeue(self.store_path, claim=claim, job_id=job_id)
+                store.abandon_thread_attempt_and_requeue(
+                    self.store_path, claim=claim, job_id=job_id, confirmed_not_sent=True,
+                )
             return False
-        if result.model != session.get("model"):
-            store.mark_failed(
-                self.store_path, claim=claim, job_id=job_id, category="codex_generation_model_contract_changed"
-            )
+        except CodexGenerationError:
+            self._mark_thread_start_uncertain(job_id, claim=claim)
             return False
         pinned_provider = session.get("model_provider")
         if (
-            pinned_provider not in (None, provider_binding.UNRESOLVED_MODEL_PROVIDER)
-            and result.model_provider != pinned_provider
+            result.model != session.get("model")
+            or result.reasoning_effort != session.get("reasoning_effort")
+            or (pinned_provider not in (None, provider_binding.UNRESOLVED_MODEL_PROVIDER)
+                and result.model_provider != pinned_provider)
         ):
-            store.mark_failed(
-                self.store_path, claim=claim, job_id=job_id, category="codex_generation_provider_contract_changed"
-            )
+            self._mark_thread_start_uncertain(job_id, claim=claim)
             return False
-        if result.reasoning_effort != session.get("reasoning_effort"):
-            store.mark_failed(
-                self.store_path, claim=claim, job_id=job_id, category="codex_generation_effort_contract_changed"
+        try:
+            provider_binding.bind_first_thread_and_provider(
+                self.store_path,
+                claim=claim,
+                job_id=job_id,
+                thread_attempt_id=attempt_id,
+                thread_id=result.thread_id,
+                cwd=str(result.cwd),
+                model_provider=result.model_provider,
             )
+        except store.JobLeaseLost:
+            raise
+        except (store.CodexGenerationStoreError, OSError, sqlite3.Error):
+            # COMMIT itself can be uncertain to this worker. Recovery reads the
+            # durable marker or existing binding after expiry.
+            _LOG.warning("codex_thread_binding_unconfirmed")
             return False
-        provider_binding.bind_first_thread_and_provider(
-            self.store_path,
-            claim=claim,
-            job_id=job_id,
-            thread_attempt_id=attempt_id,
-            thread_id=result.thread_id,
-            cwd=str(result.cwd),
-            model_provider=result.model_provider,
-        )
         return True
+
+    def _mark_thread_start_uncertain(self, job_id: int, *, claim: store.JobClaim) -> None:
+        store.mark_dispatch_uncertain(
+            self.store_path, job_id=job_id, claim=claim, category=store.THREAD_START_UNCERTAIN,
+        )
 
     async def _dispatch_turn(
         self,
@@ -393,7 +403,7 @@ class CodexGenerationWorker:
         job_id = int(job["id"])
         status = str(job["status"])
         if status == "thread_dispatching" and not job.get("thread_id"):
-            store.abandon_thread_attempt_and_requeue(self.store_path, claim=claim, job_id=job_id)
+            self._mark_thread_start_uncertain(job_id, claim=claim)
             return
         session = store.get_session(self.store_path, str(job["api_session"]))
         if session is None or not session.get("thread_id"):

@@ -164,14 +164,16 @@ class CodexGenerationStoreTest(unittest.TestCase):
         self.assertEqual(session["thread_attempt_id"], "attempt-1")
         self.assertEqual(session["cwd"], cwd)
 
-    def test_empty_thread_attempt_can_be_abandoned_without_touching_session(self):
+    def test_confirmed_unsent_thread_attempt_can_be_abandoned_without_touching_session(self):
         self.pin()
         job = store.claim_next_job(self.path) if self.enqueue() else None
         cwd = str(Path(self.temp.name) / "workspace" / "attempt-1")
         store.begin_thread_dispatch(
             self.path, job_id=job["id"], thread_attempt_id="attempt-1", cwd=cwd
         )
-        requeued = store.abandon_thread_attempt_and_requeue(self.path, job_id=job["id"])
+        requeued = store.abandon_thread_attempt_and_requeue(
+            self.path, job_id=job["id"], confirmed_not_sent=True,
+        )
         self.assertEqual(requeued["status"], "queued")
         self.assertIsNone(requeued["thread_attempt_id"])
         self.assertIsNone(store.get_session(self.path, "api-canary")["thread_id"])

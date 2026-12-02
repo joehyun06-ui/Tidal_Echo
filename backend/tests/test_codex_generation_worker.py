@@ -38,7 +38,9 @@ class FakeProtocol:
             }]
         }
 
-    async def start_thread(self, *, api_session, attempt_id, persona, selection=None):
+    async def start_thread(self, *, api_session, attempt_id, persona, selection=None, before_send=None):
+        if before_send is not None:
+            before_send()
         self.calls.append(("thread/start", api_session, attempt_id, persona))
         self.selected = selection
         if self.start_thread_error:
@@ -218,12 +220,14 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["error_category"], "codex_generation_input_contract_changed")
         self.assertEqual(self.protocol.calls, [])
 
-    async def test_transient_thread_start_failure_abandons_empty_attempt_and_requeues(self):
+    async def test_thread_start_transport_failure_preserves_ambiguous_attempt(self):
         self.protocol.start_thread_error = CodexGenerationError("codex_generation_unavailable")
         worker = self.worker()
         await worker.run_once()
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual(job["status"], "queued")
+        self.assertEqual(job["status"], "dispatch_uncertain")
+        self.assertEqual(job["error_category"], store.THREAD_START_UNCERTAIN)
+        self.assertIsNotNone(job["thread_attempt_id"])
         self.assertIsNone(job["thread_id"])
         self.assertIsNone(store.get_session(self.store_path, "api-canary")["thread_id"])
 
