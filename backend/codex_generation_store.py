@@ -21,6 +21,7 @@ SCHEMA_VERSION = 1
 DEFAULT_LEASE_SECONDS = 180
 MAX_LEASE_SECONDS = 900
 MAX_ERROR_CATEGORY = 96
+THREAD_START_UNCERTAIN = "codex_thread_start_uncertain"
 
 JOB_STATUSES = frozenset({
     "queued",
@@ -765,9 +766,10 @@ def claim_recovery_job(
         row = conn.execute(
             f"""SELECT * FROM codex_generation_jobs
                 WHERE status IN ({placeholders}) AND
+                  error_category IS NOT ? AND
                   (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))
                 ORDER BY id LIMIT 1""",
-            (*statuses, stamp),
+            (*statuses, THREAD_START_UNCERTAIN, stamp),
         ).fetchone()
         if row is None:
             conn.execute("COMMIT")
@@ -776,8 +778,9 @@ def claim_recovery_job(
             f"""UPDATE codex_generation_jobs
                 SET lease_until=?,recovery_count=recovery_count+1,updated_at=?
                 WHERE id=? AND status IN ({placeholders})
+                  AND error_category IS NOT ?
                   AND (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))""",
-            (lease_until, stamp, row["id"], *statuses, stamp),
+            (lease_until, stamp, row["id"], *statuses, THREAD_START_UNCERTAIN, stamp),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -820,16 +823,19 @@ def begin_thread_dispatch(
 
 def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: int,
     claim: JobClaim | None = None,
+    confirmed_not_sent: bool = False,
 ) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_job_claim(conn, job_id, claim)
+        if confirmed_not_sent is not True:
+            raise CodexGenerationStoreError("codex_generation_thread_send_unproven")
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status='queued',lease_until=NULL,thread_attempt_id=NULL,cwd=NULL,
                    thread_id=NULL,turn_id=NULL,error_category=NULL,updated_at=?
-               WHERE id=? AND status IN ('thread_dispatching','dispatch_uncertain')
+               WHERE id=? AND status='thread_dispatching'
                  AND thread_id IS NULL AND turn_id IS NULL""",
             (stamp, job_id),
         )

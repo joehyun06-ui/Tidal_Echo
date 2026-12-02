@@ -32,7 +32,9 @@ class FakeProtocol:
         self.calls = []
         self.resume_pages = []
 
-    async def start_thread(self, *, api_session, attempt_id, persona, selection=None):
+    async def start_thread(self, *, api_session, attempt_id, persona, selection=None, before_send=None):
+        if before_send is not None:
+            before_send()
         self.calls.append(("thread/start", api_session, attempt_id, persona))
         return ThreadStartResult(
             thread_id="thr-1",
