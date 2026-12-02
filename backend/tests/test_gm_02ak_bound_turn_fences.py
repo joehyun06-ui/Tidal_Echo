@@ -73,16 +73,15 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
         return event
 
     def worker(self, protocol=None):
-        async def deliver(job, answer, usage, session, *, claim):
+        async def deliver(job, answer, usage):
             self.delivery.append(answer)
 
         worker = ReliableCodexGenerationWorker(
             store_path=self.native, protocol=protocol, activity_gate=CodexProcessActivityGate(),
             canonical_message_loader=lambda job: self.fail("AK must not enter dispatch"),
-            persona_loader=lambda: PERSONA, completion_callback=None, event_inbox=self.inbox,
+            persona_loader=lambda: PERSONA, completion_callback=deliver, event_inbox=self.inbox,
             turn_timeout_seconds=0.5,
         )
-        worker._deliver_answer = deliver
         return worker
 
     async def asyncTearDown(self):
@@ -96,11 +95,15 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
         await self.emit(turn="wrong-turn", answer="different turn")
         await self.emit(thread="", answer="missing thread")
         await self.emit(answer="matches bound turn")
-        await self.worker()._await_or_recover_terminal(
-            self.fixture.id, TURN, self.session, PERSONA, claim=self.claimed.claim,
-        )
-        self.assertEqual(self.delivery, ["matches bound turn"])
-        self.assertEqual(self.fixture.job()["status"], "callback_pending")
+        worker = self.worker()
+        with patch.object(worker, "_observe_terminal", wraps=worker._observe_terminal) as observed:
+            await worker._await_or_recover_terminal(
+                self.fixture.id, TURN, self.session, PERSONA, claim=self.claimed.claim,
+            )
+        self.assertEqual(observed.call_count, 1)
+        self.assertEqual(observed.call_args.args[1].final_answer, "matches bound turn")
+        self.assertEqual(self.delivery, [])
+        self.assertEqual(self.fixture.job()["status"], "in_progress")
         with self.connect_upstream() as db:
             self.assertEqual(db.execute("SELECT count(*),sum(delivered) FROM observed").fetchone(), (5, 5))
 
@@ -149,8 +152,8 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
                 event = await self.emit(turn="wrong-turn" if change == "turn" else TURN)
                 before = self.fixture.job()
                 with self.assertRaises(store.JobLeaseLost):
-                    await self.worker()._handle_completed_notification(
-                        self.fixture.id, event, authoritative_session, None, claim=self.claimed.claim,
+                    self.worker()._observe_terminal(
+                        self.fixture.id, event, authoritative_session, claim=self.claimed.claim,
                     )
                 self.assertEqual(self.fixture.job(), before)
                 self.fixture.sql("UPDATE codex_sessions SET thread_id=? WHERE api_session=?", (THREAD, SID))
@@ -169,8 +172,8 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
         )
         event = await self.emit()
         with self.assertRaises(store.JobLeaseLost):
-            await self.worker()._handle_completed_notification(
-                self.fixture.id, event, self.session, None, claim=source.claim,
+            self.worker()._observe_terminal(
+                self.fixture.id, event, self.session, claim=source.claim,
             )
         self.assertEqual(self.fixture.job()["status"], "in_progress")
         self.assertEqual(store.get_job(self.native, second["id"])["status"], "queued")
@@ -185,8 +188,8 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(store.claim_recovery_job(self.native))
                 before = self.fixture.job()
                 with self.assertRaises(store.JobLeaseLost):
-                    await self.worker()._handle_completed_notification(
-                        self.fixture.id, event, self.session, None, claim=self.claimed.claim,
+                    self.worker()._observe_terminal(
+                        self.fixture.id, event, self.session, claim=self.claimed.claim,
                     )
                 self.assertEqual(self.fixture.job(), before)
         self.assertEqual(self.delivery, [])
@@ -216,7 +219,7 @@ class BoundTurnFences(unittest.IsolatedAsyncioTestCase):
             raise store.JobLeaseLost()
 
         async def recover(job, *, claim):
-            await worker._reconcile_and_maybe_deliver(job["id"], self.session, PERSONA, None, claim=claim)
+            await worker._observe_bound_turn_history(job["id"], self.session, PERSONA, claim=claim)
 
         before = self.fixture.job()
         with patch.object(worker, "_heartbeat", failed_renewal):

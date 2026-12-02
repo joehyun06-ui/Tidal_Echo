@@ -54,7 +54,7 @@ class CodexGenerationRecoveryRulesTest(unittest.TestCase):
             with self.assertRaisesRegex(store.CodexGenerationStoreError, "state_conflict"):
                 store.mark_completed(path, job_id=job["id"], assistant_message_id=99)
 
-    def test_failed_or_interrupted_reconcile_is_terminal_not_requeued(self):
+    def test_failed_or_interrupted_snapshot_is_held_without_requeue(self):
         for terminal in ("failed", "interrupted"):
             with self.subTest(terminal=terminal), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "codex-generation.db"
@@ -85,13 +85,16 @@ class CodexGenerationRecoveryRulesTest(unittest.TestCase):
                 store.begin_turn_dispatch(path, job_id=job["id"], claim=job.claim, basis=basis)
                 store.record_turn_started(path, job_id=job["id"], turn_id="turn-1", claim=job.claim, basis=basis)
                 store.mark_dispatch_uncertain(path, job_id=job["id"])
+                recovery = store.claim_recovery_job(path)
                 reconciled = store.record_reconciled_turn(
                     path,
                     job_id=job["id"],
                     turn_id="turn-1",
                     status=terminal,
+                    claim=recovery.claim, expected_session=session,
                 )
-                self.assertEqual(reconciled["status"], "failed")
+                self.assertEqual(reconciled["status"], "dispatch_uncertain")
+                self.assertEqual(reconciled["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
                 self.assertIsNone(store.claim_next_job(path))
 
 

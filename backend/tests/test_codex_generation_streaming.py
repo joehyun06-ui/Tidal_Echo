@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,8 +100,9 @@ class GenerationControlsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["generation"]["terminal"])
         await self.controls.stop("a", "codex-gen-1")
         self.protocol.interrupt.assert_awaited_once_with(thread_id="thr-1", turn_id="turn-1")
-        store.record_reconciled_turn(self.path, job_id=self.job["id"], turn_id="turn-1", status="interrupted")
-        self.assertEqual(self.controls.status("a")["generation"]["status"], "interrupted")
+        with self.assertRaisesRegex(store.CodexGenerationStoreError, store.BOUND_SNAPSHOT_UNVERIFIED):
+            store.record_reconciled_turn(self.path, job_id=self.job["id"], turn_id="turn-1", status="interrupted")
+        self.assertEqual(self.controls.status("a")["generation"]["status"], "stopping")
 
     async def test_cross_session_stop_and_unbound_turn_fail_closed(self):
         with self.assertRaisesRegex(GenerationControlError, "not_found"):
@@ -122,8 +124,11 @@ class GenerationControlsTest(unittest.IsolatedAsyncioTestCase):
     async def test_completion_wins_stop_race_and_old_stop_never_targets_next_job(self):
         self.running()
         async def finish(**_):
-            store.record_reconciled_turn(self.path, job_id=self.job["id"], turn_id="turn-1", status="completed")
-            store.mark_completed(self.path, job_id=self.job["id"], assistant_message_id=2)
+            with closing(store.connect(self.path)) as conn:
+                conn.execute(
+                    "UPDATE codex_generation_jobs SET status='completed',assistant_message_id=2,lease_until=NULL WHERE id=?",
+                    (self.job["id"],),
+                )
         self.protocol.interrupt.side_effect = finish
         result = await self.controls.stop("a", "codex-gen-1")
         self.assertEqual(result["generation"]["status"], "completed")
@@ -137,34 +142,32 @@ class InterruptedReplyTest(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = worker_fixture.ReliableGenerationWorkerTest.asyncSetUp
     worker = worker_fixture.ReliableGenerationWorkerTest.worker
 
-    async def test_interrupted_partial_uses_idempotent_delivery_and_retains_status(self):
+    async def test_interrupted_notification_text_does_not_deliver(self):
         event = enrich_generation_notification("turn/completed", {"threadId": "thr-1", "turn": {
             "id": "turn-1", "status": "interrupted", "items": [{"id": "a1", "type": "agentMessage", "text": "已经写到这里", "phase": "final_answer"}],
         }})
         await self.inbox.on_event(event)
         await self.worker().run_once()
-        self.assertEqual(self.callbacks[0][1], "已经写到这里")
+        self.assertEqual(self.callbacks, [])
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual(job["status"], "completed")
-        self.assertEqual(job["error_category"], "codex_turn_interrupted")
-        self.assertEqual(GenerationControls(self.store_path, self.protocol, ReplyProgress()).status("api-canary")["generation"]["status"], "interrupted")
+        self.assertEqual(job["status"], "in_progress")
+        self.assertIsNone(job["assistant_message_id"])
 
-    async def test_interrupted_callback_retry_recovers_original_turn_without_new_generation(self):
+    async def test_interrupted_history_holds_original_turn_without_callback_or_retry(self):
         turn = {"id": "turn-1", "status": "interrupted", "items": [
             {"type": "userMessage", "id": "u1", "clientId": "codex-client-1", "content": []},
             {"type": "agentMessage", "id": "a1", "text": "partial", "phase": "final_answer"},
         ]}
         await self.inbox.on_event(enrich_generation_notification("turn/completed", {"threadId": "thr-1", "turn": turn}))
         worker = self.worker()
-        callback = worker.completion_callback
-        worker.completion_callback = AsyncMock(side_effect=OSError("fixture callback unavailable"))
-        await worker.run_once()
-        self.assertEqual(store.get_job(self.store_path, self.job["id"])["status"], "callback_pending")
-        worker.completion_callback = callback
+        worker.completion_callback = AsyncMock(side_effect=AssertionError("unverified callback"))
         self.protocol.resume_pages = [{"data": [turn]}]
         await worker.run_once()
-        self.assertEqual(store.get_job(self.store_path, self.job["id"])["error_category"], "codex_turn_interrupted")
-        self.assertEqual(self.callbacks[0][1], "partial")
+        job = store.get_job(self.store_path, self.job["id"])
+        self.assertEqual((job["status"], job["turn_id"]), ("dispatch_uncertain", "turn-1"))
+        self.assertEqual(job["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
+        worker.completion_callback.assert_not_awaited()
+        self.assertFalse(await worker.run_once())
         self.assertEqual(sum(call[0] == "turn/start" for call in self.protocol.calls), 1)
 
 
