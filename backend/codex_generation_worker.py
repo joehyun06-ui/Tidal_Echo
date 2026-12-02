@@ -78,15 +78,21 @@ def _persona_digest(persona: str) -> str:
 class CodexGenerationEventInbox:
     """Small bounded per-turn event buffer safe when notifications beat the waiter."""
 
-    def __init__(self, *, max_turns: int = 32, max_events_per_turn: int = 16) -> None:
+    def __init__(self, *, max_turns: int = 32, max_events_per_turn: int = 16,
+                 current_epoch: Callable[[], int | None] | None = None) -> None:
         self._max_turns = max_turns
         self._max_events = max_events_per_turn
+        self._current_epoch = current_epoch
         self._queues: dict[str, asyncio.Queue[GenerationNotification]] = {}
         self._order: list[str] = []
         self._lock = asyncio.Lock()
 
+    def accepts(self, event: GenerationNotification) -> bool:
+        epoch = self._current_epoch() if self._current_epoch is not None else None
+        return bool(event.thread_id and event.turn_id) and (epoch is None or event.connection_epoch == epoch)
+
     async def on_event(self, event: GenerationNotification) -> None:
-        if not event.turn_id:
+        if not self.accepts(event):
             return
         async with self._lock:
             queue = self._queues.get(event.turn_id)
@@ -119,6 +125,7 @@ class CodexGenerationEventInbox:
                 self._queues[turn_id] = queue
                 self._order.append(turn_id)
         usage: Mapping[str, int] | None = None
+        usage_epoch: int | None = None
         remaining = timeout_seconds
         deadline = asyncio.get_running_loop().time() + timeout_seconds + (900 if paused else 0)
         async with asyncio.timeout_at(deadline):
@@ -135,8 +142,11 @@ class CodexGenerationEventInbox:
                     if remaining <= 0:
                         raise TimeoutError
                     continue
-                if thread_id is not None and event.thread_id != thread_id:
+                if not self.accepts(event) or (thread_id is not None and event.thread_id != thread_id):
                     continue
+                if event.connection_epoch != usage_epoch:
+                    usage = None
+                    usage_epoch = event.connection_epoch
                 if event.usage is not None:
                     usage = event.usage
                 if event.terminal:
@@ -441,7 +451,7 @@ class CodexGenerationWorker:
         claim: store.JobClaim,
     ) -> None:
         try:
-            _event, usage = await self.event_inbox.wait_terminal(
+            event, usage = await self.event_inbox.wait_terminal(
                 turn_id, timeout_seconds=self.turn_timeout_seconds, thread_id=str(session["thread_id"]),
             )
         except TimeoutError:
@@ -454,6 +464,9 @@ class CodexGenerationWorker:
             return
         finally:
             await self.event_inbox.discard(turn_id)
+        self._require_live_turn_worker()
+        if not self.event_inbox.accepts(event):
+            return
         await self._reconcile_and_maybe_deliver(job_id, session, persona, usage, claim=claim)
 
     async def _recover(self, job: Mapping[str, object], *, claim: store.JobClaim) -> None:
@@ -500,6 +513,7 @@ class CodexGenerationWorker:
         job = store.get_job(self.store_path, job_id)
         if job is None or not job["turn_id"]:
             return
+        self._require_live_turn_worker()
         store.assert_job_claim(self.store_path, claim)
         try:
             page = await self.protocol.resume_thread(
@@ -512,6 +526,7 @@ class CodexGenerationWorker:
             )
         except Exception:
             return
+        self._require_live_turn_worker()
         correlated = correlated_turn_from_page(page, str(job["client_message_id"]))
         if correlated is None or correlated.turn_id != job["turn_id"]:
             if job["status"] in {"turn_dispatching", "dispatch_uncertain"}:
@@ -528,6 +543,7 @@ class CodexGenerationWorker:
             job_id=job_id,
             turn_id=correlated.turn_id,
             status=correlated.status,
+            expected_session=session,
         )
         if updated["status"] == "failed":
             try:

@@ -37,7 +37,7 @@ class CodexGenerationRuntime:
         self.config = generation_config
         self.relay_db = Path(relay_db)
         self.persona_loader = persona_loader
-        self.event_inbox = CodexGenerationEventInbox()
+        self.event_inbox = CodexGenerationEventInbox(current_epoch=self._current_event_epoch)
         self.foundation = _foundation or SharedCodexProviderFoundation(
             compose_shared_transport_config(control_config, generation_config),
             generation_config.generation,
@@ -60,6 +60,10 @@ class CodexGenerationRuntime:
             event_inbox=self.event_inbox,
         )
         self._worker_task: asyncio.Task | None = None
+
+    def _current_event_epoch(self) -> int | None:
+        # Injected test foundations can operate without a subprocess transport.
+        return getattr(getattr(self.foundation, "runtime", None), "connection_epoch", None)
 
     @property
     def control(self):

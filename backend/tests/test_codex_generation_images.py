@@ -12,7 +12,6 @@ from backend import codex_generation_store as store
 from backend.codex_canary_ingress import CodexCanaryIngressError
 from backend.codex_canary_loop_integration import CodexCanaryLoopIntegration, CodexCanaryLoopIntegrationError
 from backend.codex_generation_images import ImageMessageInput, MAX_IMAGE_BYTES, load_image_web_message
-from backend.codex_generation_live_reliability import enrich_generation_notification
 from backend.codex_generation_protocol import CodexGenerationConfig, CodexGenerationProtocol, input_digest
 from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
 from backend.tests.test_codex_canary_loop_integration import FakeLegacy
@@ -48,11 +47,11 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
             async def request(self, method, params):
                 owner.calls.append((method, params))
                 turn_id = 'turn-' + str(len(owner.calls))
-                await owner.runtime.event_inbox.on_event(enrich_generation_notification('turn/completed', {
+                await owner.runtime.foundation._on_generation_notification('turn/completed', {
                     'threadId':'thr-1', 'turn':{'id':turn_id, 'status':'completed', 'items':[
                         {'type':'agentMessage', 'id':'reply', 'text':'fixture image received', 'phase':'final_answer'}
                     ]},
-                }))
+                })
                 return {'turn':{'id':turn_id, 'status':'inProgress'}}
         protocol = FakeProtocol(self.root / 'workspace')
         wire = CodexGenerationProtocol(CodexGenerationConfig(True, self.root / 'workspace'), Transport())
