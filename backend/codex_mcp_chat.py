@@ -64,6 +64,9 @@ class ToolAwareInbox:
         return await self.inbox.wait_terminal(turn_id, timeout_seconds=timeout_seconds, thread_id=thread_id,
                                               paused=lambda: bool(self.manager.running))
 
+    def accepts(self, event):
+        return self.inbox.accepts(event)
+
     async def discard(self, turn_id):
         await self.inbox.discard(turn_id)
 

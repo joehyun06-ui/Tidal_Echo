@@ -976,6 +976,7 @@ def record_reconciled_turn(
     status: str,
     deliver_partial: bool = False,
     claim: JobClaim | None = None,
+    expected_session: Mapping[str, object] | None = None,
 ) -> dict:
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
     if status not in {"inProgress", "completed", "failed", "interrupted"}:
@@ -990,6 +991,25 @@ def record_reconciled_turn(
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_job_claim(conn, job_id, claim)
+        if expected_session is not None:
+            job, session = _turn_rows(conn, job_id)
+            if (
+                claim is None
+                or session is None
+                or job["turn_id"] != turn_id
+                or session["status"] != "active"
+                or job["api_session"] != expected_session["api_session"]
+                or any(not job[key] or job[key] != session[key] or job[key] != expected_session[key]
+                       for key in _TURN_THREAD_BINDING)
+            ):
+                raise JobLeaseLost()
+            duplicate = conn.execute(
+                """SELECT 1 FROM codex_generation_jobs
+                   WHERE thread_id=? AND turn_id=? AND id<>? LIMIT 1""",
+                (job["thread_id"], turn_id, job_id),
+            ).fetchone()
+            if duplicate is not None:
+                raise JobLeaseLost()
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status=?,error_category=?,

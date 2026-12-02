@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import codex_generation_store as store
@@ -48,6 +48,7 @@ class RichGenerationNotification:
     usage: Mapping[str, int] | None = None
     turn_status: str | None = None
     final_answer: str | None = None
+    connection_epoch: int | None = None
 
 
 def enrich_generation_notification(
@@ -87,7 +88,8 @@ class ReliableSharedCodexProviderFoundation(SharedCodexProviderFoundation):
         event = enrich_generation_notification(method, params)
         if event is None or self._generation_event_handler is None:
             return
-        outcome = self._generation_event_handler(event)
+        epoch = getattr(self.runtime, "connection_epoch", None)
+        outcome = self._generation_event_handler(replace(event, connection_epoch=epoch))
         if inspect.isawaitable(outcome):
             task = asyncio.ensure_future(outcome)
             task.add_done_callback(self._consume_callback_result)
@@ -146,6 +148,9 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         *,
         claim: store.JobClaim,
     ) -> bool:
+        self._require_live_turn_worker()
+        if event.thread_id != session["thread_id"] or not self.event_inbox.accepts(event):
+            return False
         status = getattr(event, "turn_status", None)
         if event.method != "turn/completed" or status not in {
             "completed",
@@ -163,6 +168,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             job_id=job_id,
             turn_id=event.turn_id,
             status=str(status),
+            expected_session=session,
             deliver_partial=status == "interrupted" and bool(getattr(event, "final_answer", None)),
         )
         if updated["status"] == "failed":
@@ -190,6 +196,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             event, usage = await self.event_inbox.wait_terminal(
                 turn_id,
                 timeout_seconds=self.turn_timeout_seconds,
+                thread_id=str(session["thread_id"]),
             )
         except TimeoutError:
             store.assert_job_claim(self.store_path, claim)
@@ -204,6 +211,9 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             return
         finally:
             await self.event_inbox.discard(turn_id)
+        self._require_live_turn_worker()
+        if not self.event_inbox.accepts(event):
+            return
         if await self._handle_completed_notification(job_id, event, session, usage, claim=claim):
             return
         await self._reconcile_and_maybe_deliver(job_id, session, persona, usage, claim=claim)
@@ -221,6 +231,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
             job = store.get_job(self.store_path, job_id)
             if job is None or not job["turn_id"]:
                 return
+            self._require_live_turn_worker()
             store.assert_job_claim(self.store_path, claim)
             try:
                 page = await self.protocol.resume_thread(
@@ -233,6 +244,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 )
             except Exception:
                 return
+            self._require_live_turn_worker()
             correlated = correlated_turn_from_page(page, str(job["client_message_id"]))
             if correlated is None or correlated.turn_id != job["turn_id"]:
                 if attempt + 1 < _RECONCILE_ATTEMPTS:
@@ -257,6 +269,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
                 job_id=job_id,
                 turn_id=correlated.turn_id,
                 status=correlated.status,
+                expected_session=session,
                 deliver_partial=correlated.status == "interrupted" and bool(correlated.final_answer),
             )
             if updated["status"] == "failed":

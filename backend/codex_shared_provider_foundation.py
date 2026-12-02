@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 
 from .codex_account_control_facade import (
     P1_ACCOUNT_NOTIFICATIONS,
@@ -78,7 +79,8 @@ class SharedCodexProviderFoundation:
         event = project_notification(method, params)
         if event is None or self._generation_event_handler is None:
             return
-        outcome = self._generation_event_handler(event)
+        epoch = getattr(self.runtime, "connection_epoch", None)
+        outcome = self._generation_event_handler(replace(event, connection_epoch=epoch))
         if inspect.isawaitable(outcome):
             task = asyncio.ensure_future(outcome)
             task.add_done_callback(self._consume_callback_result)

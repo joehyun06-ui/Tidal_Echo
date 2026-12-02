@@ -433,12 +433,15 @@ class CodexSharedAppServerRuntime:
             future.set_result(message["result"])
 
     async def _dispatch_notification(self, method: str, params: Mapping[str, object]) -> None:
+        owner, epoch = self._process, self._connection_epoch
         handlers: list[NotificationHandler] = []
         for scope in tuple(self._scopes):
             if scope._closed or method not in scope._notifications or scope._handler is None:
                 continue
             handlers.append(scope._handler)
         for handler in handlers:
+            if owner is not self._process or epoch != self._connection_epoch:
+                return
             try:
                 outcome = handler(method, params)
                 if inspect.isawaitable(outcome):

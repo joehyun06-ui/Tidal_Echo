@@ -167,6 +167,7 @@ class GenerationNotification:
     will_retry: bool | None = None
     error_info: str | None = None
     usage: Mapping[str, int] | None = None
+    connection_epoch: int | None = None
 
 
 class CodexProcessActivityGate:

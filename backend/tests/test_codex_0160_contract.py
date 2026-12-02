@@ -38,6 +38,25 @@ class Codex0160ContractTests(unittest.IsolatedAsyncioTestCase):
     def schema(self, name):
         return json.loads((self.schema_dir / "v2" / (name + ".json")).read_text())
 
+    def test_bound_turn_notifications_do_not_supply_a_replay_contract(self):
+        expected = {
+            "TurnStartedNotification": {"threadId", "turn"},
+            "TurnCompletedNotification": {"threadId", "turn"},
+            "AgentMessageDeltaNotification": {"delta", "itemId", "threadId", "turnId"},
+            "ItemStartedNotification": {"item", "startedAtMs", "threadId", "turnId"},
+            "ItemCompletedNotification": {"item", "completedAtMs", "threadId", "turnId"},
+        }
+        for notification, names in expected.items():
+            with self.subTest(notification=notification):
+                self.assertEqual(set(self.schema(notification)["properties"]), names)
+        envelope = json.loads((self.schema_dir / "ServerNotification.json").read_text())
+        self.assertEqual(set(envelope["properties"]), {"emittedAtMs"})
+        resume = self.schema("ThreadResumeParams")["properties"]
+        self.assertIn("thread/turns/list", resume["initialTurnsPage"]["description"])
+        self.assertNotIn("cursor", resume)
+        turns = self.schema("ThreadTurnsListParams")["properties"]
+        self.assertIn("last turn", turns["cursor"]["description"])
+
     def ledger_fixture(self):
         from backend.tests import test_usage_ledger_codex as fixtures
         # A plain TestCase holds only synchronous fixture cleanups, not an
