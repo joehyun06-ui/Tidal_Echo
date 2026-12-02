@@ -208,7 +208,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await inbox.on_event(GenerationNotification('turn/completed', 'thread', 'turn', True))
         event, _ = await task; self.assertTrue(event.terminal)
 
-    async def test_approved_native_tool_then_final_reply_completes_same_generation(self):
+    async def test_approved_native_tool_then_terminal_notification_keeps_same_unverified_turn(self):
         from unittest.mock import AsyncMock
         from backend.codex_generation_live_reliability import RichGenerationNotification
         inbox = CodexGenerationEventInbox(); received = []
@@ -229,8 +229,9 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await inbox.on_event(RichGenerationNotification('turn/completed', 'thread', 'turn', True,
                                                        turn_status='completed', final_answer='合成工具已完成'))
         await reply
-        self.assertEqual(received, [('codex-gen-42', '合成工具已完成')])
-        self.assertEqual(jobs.get_job(self.gen, self.job['id'])['status'], 'completed')
+        self.assertEqual(received, [])
+        job = jobs.get_job(self.gen, self.job['id'])
+        self.assertEqual((job['status'], job['turn_id']), ('in_progress', 'turn'))
         self.assertEqual(len(self.calls), 1)
 
     async def test_native_history_is_removed_when_conversation_deleted(self):

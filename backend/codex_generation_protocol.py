@@ -323,7 +323,7 @@ def final_answer_from_turn(turn: Mapping[str, object]) -> str | None:
         if not isinstance(text, str) or not text or len(text) > MAX_ASSISTANT_TEXT_CHARS:
             continue
         phase = item.get("phase")
-        if phase in {"final_answer", "finalAnswer"}:
+        if phase in ("final_answer", "finalAnswer"):
             final = text
         elif phase is None:
             fallback = text
@@ -355,7 +355,7 @@ def correlated_turn_from_page(page: object, client_message_id: str) -> Correlate
             continue
         turn_id = _safe_id(raw_turn.get("id"), "codex_generation_recovery_invalid")
         status = raw_turn.get("status")
-        if status not in {"inProgress", "completed", "failed", "interrupted"}:
+        if status not in ("inProgress", "completed", "failed", "interrupted"):
             raise CodexGenerationError("codex_generation_recovery_invalid")
         return CorrelatedTurn(turn_id, str(status), final_answer_from_turn(raw_turn))
     return None

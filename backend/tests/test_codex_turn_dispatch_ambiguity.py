@@ -294,7 +294,7 @@ class TurnDispatchAmbiguityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await f.worker().run_once())
                 await self.assert_quarantined(f, calls, creates)
 
-    async def test_hard_exit_after_bind_reconciles_the_same_turn_only(self):
+    async def test_hard_exit_after_bind_holds_the_same_turn_only(self):
         f = self.fixture()
         await self.subprocess(f, "after_bind")
         self.assert_evidence(f, "in_progress", 1, 1, turn=TURN)
@@ -303,8 +303,9 @@ class TurnDispatchAmbiguityTest(unittest.IsolatedAsyncioTestCase):
         f.expire()
         worker = f.worker()
         self.assertTrue(await worker.run_once())
-        self.assertEqual(worker.callbacks, [(TURN, "fixture answer")])
-        self.assert_evidence(f, "completed", 1, 1, events=1, completed=1, turn=TURN, resumes=1)
+        self.assertEqual(worker.callbacks, [])
+        self.assertEqual(f.job()["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
+        self.assert_evidence(f, "dispatch_uncertain", 1, 1, events=1, completed=1, turn=TURN, resumes=1)
         self.assertFalse(await f.worker().run_once())
 
     async def test_proven_preflight_failure_has_no_send(self):

@@ -107,7 +107,7 @@ class ReliableGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
             turn_timeout_seconds=1,
         )
 
-    async def test_completed_notification_delivers_without_history_round_trip(self):
+    async def test_completed_notification_without_matching_history_does_not_deliver(self):
         await self.inbox.on_event(RichGenerationNotification(
             method="turn/completed",
             thread_id="thr-1",
@@ -119,14 +119,13 @@ class ReliableGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         ))
         await self.worker().run_once()
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual((job["status"], job["assistant_message_id"]), ("completed", 77))
-        self.assertEqual(self.callbacks[0][1], "answer")
-        self.assertEqual(self.callbacks[0][2], {"output_tokens": 2})
+        self.assertEqual((job["status"], job["assistant_message_id"]), ("in_progress", None))
+        self.assertEqual(self.callbacks, [])
         methods = [call[0] for call in self.protocol.calls]
         self.assertEqual(methods[:2], ["thread/start", "turn/start"])
-        self.assertNotIn("thread/resume", methods)
+        self.assertEqual(methods.count("thread/resume"), 1)
 
-    async def test_missing_notification_text_gets_bounded_projection_grace(self):
+    async def test_later_projection_cannot_supply_terminal_authority(self):
         await self.inbox.on_event(RichGenerationNotification(
             method="turn/completed",
             thread_id="thr-1",
@@ -170,14 +169,15 @@ class ReliableGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.protocol.resume_pages = [no_answer, with_answer]
         await self.worker().run_once()
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual(job["status"], "completed")
-        self.assertEqual(self.callbacks[0][1], "late answer")
+        self.assertEqual(job["status"], "dispatch_uncertain")
+        self.assertEqual(job["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
+        self.assertEqual(self.callbacks, [])
         self.assertEqual(
             [call[0] for call in self.protocol.calls].count("thread/resume"),
-            2,
+            1,
         )
 
-    async def test_persistently_empty_completed_turn_fails_without_new_turn(self):
+    async def test_empty_completed_turn_is_held_without_new_turn(self):
         await self.inbox.on_event(RichGenerationNotification(
             method="turn/completed",
             thread_id="thr-1",
@@ -201,8 +201,8 @@ class ReliableGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.protocol.resume_pages = [page, page, page]
         await self.worker().run_once()
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual(job["status"], "failed")
-        self.assertEqual(job["error_category"], "codex_generation_empty_response")
+        self.assertEqual(job["status"], "dispatch_uncertain")
+        self.assertEqual(job["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
         self.assertEqual(self.callbacks, [])
         self.assertEqual(
             [call[0] for call in self.protocol.calls].count("turn/start"),

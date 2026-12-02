@@ -229,22 +229,23 @@ class ClaimStoreTests(unittest.TestCase):
                 self.assertEqual(store.get_job(self.path, old["id"]), before)
                 self.assertEqual(store.get_session_readonly(self.path, sid), session)
 
-    def test_reconciliation_keeps_live_lease_through_wait_and_callback(self):
+    def test_reconciliation_keeps_live_lease_and_rejects_status_only_terminal(self):
         enqueue(self.path)
         job = store.claim_next_job(self.path)
         sql(self.path, "UPDATE codex_generation_jobs SET status='in_progress',turn_id='t1',"
             "thread_attempt_id='a',thread_id='t',cwd='/workspace' WHERE id=?", (job["id"],))
-        for status, expected in (("inProgress", "in_progress"), ("completed", "callback_pending")):
-            updated = store.record_reconciled_turn(
-                self.path, job_id=job["id"], turn_id="t1", status=status, claim=job.claim,
-            )
-            self.assertEqual(updated["status"], expected)
-            self.assertEqual(updated["lease_until"], job["lease_until"])
-            self.assertIsNone(store.claim_recovery_job(self.path))
-        done = store.record_reconciled_turn(
-            self.path, job_id=job["id"], turn_id="t1", status="failed", claim=job.claim,
+        updated = store.record_reconciled_turn(
+            self.path, job_id=job["id"], turn_id="t1", status="inProgress", claim=job.claim,
         )
-        self.assertEqual((done["status"], done["lease_until"]), ("failed", None))
+        self.assertEqual(updated["status"], "in_progress")
+        self.assertEqual(updated["lease_until"], job["lease_until"])
+        for status in ("completed", "failed"):
+            with self.assertRaisesRegex(store.CodexGenerationStoreError, store.BOUND_SNAPSHOT_UNVERIFIED):
+                store.record_reconciled_turn(
+                    self.path, job_id=job["id"], turn_id="t1", status=status, claim=job.claim,
+                )
+        self.assertEqual(store.get_job(self.path, job["id"]), updated)
+        self.assertIsNone(store.claim_recovery_job(self.path))
 
     def test_uncertain_handoff_revokes_original_writer_and_can_recover_immediately(self):
         enqueue(self.path)
@@ -488,7 +489,10 @@ class ClaimWriterAuditTests(unittest.TestCase):
                             and keyword.value.id == "claim" for keyword in node.keywords),
                         (file, node.lineno, node.func.attr),
                     )
-        production = writers - {"bind_session_thread", "mark_callback_pending", "requeue_after_verified_turn_absent"}
+        production = writers - {
+            "bind_session_thread", "mark_callback_pending", "requeue_after_verified_turn_absent",
+            "mark_completed", "release_callback_lease",
+        }
         self.assertEqual(seen, production)
 
 

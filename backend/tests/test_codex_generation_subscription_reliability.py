@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import tempfile
 import unittest
@@ -128,19 +129,13 @@ class SubscriptionReliabilityTest(unittest.IsolatedAsyncioTestCase):
         store.record_turn_started(
             self.store_path, job_id=seed["id"], turn_id="turn-1", claim=claimed.claim, basis=basis,
         )
-        store.record_reconciled_turn(
-            self.store_path,
-            job_id=seed["id"],
-            turn_id="turn-1",
-            status="completed",
-        )
-        store.mark_completed(
-            self.store_path,
-            job_id=seed["id"],
-            assistant_message_id=77,
-        )
+        with closing(store.connect(self.store_path)) as conn:
+            conn.execute(
+                "UPDATE codex_generation_jobs SET status='completed',assistant_message_id=77,lease_until=NULL WHERE id=?",
+                (seed["id"],),
+            )
 
-    async def test_reused_thread_resumes_before_turn_and_completes_without_recovery(self):
+    async def test_reused_thread_resumes_before_turn_and_notification_stays_advisory(self):
         self.bind_completed_first_turn()
         second = store.enqueue_job(
             self.store_path,
@@ -163,15 +158,15 @@ class SubscriptionReliabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.worker().run_once())
 
         job = store.get_job(self.store_path, second["id"])
-        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["status"], "in_progress")
         self.assertEqual(job["attempt_count"], 1)
         self.assertEqual(job["recovery_count"], 0)
-        self.assertEqual(job["assistant_message_id"], 88)
-        self.assertEqual(self.callbacks[0][1], "second answer")
+        self.assertIsNone(job["assistant_message_id"])
+        self.assertEqual(self.callbacks, [])
         methods = [call[0] for call in self.protocol.calls]
         self.assertEqual(methods[:2], ["thread/resume", "turn/start"])
         self.assertNotIn("thread/start", methods)
-        self.assertIn("thread/unsubscribe", methods)
+        self.assertNotIn("thread/unsubscribe", methods)
 
     async def test_rejoin_failure_happens_before_turn_start(self):
         self.bind_completed_first_turn()

@@ -1,4 +1,5 @@
 """Validate emitted wire requests against schemas from the installed real CLI."""
+import asyncio
 import importlib.metadata
 import json
 import os
@@ -56,6 +57,108 @@ class Codex0160ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cursor", resume)
         turns = self.schema("ThreadTurnsListParams")["properties"]
         self.assertIn("last turn", turns["cursor"]["description"])
+
+    async def test_persisted_terminal_can_hide_a_missing_final_item_across_restart(self):
+        thread_id = "019221a1-c00d-7444-a587-f8b1764483e6"
+        turn_id = "019221a1-c00d-7444-a587-f8b1764483e7"
+        stamp = "2026-10-01T00:00:00.000Z"
+        binary = str(bundled_codex_path())
+
+        async def read_history(root, env):
+            server = await asyncio.create_subprocess_exec(
+                binary, "app-server", "--listen", "stdio://", cwd=root, env=env,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            request_id = 0
+
+            async def rpc(method, params):
+                nonlocal request_id
+                request_id += 1
+                server.stdin.write((json.dumps({"id": request_id, "method": method, "params": params}) + "\n").encode())
+                await server.stdin.drain()
+                while line := await asyncio.wait_for(server.stdout.readline(), 10):
+                    message = json.loads(line)
+                    if message.get("id") == request_id:
+                        self.assertIn("result", message)
+                        return message["result"]
+                self.fail("App Server closed before its response")
+
+            try:
+                await rpc("initialize", {
+                    "clientInfo": {"name": "offline-snapshot-test", "version": "1"},
+                    "capabilities": {"experimentalApi": True},
+                })
+                server.stdin.write(b'{"method":"initialized","params":{}}\n')
+                scope = {"threadId": thread_id}
+                read = await rpc("thread/read", {**scope, "includeTurns": True})
+                turns = await rpc("thread/turns/list", {**scope, "itemsView": "full"})
+                items = await rpc("thread/items/list", {**scope, "turnId": turn_id})
+                timeline = await rpc("thread/timeline/list", scope)
+                repeated = await rpc("thread/timeline/list", scope)
+                self.assertEqual(timeline, repeated)
+                return read, turns, items, timeline
+            finally:
+                server.stdin.close()
+                try:
+                    await asyncio.wait_for(server.wait(), 5)
+                except TimeoutError:
+                    server.kill()
+                    await server.wait()
+
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                home = root / "codex"
+                rollout = home / "sessions/2026/10/01" / f"rollout-2026-10-01T00-00-00-{thread_id}.jsonl"
+                rollout.parent.mkdir(parents=True)
+                env = {
+                    "PATH": os.defpath, "HOME": directory, "CODEX_HOME": str(home), "RUST_LOG": "off",
+                    "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+                    "ALL_PROXY": "http://127.0.0.1:1",
+                }
+                meta = {
+                    "id": thread_id, "timestamp": stamp, "cwd": directory, "originator": "codex",
+                    "cli_version": "0.160.0", "source": "cli", "model_provider": "openai",
+                }
+                started = {"type": "task_started", "turn_id": turn_id, "started_at": 1}
+                user = {"type": "user_message", "kind": "plain", "message": "fixture", "client_id": "client-1"}
+                earlier = {"type": "agent_message", "phase": "final_answer", "message": "earlier final item"}
+                final = {**earlier, "message": "actual final item"}
+                completed = {
+                    "type": "task_complete", "turn_id": turn_id, "completed_at": 2,
+                    "last_agent_message": final["message"],
+                }
+                lines = [json.dumps({"type": "session_meta", "timestamp": stamp, "payload": meta})]
+                for event in (started, user, earlier, final, completed):
+                    lines.append("{malformed" if missing and event is final else json.dumps({
+                        "type": "event_msg", "timestamp": stamp, "payload": event,
+                    }))
+                rollout.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                migration = await asyncio.to_thread(
+                    subprocess.run, [binary, "migrate-rollouts", "--apply", "--json", "--thread", thread_id],
+                    cwd=root, env=env, capture_output=True, timeout=20,
+                )
+                self.assertEqual(migration.returncode, 0, migration.stderr.decode())
+                self.assertEqual(json.loads(migration.stdout)["outcomes"][0]["status"], "migrated")
+
+                read, turns, items, timeline = await read_history(root, env)
+                restarted = await read_history(root, env)
+                self.assertEqual((turns, items, timeline), restarted[1:])
+                self.assertEqual(read["thread"]["id"], thread_id)
+                self.assertEqual(read["thread"]["historyMode"], "paginated")
+                for projected in (read["thread"]["turns"][0], turns["data"][0]):
+                    self.assertEqual((projected["id"], projected["status"], projected["itemsView"]),
+                                     (turn_id, "completed", "full"))
+                self.assertIsNone(turns["nextCursor"])
+                self.assertIsNone(items["nextCursor"])
+                self.assertIsNone(timeline["nextCursor"])
+                last_item = earlier if missing else final
+                self.assertEqual(turns["data"][0]["items"][-1]["text"], last_item["message"])
+                self.assertEqual(items["data"][-1]["item"]["text"], last_item["message"])
+                self.assertTrue(all(entry["turnId"] == turn_id for entry in timeline["data"]))
+                self.assertEqual(timeline["data"][-2]["item"]["text"], last_item["message"])
+                self.assertEqual(timeline["data"][-1]["status"], "completed")
 
     def ledger_fixture(self):
         from backend.tests import test_usage_ledger_codex as fixtures

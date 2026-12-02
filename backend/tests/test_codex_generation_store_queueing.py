@@ -72,8 +72,11 @@ class CodexGenerationQueueingTest(unittest.TestCase):
         store.record_turn_started(
             self.path, job_id=first["id"], turn_id="turn-1", claim=first.claim, basis=basis,
         )
-        store.mark_callback_pending(self.path, job_id=first["id"], turn_id="turn-1")
-        store.mark_completed(self.path, job_id=first["id"], assistant_message_id=99)
+        with closing(store.connect(self.path)) as conn:
+            conn.execute(
+                "UPDATE codex_generation_jobs SET status='completed',assistant_message_id=99,lease_until=NULL WHERE id=?",
+                (first["id"],),
+            )
 
         second = self.enqueue(2)
         self.assertEqual(second["thread_attempt_id"], "attempt-1")

@@ -245,7 +245,7 @@ class CodexGenerationStoreTest(unittest.TestCase):
         self.assertEqual(store.get_job(self.path, job["id"]), parked)
         self.assertIsNone(store.claim_next_job(self.path))
 
-    def test_reconciled_completed_turn_moves_to_callback_pending(self):
+    def test_observed_completed_turn_is_held_under_current_binding(self):
         self.pin()
         job = self.enqueue()
         job = store.claim_next_job(self.path)
@@ -264,12 +264,14 @@ class CodexGenerationStoreTest(unittest.TestCase):
         basis = store.TurnDispatchBasis.freeze(job, session, input_digest=job["input_digest"])
         store.begin_turn_dispatch(self.path, job_id=job["id"], claim=job.claim, basis=basis)
         store.record_turn_started(self.path, job_id=job["id"], turn_id="turn-1", claim=job.claim, basis=basis)
-        store.mark_dispatch_uncertain(self.path, job_id=job["id"])
-        job = store.record_reconciled_turn(
-            self.path, job_id=job["id"], turn_id="turn-1", status="completed"
+        held = store.record_reconciled_turn(
+            self.path, job_id=job["id"], turn_id="turn-1", status="completed",
+            claim=job.claim, expected_session=session,
         )
-        self.assertEqual(job["status"], "callback_pending")
-        self.assertEqual(job["turn_id"], "turn-1")
+        self.assertEqual(held["status"], "dispatch_uncertain")
+        self.assertEqual(held["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
+        self.assertEqual(held["turn_id"], "turn-1")
+        self.assertIsNone(store.claim_recovery_job(self.path))
 
     def test_completion_is_idempotent_for_same_relay_message_only(self):
         self.pin()

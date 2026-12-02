@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -72,16 +73,30 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
             ack = await self.integration.handle_ingest({'id':mid, 'text':text, 'session_id':'api-canary'})
             duplicate = await self.integration.handle_ingest({'id':mid, 'text':text, 'session_id':'api-canary'})
             self.assertEqual(ack['generation_id'], duplicate['generation_id'])
+            history = {"data": [{
+                "id": f"turn-{mid}", "status": "completed",
+                "items": [{"type": "userMessage", "clientId": f"codex-client-{mid}"}],
+            }]}
+            self.runtime.worker.protocol.resume_pages = ([{"data": []}] if mid == 2 else []) + [history]
             self.assertTrue(await self.runtime.worker.run_once())
             items = self.calls[-1][1]['input']
             self.assertEqual(items[-1], {'type':'localImage', 'path':str(self.path)})
             self.assertEqual(len(items), 2 if text else 1)
             if text: self.assertEqual(items[0], {'type':'text', 'text':text})
             self.assertEqual(self.calls[-1][1]['clientUserMessageId'], f'codex-client-{mid}')
-            self.assertEqual(store.get_job(self.config.store_path, mid)['status'], 'completed')
+            job = store.get_job(self.config.store_path, mid)
+            self.assertEqual(job['status'], 'dispatch_uncertain')
+            self.assertEqual(job['error_category'], store.BOUND_SNAPSHOT_UNVERIFIED)
             self.assertFalse(await self.runtime.worker.run_once())
+            if mid == 1:
+                # The follow-up input test starts from a historical completed row.
+                with closing(store.connect(self.config.store_path)) as conn:
+                    conn.execute(
+                        "UPDATE codex_generation_jobs SET status='completed',assistant_message_id=90,"
+                        "error_category=NULL WHERE id=?", (mid,),
+                    )
         self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.callback.await_count, 2)
+        self.callback.assert_not_awaited()
 
     async def test_image_replaced_or_missing_after_admission_never_dispatches(self):
         self.save('caption')

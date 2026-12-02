@@ -134,19 +134,18 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
             terminal=True,
         ))
 
-    async def test_new_job_creates_thread_dispatches_turn_reconciles_and_completes(self):
+    async def test_new_job_dispatches_once_and_holds_unverified_turn(self):
         await self.seed_completed_event()
         worker = self.worker()
         self.assertTrue(await worker.run_once())
         job = store.get_job(self.store_path, self.job["id"])
         session = store.get_session(self.store_path, "api-canary")
-        self.assertEqual((job["status"], job["assistant_message_id"]), ("completed", 77))
+        self.assertEqual((job["status"], job["assistant_message_id"]), ("dispatch_uncertain", None))
         self.assertEqual(session["thread_id"], "thr-1")
-        self.assertEqual(self.callbacks[0][1], "answer")
-        self.assertEqual(self.callbacks[0][2], {"input_tokens": 4, "output_tokens": 2})
+        self.assertEqual(self.callbacks, [])
         methods = [call[0] for call in self.protocol.calls]
         self.assertEqual(methods[:3], ["thread/start", "turn/start", "thread/resume"])
-        self.assertIn("thread/unsubscribe", methods)
+        self.assertNotIn("thread/unsubscribe", methods)
 
     async def test_worker_uses_saved_model_for_first_thread_and_every_turn(self):
         # This represents a choice saved before the user enqueued their first message.
@@ -158,7 +157,7 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.protocol.selected.reasoning_effort, "low")
         turn = next(call[1] for call in self.protocol.calls if call[0] == "turn/start")
         self.assertEqual((turn["model"], turn["reasoning_effort"]), ("selected-model", "low"))
-        self.assertEqual(store.get_job(self.store_path, self.job["id"])["status"], "completed")
+        self.assertEqual(store.get_job(self.store_path, self.job["id"])["status"], "dispatch_uncertain")
 
     async def test_turn_start_failure_is_uncertain_and_never_calls_completion(self):
         self.protocol.start_turn_error = RuntimeError("ambiguous transport failure")
@@ -197,13 +196,16 @@ class CodexGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.callbacks, [])
         self.assertIsNone(store.claim_next_job(self.store_path))
 
-    async def test_callback_failure_leaves_callback_pending_for_idempotent_retry(self):
+    async def test_unverified_history_never_attempts_callback(self):
         await self.seed_completed_event()
         worker = self.worker(callback_error=RuntimeError("ack lost"))
         await worker.run_once()
         job = store.get_job(self.store_path, self.job["id"])
-        self.assertEqual(job["status"], "callback_pending")
+        self.assertEqual(job["status"], "dispatch_uncertain")
+        self.assertEqual(job["error_category"], store.BOUND_SNAPSHOT_UNVERIFIED)
         self.assertIsNone(job["assistant_message_id"])
+        self.assertEqual(self.callbacks, [])
+        self.assertFalse(await worker.run_once())
 
     async def test_persona_contract_drift_fails_before_codex_rpc(self):
         worker = self.worker(persona="changed persona")

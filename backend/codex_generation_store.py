@@ -23,6 +23,7 @@ MAX_LEASE_SECONDS = 900
 MAX_ERROR_CATEGORY = 96
 THREAD_START_UNCERTAIN = "codex_thread_start_uncertain"
 TURN_START_UNCERTAIN = "codex_turn_start_uncertain"
+BOUND_SNAPSHOT_UNVERIFIED = "codex_bound_snapshot_unverified"
 
 JOB_STATUSES = frozenset({
     "queued",
@@ -767,10 +768,10 @@ def claim_recovery_job(
         row = conn.execute(
             f"""SELECT * FROM codex_generation_jobs
                 WHERE status IN ({placeholders}) AND
-                  error_category IS NOT ? AND error_category IS NOT ? AND
+                  COALESCE(error_category, '') NOT IN (?,?,?) AND
                   (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))
                 ORDER BY id LIMIT 1""",
-            (*statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, stamp),
+            (*statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, BOUND_SNAPSHOT_UNVERIFIED, stamp),
         ).fetchone()
         if row is None:
             conn.execute("COMMIT")
@@ -779,9 +780,9 @@ def claim_recovery_job(
             f"""UPDATE codex_generation_jobs
                 SET lease_until=?,recovery_count=recovery_count+1,updated_at=?
                 WHERE id=? AND status IN ({placeholders})
-                  AND error_category IS NOT ? AND error_category IS NOT ?
+                  AND COALESCE(error_category, '') NOT IN (?,?,?)
                   AND (lease_until IS NULL OR (lease_until < ? AND canonical_lease(lease_until)))""",
-            (lease_until, stamp, row["id"], *statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, stamp),
+            (lease_until, stamp, row["id"], *statuses, THREAD_START_UNCERTAIN, TURN_START_UNCERTAIN, BOUND_SNAPSHOT_UNVERIFIED, stamp),
         )
         if updated.rowcount != 1:
             conn.execute("ROLLBACK")
@@ -968,58 +969,72 @@ def record_turn_started(path: str | os.PathLike[str], *, job_id: int, turn_id: s
     return dict(row)
 
 
+def _require_bound_turn(conn, job_id, turn_id, expected_session, claim):
+    _require_job_claim(conn, job_id, claim)
+    job, session = _turn_rows(conn, job_id)
+    if (
+        claim is None
+        or session is None
+        or job["turn_id"] != turn_id
+        or session["status"] != "active"
+        or job["api_session"] != expected_session["api_session"]
+        or any(not job[key] or job[key] != session[key] or job[key] != expected_session[key]
+               for key in _TURN_THREAD_BINDING)
+    ):
+        raise JobLeaseLost()
+    duplicate = conn.execute(
+        """SELECT 1 FROM codex_generation_jobs
+           WHERE thread_id=? AND turn_id=? AND id<>? LIMIT 1""",
+        (job["thread_id"], turn_id, job_id),
+    ).fetchone()
+    if duplicate is not None:
+        raise JobLeaseLost()
+
+
+def assert_bound_turn_observation(path, *, job_id, turn_id, expected_session, claim):
+    """Fence an advisory observation without changing the job or session."""
+    with closing(connect_read_only(path)) as conn:
+        conn.execute("BEGIN")
+        _require_bound_turn(conn, job_id, turn_id, expected_session, claim)
+
+
 def record_reconciled_turn(
     path: str | os.PathLike[str],
     *,
     job_id: int,
     turn_id: str,
     status: str,
-    deliver_partial: bool = False,
     claim: JobClaim | None = None,
     expected_session: Mapping[str, object] | None = None,
 ) -> dict:
+    """Persist an uncertainty hold for an observed terminal turn under the native binding."""
     turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
     if status not in {"inProgress", "completed", "failed", "interrupted"}:
         raise CodexGenerationStoreError("codex_generation_turn_status_invalid")
-    target = "in_progress" if status == "inProgress" else (
-        "callback_pending" if status == "completed" or (status == "interrupted" and deliver_partial) else "failed"
-    )
-    error = None if status in {"inProgress", "completed"} else (
-        "codex_turn_interrupted" if status == "interrupted" else "codex_turn_failed"
-    )
-    stamp = now_iso()
+    terminal = status != "inProgress"
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _require_job_claim(conn, job_id, claim)
-        if expected_session is not None:
-            job, session = _turn_rows(conn, job_id)
-            if (
-                claim is None
-                or session is None
-                or job["turn_id"] != turn_id
-                or session["status"] != "active"
-                or job["api_session"] != expected_session["api_session"]
-                or any(not job[key] or job[key] != session[key] or job[key] != expected_session[key]
-                       for key in _TURN_THREAD_BINDING)
-            ):
-                raise JobLeaseLost()
-            duplicate = conn.execute(
-                """SELECT 1 FROM codex_generation_jobs
-                   WHERE thread_id=? AND turn_id=? AND id<>? LIMIT 1""",
-                (job["thread_id"], turn_id, job_id),
-            ).fetchone()
-            if duplicate is not None:
-                raise JobLeaseLost()
+        if expected_session is None:
+            _require_job_claim(conn, job_id, claim)
+            if terminal:
+                raise CodexGenerationStoreError(BOUND_SNAPSHOT_UNVERIFIED)
+        else:
+            _require_bound_turn(conn, job_id, turn_id, expected_session, claim)
         updated = conn.execute(
             """UPDATE codex_generation_jobs
                SET status=?,error_category=?,
                    lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,updated_at=?
-               WHERE id=? AND turn_id=? AND thread_id IS NOT NULL AND status IN
-                 ('in_progress','dispatch_uncertain','callback_pending')""",
-            (target, error, claim is not None and target != "failed", stamp, job_id, turn_id),
+               WHERE id=? AND turn_id=? AND thread_id IS NOT NULL
+                 AND (status IN ('in_progress','dispatch_uncertain') OR (status='callback_pending' AND ?))
+                 AND error_category IS NOT ?""",
+            (
+                "dispatch_uncertain" if terminal else "in_progress",
+                BOUND_SNAPSHOT_UNVERIFIED if terminal else None,
+                claim is not None and not terminal,
+                now_iso(), job_id, turn_id, terminal, BOUND_SNAPSHOT_UNVERIFIED,
+            ),
         )
         if updated.rowcount != 1:
-            conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_state_conflict")
         row = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         conn.execute("COMMIT")
@@ -1083,23 +1098,11 @@ def mark_dispatch_uncertain(
 def mark_callback_pending(path: str | os.PathLike[str], *, job_id: int, turn_id: str,
     claim: JobClaim | None = None,
 ) -> dict:
-    turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
-    stamp = now_iso()
-    with closing(connect(path)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    """Reject the legacy status-only promotion entry point."""
+    _safe_id(turn_id, "codex_generation_turn_invalid")
+    with closing(connect_read_only(path)) as conn:
         _require_job_claim(conn, job_id, claim)
-        updated = conn.execute(
-            """UPDATE codex_generation_jobs
-               SET status='callback_pending',lease_until=CASE WHEN ? THEN lease_until ELSE NULL END,error_category=NULL,updated_at=?
-               WHERE id=? AND turn_id=? AND status IN ('in_progress','dispatch_uncertain')""",
-            (claim is not None, stamp, job_id, turn_id),
-        )
-        if updated.rowcount != 1:
-            conn.execute("ROLLBACK")
-            raise CodexGenerationStoreError("codex_generation_state_conflict")
-        row = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
-        conn.execute("COMMIT")
-    return dict(row)
+        raise CodexGenerationStoreError(BOUND_SNAPSHOT_UNVERIFIED)
 
 
 def mark_completed(
