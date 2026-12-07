@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,39 @@ class EntrypointTests(EntryFixture):
             with closing(sqlite3.connect(control / REQUEST_ID / 'complete' / 'snapshot.sqlite')) as snapshot:
                 self.assertEqual(snapshot.execute('SELECT COUNT(*) FROM usage_ledger').fetchone()[0], 1)
 
+    async def test_snapshot_hook_bootstraps_unarmed_capture(self):
+        if not hasattr(os, 'geteuid'):
+            self.skipTest('POSIX private control directory')
+        from backend.usage_ledger_snapshot_hook import SnapshotHook
+
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory) / 'guiting-ledger-snapshot-control'
+            self.assertFalse(control.exists())
+            with patch('backend.usage_ledger_snapshot_hook.snapshot_from_connection') as backup, \
+                 self.assertNoLogs('backend.usage_ledger', level='WARNING'):
+                services = self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+                self.assertIsInstance(services.ledger._snapshot_hook, SnapshotHook)
+                self.assertEqual(list(Path(directory).iterdir()), [control])
+                self.assertEqual(control.stat().st_uid, os.geteuid())
+                self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o700)
+                self.assertEqual(list(control.iterdir()), [])
+                attempt = services.api.begin(ROUTE, 'chat', 'a', 'synthetic-turn')
+                attempt.usage(RAW)
+                await attempt.finish(None)
+                self.assertEqual(services.api.captured, 1)
+                backup.assert_not_called()
+                self.assertEqual(list(control.iterdir()), [])
+
+    def test_capture_without_control_env_never_constructs_hook(self):
+        with patch('backend.usage_ledger_snapshot_hook.SnapshotHook') as construct, \
+             patch('backend.usage_ledger_snapshot_hook._bootstrap_root') as bootstrap, \
+             patch('backend.usage_ledger_snapshot_hook._request') as request:
+            services = self.load()
+            self.assertIsNone(services.ledger._snapshot_hook)
+            construct.assert_not_called()
+            bootstrap.assert_not_called()
+            request.assert_not_called()
+
     def test_native_reconciliation_snapshot_matches_sixteen_table_baseline(self):
         if not hasattr(os, 'geteuid'):
             self.skipTest('POSIX private control directory')
@@ -102,8 +136,10 @@ class EntrypointTests(EntryFixture):
                 self.assertEqual(evidence['table_counts_digest'], digest(expected[2]))
 
     def test_history_ignores_snapshot_control_and_capture_rejects_persistent_root(self):
-        with self.assertRaisesRegex(LedgerError, '^ledger_entrypoint_unavailable$'):
-            self.load(**{SNAPSHOT_CONTROL_DIR: str(self.root / 'backup-control')})
+        for control in (self.root / 'backup-control', self.root, self.root.parent):
+            with self.subTest(control=control), self.assertRaisesRegex(LedgerError, '^ledger_entrypoint_unavailable$'):
+                self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+        self.assertFalse((self.root / 'backup-control').exists())
         self.assertFalse(self.path.exists())
         services = self.load(**{MODE: 'history', SNAPSHOT_CONTROL_DIR: object()})
         self.assertIsNone(services.ledger._snapshot_hook)

@@ -9,12 +9,13 @@ from pathlib import Path
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 import time
 import unittest
 from unittest.mock import patch
 
 from backend.tests.test_usage_ledger import record
+from backend import usage_ledger_snapshot_hook as snapshot_hook
 from backend.usage_ledger import Ledger, LedgerError
 from backend.usage_ledger_snapshot_hook import SnapshotHook, snapshot_from_connection
 from backend.usage_ledger_storage import maintain
@@ -98,6 +99,100 @@ class SnapshotHookTests(unittest.TestCase):
         self.claim = self.control / REQUEST_ID
         self.completed = self.claim / 'complete'
         self.snapshot = self.completed / 'snapshot.sqlite'
+
+    def test_constructor_creates_only_missing_private_root(self):
+        root = self.root / 'new-control'
+        before = set(self.root.iterdir())
+        self.assertFalse(root.exists())
+        self.assertEqual(SnapshotHook(root).root, root)
+        info = root.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        self.assertEqual(info.st_uid, os.geteuid())
+        self.assertEqual(set(self.root.iterdir()) - before, {root})
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_constructor_preserves_existing_private_root(self):
+        marker = self.control / 'existing'
+        marker.touch()
+        before = self.control.stat()
+        SnapshotHook(self.control)
+        self.assertEqual(self.control.stat().st_ino, before.st_ino)
+        self.assertEqual(stat.S_IMODE(self.control.stat().st_mode), 0o700)
+        self.assertEqual(list(self.control.iterdir()), [marker])
+
+    def test_constructor_rejects_wrong_mode_without_chmod(self):
+        self.control.chmod(0o750)
+        with self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+            SnapshotHook(self.control)
+        self.assertEqual(stat.S_IMODE(self.control.stat().st_mode), 0o750)
+
+    def test_constructor_rejects_regular_file_without_overwriting(self):
+        regular = self.root / 'regular'
+        regular.write_text('leave intact')
+        with self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+            SnapshotHook(regular)
+        self.assertEqual(regular.read_text(), 'leave intact')
+
+    def test_constructor_rejects_symlinks_at_leaf_and_parent(self):
+        link = self.root / 'link'
+        link.symlink_to(self.control, target_is_directory=True)
+        for path in (link, link / 'new-control'):
+            with self.subTest(path=path), self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+                SnapshotHook(path)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(list(self.control.iterdir()), [])
+
+    def test_constructor_rejects_unsafe_or_missing_parent_without_creating_child(self):
+        unsafe = self.root / 'unsafe'
+        unsafe.mkdir()
+        unsafe.chmod(0o777)
+        for parent in (unsafe, self.root / 'missing-parent'):
+            with self.subTest(parent=parent), self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+                SnapshotHook(parent / 'new-control')
+            self.assertFalse((parent / 'new-control').exists())
+        self.assertEqual(list(unsafe.iterdir()), [])
+        self.assertFalse((self.root / 'missing-parent').exists())
+
+    def test_constructor_rejects_noncanonical_paths(self):
+        for path in (Path('relative'), self.root / '..' / 'control'):
+            with self.subTest(path=path), self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+                SnapshotHook(path)
+
+    def test_concurrent_constructor_validates_same_created_directory(self):
+        root = self.root / 'shared-control'
+        before = set(self.root.iterdir())
+        gate = Barrier(2)
+        mkdir = os.mkdir
+
+        def competing_mkdir(name, mode, *, dir_fd):
+            gate.wait(timeout=5)
+            return mkdir(name, mode, dir_fd=dir_fd)
+
+        with patch(f'{MODULE}.os.mkdir', side_effect=competing_mkdir) as create, \
+             patch(f'{MODULE}._private_root', wraps=snapshot_hook._private_root) as check, \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            hooks = list(pool.map(SnapshotHook, (root, root)))
+        self.assertEqual([hook.root for hook in hooks], [root, root])
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual([call.args for call in check.call_args_list], [(root,), (root,)])
+        self.assertEqual(set(self.root.iterdir()) - before, {root})
+        self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_constructor_rejects_symlink_winning_creation_race(self):
+        root = self.root / 'raced-control'
+        mkdir = os.mkdir
+
+        def competing_mkdir(name, mode, *, dir_fd):
+            os.symlink(self.control, name, dir_fd=dir_fd, target_is_directory=True)
+            return mkdir(name, mode, dir_fd=dir_fd)
+
+        with patch(f'{MODULE}.os.mkdir', side_effect=competing_mkdir), \
+             self.assertRaisesRegex(LedgerError, '^snapshot_control_directory_invalid$'):
+            SnapshotHook(root)
+        self.assertTrue(root.is_symlink())
+        self.assertEqual(list(self.control.iterdir()), [])
 
     def check_completed(self, *, expected):
         self.assertEqual(set(self.completed.iterdir()), {self.snapshot, self.completed / 'evidence.json'})

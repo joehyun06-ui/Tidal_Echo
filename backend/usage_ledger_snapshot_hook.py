@@ -29,15 +29,45 @@ def _digest(value):
     return hashlib.sha256(_encode(value)).hexdigest()
 
 
+def _trusted_directory(info, uid):
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid in {0, uid}
+            and (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX))
+
+
 def _private_root(path):
     uid = os.geteuid()
     for directory in (path, *path.parents):
         info = directory.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, uid}
-                or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+        if not _trusted_directory(info, uid):
             raise LedgerError('snapshot_control_directory_invalid')
         if directory == path and (info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700):
             raise LedgerError('snapshot_control_directory_invalid')
+
+
+def _bootstrap_root(path):
+    # Pin each verified ancestor so mkdir cannot write through a swapped symlink.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    uid = os.geteuid()
+    try:
+        parent = os.open(path.anchor, flags)
+        try:
+            for component in path.parent.parts[1:]:
+                if not _trusted_directory(os.fstat(parent), uid):
+                    raise LedgerError('snapshot_control_directory_invalid')
+                child = os.open(component, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            if not _trusted_directory(os.fstat(parent), uid):
+                raise LedgerError('snapshot_control_directory_invalid')
+            try:
+                os.mkdir(path.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            _private_root(path)
+        finally:
+            os.close(parent)
+    except OSError as exc:
+        raise LedgerError('snapshot_control_directory_invalid') from exc
 
 
 def _request(root):
@@ -138,8 +168,9 @@ class SnapshotHook:
 
     def __init__(self, root):
         self.root = Path(root)
-        if not self.root.is_absolute() or '..' in self.root.parts:
+        if not self.root.is_absolute() or '..' in self.root.parts or not self.root.name:
             raise LedgerError('snapshot_control_directory_invalid')
+        _bootstrap_root(self.root)
 
     def after_commit(self, source_conn):
         _private_root(self.root)
