@@ -29,7 +29,7 @@ class LedgerServices:
     def __init__(self, *, ledger_path, relay_db, continuation_key,
                  native_db=None, api_profiles=None, fingerprint_key=None,
                  codex_provider_id=None, codex_cli_version=None,
-                 exclusive_threads=False, max_pending=32):
+                 exclusive_threads=False, max_pending=32, snapshot_hook=None):
         # Validate all config before creating any ledger tables/journal runs.
         try:
             paths = separate_paths(ledger_path, relay_db, native_db)
@@ -61,7 +61,7 @@ class LedgerServices:
         self._authority = self._lock = None
         self.creator = None
         try:
-            self.ledger = Ledger(paths[0])
+            self.ledger = Ledger(paths[0], snapshot_hook=snapshot_hook)
             self.api = ApiCollector(self.ledger, profiles, fingerprint_key=fingerprint_key) if profiles is not None else None
             self.codex = CodexCollector(self.ledger, relay_db=self.relay_db, store_path=self.native_db,
                                        provider_id=codex_provider_id, exclusive_threads=exclusive_threads,
