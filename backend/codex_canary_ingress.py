@@ -72,6 +72,8 @@ def read_web_message(
         raise CodexCanaryIngressError("codex_canary_message_invalid") from None
     if not isinstance(meta, dict):
         raise CodexCanaryIngressError("codex_canary_message_invalid")
+    if meta.get("web_deleted") is not None:
+        raise CodexCanaryIngressError("codex_canary_message_missing")
     if meta.get("channel") != "web" or meta.get("source") != "relay":
         raise CodexCanaryIngressError("codex_canary_surface_ineligible")
     if meta.get("api_session") != api_session:

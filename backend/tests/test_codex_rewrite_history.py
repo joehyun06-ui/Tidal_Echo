@@ -72,6 +72,9 @@ class NativeRewriteHistoryTests(unittest.IsolatedAsyncioTestCase):
                                for role, kind, text in [("user", "input_text", "原问题"),
                                                        ("assistant", "output_text", rewritten)]]
                     self.assertEqual(await rpc("thread/inject_items", {**thread, "items": history}), {})
+                    retained_question = {"type": "message", "role": "user",
+                                         "content": [{"type": "input_text", "text": "保留的提问"}]}
+                    self.assertEqual(await rpc("thread/inject_items", {**thread, "items": [retained_question]}), {})
                     self.assertEqual((await rpc("thread/turns/list", thread))["data"], [])
                     proc.terminate()
                     await proc.wait()
@@ -82,9 +85,9 @@ class NativeRewriteHistoryTests(unittest.IsolatedAsyncioTestCase):
                                           "sandbox": "read-only", "approvalPolicy": "never", "runtimeWorkspaceRoots": []})
                     self.assertEqual(resumed["thread"]["id"], thread["threadId"])
                     await rpc("turn/start", {**thread, "input": [{"type": "text", "text": "追问"}], "environments": []})
-                    tail = (await observed)[-3:]
+                    tail = (await observed)[-4:]
                     self.assertEqual([(x["role"], x["content"][0]["text"]) for x in tail],
-                                     [("user", "原问题"), ("assistant", rewritten), ("user", "追问")])
+                                     [("user", "原问题"), ("assistant", rewritten), ("user", "保留的提问"), ("user", "追问")])
             finally:
                 with suppress(ProcessLookupError):
                     proc.kill()

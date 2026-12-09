@@ -78,7 +78,7 @@ def read_source(conn, authority, sid, body, provider="api"):
         raise ForkError("rewrite_provider_unavailable")
     row = conn.execute(
         "SELECT text,meta FROM messages WHERE id=? AND direction='out' AND kind='reply' "
-        "AND json_extract(meta,'$.api_session')=?", (body["message_id"], sid),
+        "AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], sid),
     ).fetchone()
     if not row:
         raise ForkError("rewrite_source_not_found", 404)

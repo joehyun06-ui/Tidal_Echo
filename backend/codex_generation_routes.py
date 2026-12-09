@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
 from urllib.parse import quote
 
 from fastapi import HTTPException, Request
@@ -67,7 +68,15 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
     async def status(session_id: str, request: Request):
         legacy.check_internal_auth(request)
         try:
-            return check(session_id).status(session_id)
+            payload = check(session_id).status(session_id)
+            relay_db = getattr(legacy, "RELAY_DB", None)
+            if relay_db and payload.get("generation"):
+                from .web_message_deletion import generation_visible
+                from .channel_store import connect
+                with closing(connect(relay_db)) as conn:
+                    if not generation_visible(conn, session_id, payload["generation"]):
+                        return {**payload, "generation": None, "snapshot": None}
+            return payload
         except (GenerationControlError, ApiGenerationError) as error:
             return error_response(error)
         except Exception:

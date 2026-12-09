@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 import sqlite3
 import asyncio
 import os
+from contextlib import closing
 from .web_session_fork import ForkError, fork_conversation
 from . import web_message_versions as versions
 from .web_session_provider_authority import WebSessionProviderAuthorityError
@@ -113,6 +114,58 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
                     finished = version_call(lambda: versions.finish(authority, edge["version_id"], relay_db=legacy.RELAY_DB))
                     return finished if isinstance(finished, JSONResponse) else {**result, "version": edge}
                 return version_call(lambda: rewrite.save(authority, session_id, body, relay_db=legacy.RELAY_DB))
+
+    if rewrite_runtime is not None:
+        from . import web_message_deletion as deletion
+
+        @app.get("/loop/sessions/{session_id}/messages/{message_id}/delete-plan")
+        async def deletion_plan(session_id: str, message_id: int, request: Request):
+            legacy.check_internal_auth(request)
+            return version_call(lambda: deletion.preview(authority, legacy.RELAY_DB, session_id, message_id))
+
+        @app.post("/loop/sessions/{session_id}/messages/{message_id}/delete")
+        async def delete_message(session_id: str, message_id: int, request: Request):
+            legacy.check_internal_auth(request)
+            body = await legacy.read_internal_json(request)
+            try:
+                rid, digest = deletion.parse(body)
+                async with fork_lock:
+                    with lock:
+                        replay = deletion.check_replay(legacy.RELAY_DB, session_id, message_id, rid, digest)
+                    if replay:
+                        if runtime is not None:
+                            from .web_codex_message_cutover import recover
+                            recover(legacy.RELAY_DB, runtime.config.store_path, rid)
+                        return replay
+                    with lock, closing(versions.connect(legacy.RELAY_DB)) as conn:
+                        conn.execute("BEGIN")
+                        preview, provider, cuts = deletion.plan(conn, authority, session_id, message_id)
+                    if preview["plan"] != digest:
+                        raise ForkError("message_delete_changed")
+                    if provider == "api":
+                        with lock:
+                            return deletion.commit(authority, legacy.RELAY_DB, session_id, message_id, rid, digest)
+                    if runtime is None or not runtime.generation_enabled:
+                        raise ForkError("codex_generation_unavailable", 503)
+                    from . import web_codex_message_cutover as cutover
+                    async with runtime.foundation.activity_gate.control():
+                        async with asyncio.timeout(28):
+                            prepared = await cutover.prepare(runtime, legacy.RELAY_DB, cuts, rid)
+                        cutover.fence(runtime.config.store_path, rid, prepared)
+                        try:
+                            with lock:
+                                return deletion.commit(authority, legacy.RELAY_DB, session_id, message_id, rid,
+                                                       digest, native=prepared)
+                        finally:
+                            cutover.recover(legacy.RELAY_DB, runtime.config.store_path, rid)
+            except ForkError as error:
+                return JSONResponse({"ok": False, "error": error.category}, status_code=error.status)
+            except CodexGenerationError as error:
+                busy = error.category == "codex_generation_busy"
+                return JSONResponse({"ok": False, "error": "message_delete_busy" if busy else "message_delete_native_unavailable"},
+                                    status_code=409 if busy else 503)
+            except (CodexGenerationStoreError, WebSessionProviderAuthorityError, OSError, sqlite3.Error, ValueError, TypeError):
+                return JSONResponse({"ok": False, "error": "message_delete_unavailable"}, status_code=503)
 
     @app.get("/loop/conversation-versions")
     async def list_versions(request: Request):

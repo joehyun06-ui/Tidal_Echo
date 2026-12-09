@@ -282,7 +282,7 @@ def relay_rows(before_id: int | None, session_id: str, limit: int) -> list[dict[
     if not path.exists():
         return []
     params: list[Any] = []
-    where = ["kind IN ('user','voice','reply')"]
+    where = ["kind IN ('user','voice','reply')", "json_extract(meta,'$.web_deleted') IS NULL"]
     if before_id:
         where.append("id < ?")
         params.append(int(before_id))

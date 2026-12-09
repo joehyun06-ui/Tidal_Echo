@@ -77,6 +77,9 @@ async def lifespan(_app: FastAPI):
     async with legacy.lifespan(legacy.app):
         try:
             API_GENERATIONS.start()
+            from backend.web_codex_message_cutover import recover as recover_message_cutovers
+            if RUNTIME.generation_enabled:
+                recover_message_cutovers(legacy.RELAY_DB, GENERATION_CONFIG.store_path)
             await RUNTIME.start()
             if RUNTIME.generation_enabled:
                 codex_generation_observability.log_latest_job_snapshot(
