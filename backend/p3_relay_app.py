@@ -460,7 +460,7 @@ async def app_message_rewrite(session_id: str, operation: str, request: Request)
 _MESSAGE_DELETE_ERRORS = frozenset({
     "message_delete_invalid", "message_delete_unavailable", "message_delete_busy",
     "message_delete_source_not_found", "message_delete_changed", "message_delete_request_conflict",
-    "message_delete_history_too_large", "message_delete_native_prompt_unavailable",
+    "message_delete_history_too_large", "message_delete_native_prompt_unavailable", "message_delete_attachment_unavailable",
     "codex_fork_history_unavailable", "web_session_not_found",
 })
 

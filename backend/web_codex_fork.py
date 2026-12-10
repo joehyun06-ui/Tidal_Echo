@@ -6,6 +6,7 @@ messages live separately from usage/jobs, so copies cannot count as new work.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -13,6 +14,8 @@ import uuid
 from contextlib import closing
 
 from . import codex_generation_store as store
+from .codex_canary_ingress import CodexCanaryIngressError
+from .codex_generation_images import load_history_images
 from .codex_generation_protocol import CodexGenerationError
 from .web_session_fork import ForkError
 
@@ -201,9 +204,21 @@ async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rew
             raise ForkError("fork_provider_mismatch")
     for i, (question, reply, _) in enumerate(units[boundary+1:], start=boundary+1):
         if reply is None:
-            if json.loads(question["meta"]).get("attachments") or not question["text"].strip():
+            attachments = json.loads(question["meta"]).get("attachments")
+            if attachments:
+                upload_dir = getattr(runtime, "upload_dir", None)
+                if upload_dir is None:
+                    raise ForkError("message_delete_attachment_unavailable")
+                try:
+                    images = await asyncio.to_thread(load_history_images, attachments, upload_dir)
+                except CodexCanaryIngressError:
+                    raise ForkError("message_delete_attachment_unavailable") from None
+                await generation.append_user_message(thread.thread_id, question["text"], image_content=images)
+                del images
+            elif not question["text"].strip():
                 raise ForkError("message_delete_native_prompt_unavailable")
-            await generation.append_user_message(thread.thread_id, question["text"])
+            else:
+                await generation.append_user_message(thread.thread_id, question["text"])
         else:
             text = rewritten["text"] if rewritten is not None and i == len(units)-1 else reply["text"]
             await generation.append_exchange(thread.thread_id, question["text"], text)

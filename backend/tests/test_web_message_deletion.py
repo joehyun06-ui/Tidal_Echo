@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 import unittest
@@ -160,10 +161,47 @@ class NativeMessageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.rows('source')), 6)
         self.assertTrue(all('web_deleted' not in json.loads(r['meta']) for r in self.rows('source')))
 
-    async def test_native_image_prompt_guard_does_not_change_history_or_start_a_thread(self):
+    def attach(self, data):
+        self.runtime.upload_dir = self.root / 'uploads'
+        self.runtime.upload_dir.mkdir(exist_ok=True)
+        name = 'att-abcdefghijklmn.png'
+        if data:
+            (self.runtime.upload_dir / name).write_bytes(data)
+        attachments = [dict(url='/uploads/' + name, kind='image', mime='image/png', size=len(data) or 1)]
         with sqlite3.connect(self.relay) as conn:
-            conn.execute("UPDATE messages SET meta=json_set(meta,'$.attachments',json('[{}]')) WHERE id=5")
-        with self.assertRaisesRegex(ForkError, 'message_delete_native_prompt_unavailable'):
+            conn.execute("UPDATE messages SET text='',meta=json_set(meta,'$.attachments',json(?)) WHERE id=5",
+                         (json.dumps(attachments),))
+        return attachments
+
+    async def test_image_only_question_remains_visible_and_can_regenerate(self):
+        original = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGO4t/3YtrMHGCAUAEEWCT3AjKoyAAAAAElFTkSuQmCC')
+        attachments = self.attach(original)
+
+        async def append(thread, question, *, image_content):
+            self.assertEqual(question, '')
+            self.assertEqual(image_content, [{"type": "input_image", "detail": "auto", "image_url":
+                                             'data:image/png;base64,' + base64.b64encode(original).decode()}])
+            self.calls.append(('user', thread))
+
+        self.runtime.foundation.generation.append_user_message = append
+        rid, preview, prepared = await self.cut(6)
+        deletion.commit(self.authority, self.relay, 'source', 6, rid, preview['plan'], native=prepared)
+        cutover.recover(self.relay, self.db)
+        self.assertEqual(self.calls[-1][0], 'user')
+        with closing(versions.connect(self.relay)) as conn:
+            visible = versions.messages(conn, 'source', visible_only=True)
+            self.assertEqual(visible[-1]['text'], '')
+            self.assertEqual(json.loads(visible[-1]['meta'])['attachments'], attachments)
+            self.assertEqual(deletion.retained_prompt(conn, 'source', 6), 5)
+        regenerated = await self.fork(message_id=6, mode='regenerate')
+        self.assertEqual([r['text'] for r in self.rows(regenerated['created']['id'])], ['first', 'answer1', 'typo', 'answer2'])
+
+    async def test_missing_native_image_preserves_the_answer_and_source_thread(self):
+        self.attach(b'')
+        with self.assertRaisesRegex(ForkError, 'message_delete_attachment_unavailable'):
             await self.cut(6)
-        self.assertEqual(self.calls, [])
         self.assertEqual(len(self.rows('source')), 6)
+        self.assertNotIn('web_deleted', json.loads(self.rows('source')[-1]['meta']))
+        self.assertEqual(native_store.get_session(self.db, 'source')['thread_id'], 'native-source')
+        with closing(native_store.connect(self.db)) as conn:
+            self.assertFalse(native_store.message_cutover_pending(conn, 'source'))

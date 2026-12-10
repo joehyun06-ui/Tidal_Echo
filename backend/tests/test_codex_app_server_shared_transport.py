@@ -187,6 +187,37 @@ class SharedTransportTest(unittest.IsolatedAsyncioTestCase):
         await scope.request("emit/server-request", {})
         self.assertIsNotNone(runtime._process)
 
+    async def test_history_images_keep_the_ordinary_frame_and_attachment_limits(self):
+        from backend.codex_generation_images import MAX_IMAGE_BYTES, MAX_IMAGES
+
+        runtime = self.runtime()
+        scope = runtime.scope(methods=frozenset({"thread/inject_items", "account/read"}))
+        image = {"type":"input_image", "detail":"auto", "image_url":"data:image/png;base64,AA=="}
+        over_limit = (MAX_IMAGE_BYTES // 3 + 1) * 4
+        for content in (
+            [{**image, "image_url":"https://fixture.invalid/image.png"}],
+            [{**image, "image_url":"data:image/png;base64," + "A" * over_limit}],
+            [image] * (MAX_IMAGES + 1),
+            [image, {"type":"input_text","text":"a" * (1024 * 1024)}],
+        ):
+            with self.assertRaisesRegex(CodexTransportError, "codex_app_server_protocol_error"):
+                await scope.request("thread/inject_items", {"threadId":"thread-1", "items":[
+                    {"type":"message", "role":"user", "content":content}]})
+        self.assertEqual((await scope.request("account/read", {}))["account"]["type"], "chatgpt")
+
+    async def test_partial_history_frame_timeout_reaps_the_pipe_before_the_next_request(self):
+        runtime = self.runtime(timeout=0.25)
+        scope = runtime.scope(methods=frozenset({"thread/inject_items", "account/read"}))
+        await scope.request("account/read", {})
+        process = runtime._process
+        process.stdin.drain = asyncio.Event().wait
+        with self.assertRaisesRegex(CodexTransportError, "codex_app_server_timeout"):
+            await scope.request("thread/inject_items", {"threadId":"thread-1", "items":[{"type":"message",
+                "role":"user", "content":[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"auto"}]}]})
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual((await scope.request("account/read", {}))["account"]["type"], "chatgpt")
+        self.assertIsNot(runtime._process, process)
+
     async def test_timeout_keeps_fixed_category_and_tears_down_process(self):
         runtime = self.runtime(timeout=0.05)
         scope = runtime.scope(methods=frozenset({"delay"}))

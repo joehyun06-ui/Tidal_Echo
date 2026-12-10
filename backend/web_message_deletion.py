@@ -129,7 +129,7 @@ def preview(authority, relay_db, sid, mid):
 
 def _native_prompt_unavailable(conn, mid):
     row = conn.execute("SELECT direction,text,meta FROM messages WHERE id=?", (mid,)).fetchone()
-    return row["direction"] == "in" and (not row["text"].strip() or bool(json.loads(row["meta"]).get("attachments")))
+    return row["direction"] == "in" and not row["text"].strip() and not json.loads(row["meta"]).get("attachments")
 
 
 def parse(body):
