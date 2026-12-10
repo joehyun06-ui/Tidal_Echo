@@ -162,6 +162,8 @@ class Store:
                 raise ApiGenerationError("generation_not_found", 404)
             source = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
             meta = json.loads(source["meta"]) if source else {}
+            if meta.get("web_deleted") is not None:
+                raise ApiGenerationError("generation_not_found", 404)
             if not source or source["direction"] != "in" or source["kind"] != "user" or source["text"] != expected_text or any(meta.get(k) != v for k, v in {"api_session": sid, "channel": "web", "source": "relay"}.items()):
                 raise ApiGenerationError("generation_request_invalid", 400)
             changed = conn.execute("UPDATE api_web_generations SET status='running',started_at=? WHERE message_id=? AND status='queued'", (time.time(), mid)).rowcount
@@ -194,7 +196,7 @@ class Store:
             now = time.time(); reply_id = None
             if text.strip():
                 # Still require the canonical source; a deletion cannot resurrect content.
-                source = conn.execute("SELECT kind,meta FROM messages WHERE id=?", (mid,)).fetchone()
+                source = conn.execute("SELECT kind,meta FROM messages WHERE id=? AND json_extract(meta,'$.web_deleted') IS NULL", (mid,)).fetchone()
                 if not source or source["kind"] != "user" or json.loads(source["meta"]).get("api_session") != sid:
                     raise ApiGenerationError("generation_not_found", 404)
                 meta = {"channel": "web", "source": "api_generation", "provider": "api",

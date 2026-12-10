@@ -67,15 +67,17 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
                 authority.publish_row(new, activate=False)
                 existing = new
             return {"ok": True, "created": existing, "duplicate": True}
+        from .web_message_deletion import retained_prompt
+        retained = retained_prompt(conn, session_id, message_id) if mode == "regenerate" else None
         rows = conn.execute(
             "SELECT id,ts,direction,kind,text,meta FROM messages "
             "WHERE id <= ? AND json_extract(meta,'$.api_session')=? "
-            "AND kind IN ('user','voice','reply') ORDER BY id LIMIT 5001",
-            (message_id, session_id),
+            "AND json_extract(meta,'$.web_deleted') IS NULL AND kind IN ('user','voice','reply') ORDER BY id LIMIT 5001",
+            (retained or message_id, session_id),
         ).fetchall()
         if len(rows) > 5000:
             raise ForkError("fork_history_too_large", 413)
-        if not rows or rows[-1]["id"] != message_id:
+        if not rows or rows[-1]["id"] != (retained or message_id):
             raise ForkError("fork_message_not_found", 404)
         selected = rows[-1]
         if rewritten_reply is not None and (
@@ -85,14 +87,14 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             raise ForkError("rewrite_source_changed")
         if mode == "edit" and selected["direction"] != "in":
             raise ForkError("fork_message_role_invalid")
-        if mode == "regenerate":
+        if mode == "regenerate" and retained is None:
             if selected["direction"] != "out":
                 raise ForkError("fork_message_role_invalid")
             selected = next((r for r in reversed(rows) if r["direction"] == "in"), None)
             if selected is None:
                 raise ForkError("fork_prompt_missing")
         if mode != "branch":
-            if json.loads(selected["meta"]).get("attachments"):
+            if retained is None and json.loads(selected["meta"]).get("attachments"):
                 raise ForkError("fork_attachment_resend_unavailable")
             rows = [r for r in rows if r["id"] < selected["id"]]
         if sum(len(r["text"])+len(r["meta"]) for r in rows) > 8*1024*1024:

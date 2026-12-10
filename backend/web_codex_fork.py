@@ -6,6 +6,7 @@ messages live separately from usage/jobs, so copies cannot count as new work.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -13,6 +14,8 @@ import uuid
 from contextlib import closing
 
 from . import codex_generation_store as store
+from .codex_canary_ingress import CodexCanaryIngressError
+from .codex_generation_images import load_history_images
 from .codex_generation_protocol import CodexGenerationError
 from .web_session_fork import ForkError
 
@@ -54,7 +57,7 @@ def _pin(store_path, session_id):
     if not pin or pin["status"] != "active":
         raise ForkError("codex_session_unavailable")
     with closing(store.connect(store_path)) as conn:
-        if store.compaction_pending(conn, session_id):
+        if store.compaction_pending(conn, session_id) or store.message_cutover_pending(conn, session_id):
             raise ForkError("codex_generation_busy")
         busy = conn.execute(
             "SELECT 1 FROM codex_generation_jobs WHERE api_session=? "
@@ -66,19 +69,21 @@ def _pin(store_path, session_id):
 
 
 def _prefix(conn, store_path, session_id, body):
+    from .web_message_deletion import retained_prompt
+    retained = retained_prompt(conn, session_id, body["message_id"]) if body["mode"] == "regenerate" else None
     rows = conn.execute(
         "SELECT id,ts,direction,kind,text,meta FROM messages WHERE id<=? "
         "AND json_extract(meta,'$.api_session')=? "
-        "AND kind IN ('user','voice','reply') ORDER BY id LIMIT 5001",
-        (body["message_id"], session_id),
+        "AND json_extract(meta,'$.web_deleted') IS NULL AND kind IN ('user','voice','reply') ORDER BY id LIMIT 5001",
+        (retained or body["message_id"], session_id),
     ).fetchall()
     if len(rows) > 5000 or sum(len(r["text"])+len(r["meta"]) for r in rows) > 8*1024*1024:
         raise ForkError("fork_history_too_large", 413)
-    if not rows or rows[-1]["id"] != body["message_id"]:
+    if not rows or rows[-1]["id"] != (retained or body["message_id"]):
         raise ForkError("fork_message_not_found", 404)
     selected, mode = rows[-1], body["mode"]
     if (mode == "edit" and selected["direction"] != "in"
-            or mode == "regenerate" and selected["direction"] != "out"):
+            or mode == "regenerate" and retained is None and selected["direction"] != "out"):
         raise ForkError("fork_message_role_invalid")
     draft = None
     if mode == "regenerate":
@@ -90,13 +95,19 @@ def _prefix(conn, store_path, session_id, body):
     # A native fork ends at a completed turn. Branching from a user message
     # therefore keeps that question as a draft instead of including its answer.
     if mode != "branch" or selected["direction"] == "in":
-        if json.loads(prompt["meta"]).get("attachments"):
+        if retained is None and json.loads(prompt["meta"]).get("attachments"):
             raise ForkError("fork_attachment_resend_unavailable")
         if mode == "branch":
             draft = prompt["text"]
         kept = [r for r in rows if r["id"] < prompt["id"]]
     else:
         kept = rows
+    bindings = prefix_bindings(conn, store_path, session_id, rows)
+    validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
+    return kept, bindings, draft
+
+
+def prefix_bindings(conn, store_path, session_id, rows):
     bindings = {}
     with closing(store.connect(store_path)) as jobs:
         for row in rows:
@@ -112,17 +123,33 @@ def _prefix(conn, store_path, session_id, body):
                 bindings[row["id"]] = copied["turn_id"]
             elif job and job["status"] == "completed" and job["turn_id"]:
                 bindings[row["id"]] = job["turn_id"]
-    # Do not silently skip failed/missing native turns or invent context from UI.
-    validate = rows if mode == "regenerate" else kept
-    if len(validate) % 2:
-        raise ForkError("codex_fork_history_unavailable")
-    for offset in range(0, len(validate), 2):
-        human, reply = validate[offset:offset+2]
-        if (human["direction"] != "in" or reply["direction"] != "out"
-                or not bindings.get(human["id"])
-                or bindings.get(human["id"]) != bindings.get(reply["id"])):
+    return bindings
+
+
+def history_units(rows, bindings):
+    """Recognize complete native turns, injected pairs and retained questions."""
+    offset = 0
+    while offset < len(rows):
+        question = rows[offset]
+        bound = bindings.get(question["id"], "")
+        if question["direction"] != "in" or not bound:
             raise ForkError("codex_fork_history_unavailable")
-    return kept, bindings, draft
+        if bound.startswith("prompt:"):
+            yield question, None, bound
+            offset += 1
+            continue
+        if offset + 1 == len(rows):
+            raise ForkError("codex_fork_history_unavailable")
+        reply = rows[offset+1]
+        if reply["direction"] != "out" or bound != bindings.get(reply["id"]):
+            raise ForkError("codex_fork_history_unavailable")
+        yield question, reply, bound
+        offset += 2
+
+
+def validate_prefix(rows, bindings):
+    for _ in history_units(rows, bindings):
+        pass
 
 
 def _bind_target(store_path, target, source_pin, native):
@@ -150,31 +177,51 @@ def _bind_target(store_path, target, source_pin, native):
             raise
 
 
-async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten):
-    """Native turns have real IDs. Rebuild a trailing series of injected pairs verbatim."""
+async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten, *, attempt_id=None):
+    """Fork at the last retained native turn, then replay preserved injected items."""
     generation = runtime.foundation.generation
-    original_end = len(rows) - 2 if rewritten is not None else len(rows)
-    boundary = original_end
-    while boundary and bindings[rows[boundary - 1]["id"]].startswith("rewrite:"):
-        boundary -= 2
-    if not rows:
+    attempt = attempt_id or target
+    native_rows = rows[:-2] if rewritten is not None else rows
+    units = list(history_units(native_rows, bindings))
+    if rewritten is not None:
+        question, reply = rows[-2:]
+        units.append((question, reply, "rewrite:" + target))
+    if not units:
         return {}
     if not pin["thread_id"]:
         raise ForkError("codex_fork_history_unavailable")
-    if boundary:
+    boundary = next((i for i in range(len(units)-1, -1, -1)
+                     if not units[i][2].startswith(("rewrite:", "prompt:"))), -1)
+    if boundary >= 0:
         thread = await generation.fork_thread(
-            thread_id=pin["thread_id"], last_turn_id=bindings[rows[boundary - 1]["id"]],
-            api_session=target, attempt_id=target, model=pin["model"], model_provider=pin["model_provider"],
+            thread_id=pin["thread_id"], last_turn_id=units[boundary][2],
+            api_session=target, attempt_id=attempt, model=pin["model"], model_provider=pin["model_provider"],
             reasoning_effort=pin["reasoning_effort"], persona=persona)
     else:
         selection = await generation.qualify(pin["model"], pin["reasoning_effort"])
-        thread = await generation.start_thread(api_session=target, attempt_id=target, persona=persona, selection=selection)
+        thread = await generation.start_thread(api_session=target, attempt_id=attempt, persona=persona, selection=selection)
         if thread.model_provider != pin["model_provider"]:
             raise ForkError("fork_provider_mismatch")
-    for i in range(boundary, len(rows), 2):
-        question, answer = rows[i:i+2]
-        text = rewritten["text"] if rewritten is not None and i == original_end else answer["text"]
-        await generation.append_exchange(thread.thread_id, question["text"], text)
+    for i, (question, reply, _) in enumerate(units[boundary+1:], start=boundary+1):
+        if reply is None:
+            attachments = json.loads(question["meta"]).get("attachments")
+            if attachments:
+                upload_dir = getattr(runtime, "upload_dir", None)
+                if upload_dir is None:
+                    raise ForkError("message_delete_attachment_unavailable")
+                try:
+                    images = await asyncio.to_thread(load_history_images, attachments, upload_dir)
+                except CodexCanaryIngressError:
+                    raise ForkError("message_delete_attachment_unavailable") from None
+                await generation.append_user_message(thread.thread_id, question["text"], image_content=images)
+                del images
+            elif not question["text"].strip():
+                raise ForkError("message_delete_native_prompt_unavailable")
+            else:
+                await generation.append_user_message(thread.thread_id, question["text"])
+        else:
+            text = rewritten["text"] if rewritten is not None and i == len(units)-1 else reply["text"]
+            await generation.append_exchange(thread.thread_id, question["text"], text)
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
 
@@ -207,7 +254,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             raise ForkError("fork_request_conflict")
                         result = {"ok": True, "created": existing, "duplicate": True}
                         if body["mode"] == "branch":
-                            question = conn.execute("SELECT text FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=?", (body["message_id"], session_id)).fetchone()
+                            question = conn.execute("SELECT text FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], session_id)).fetchone()
                             if question:
                                 result["draft"] = question["text"]
                         return result

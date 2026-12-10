@@ -24,9 +24,10 @@ def connect(path):
     return conn
 
 
-def messages(conn, session_id):
+def messages(conn, session_id, *, visible_only=False):
+    visible = "AND json_extract(meta,'$.web_deleted') IS NULL " if visible_only else ""
     return conn.execute("SELECT * FROM messages WHERE json_extract(meta,'$.api_session')=? "
-                        "AND kind IN ('user','voice','reply') ORDER BY id LIMIT 5001", (session_id,)).fetchall()
+                        f"AND kind IN ('user','voice','reply') {visible}ORDER BY id LIMIT 5001", (session_id,)).fetchall()
 
 
 def message_key(conn, session_id, row):
@@ -73,15 +74,20 @@ def prepare(authority, session_id, body, *, relay_db):
             return dict(previous)
         if authority.row_for_session(target):
             raise ForkError('version_request_conflict')
-        rows = messages(conn, session_id)
+        from .web_message_deletion import retained_prompt
+        retained = retained_prompt(conn, session_id, body['message_id']) if body['mode'] == 'regenerate' else None
+        rows = messages(conn, session_id, visible_only=True)
         if len(rows) > 5000:
             raise ForkError('fork_history_too_large', 413)
         chosen = next((r for r in rows if r['id'] == body['message_id']), None)
         expected = 'in' if body['mode'] == 'edit' else 'out'
+        if retained is not None:
+            chosen = conn.execute("SELECT * FROM messages WHERE id=? AND json_extract(meta,'$.api_session')=?",
+                                  (body['message_id'], session_id)).fetchone()
         if not chosen or chosen['direction'] != expected:
             raise ForkError('fork_message_role_invalid')
         prompt = next((r for r in reversed(rows) if r['id'] <= chosen['id'] and r['direction'] == 'in'), None)
-        if not prompt:
+        if not prompt or retained is not None and retained != prompt['id']:
             raise ForkError('fork_prompt_missing')
         parent = conn.execute('SELECT root_id FROM web_message_versions WHERE version_id=?', (session_id,)).fetchone()
         root_id = parent['root_id'] if parent else session_id
@@ -127,6 +133,11 @@ def public_state(authority, *, relay_db):
     with closing(connect(relay_db)) as conn:
         edges = [dict(r) for r in conn.execute('SELECT * FROM web_message_versions ORDER BY rowid')]
         selections = dict(conn.execute('SELECT root_id,version_id FROM web_version_selections'))
+        retired = []
+        if edges and conn.execute("SELECT 1 FROM sqlite_master WHERE name='web_message_delete_changes'").fetchone():
+            retired = conn.execute("""SELECT DISTINCT d.session_id,d.reply_key FROM web_message_delete_changes d
+                JOIN web_message_versions v ON d.reply_key=v.point_key AND (d.session_id=v.parent_id OR d.session_id=v.version_id)
+                WHERE v.mode='regenerate'""").fetchall()
     rows = {r['id']: r for r in authority.session_rows()}
     visible = []
     for edge in edges:
@@ -135,7 +146,8 @@ def public_state(authority, *, relay_db):
             finish(authority, edge['version_id'], relay_db=relay_db)
             visible.append(edge)
     valid = {e['version_id']: e['root_id'] for e in visible}
-    return {'ok': True, 'versions': visible, 'selections': [
+    return {'ok': True, 'versions': visible, 'removed_answer_choices': [
+        {'api_session': sid, 'point_key': key} for sid, key in retired if sid in rows], 'selections': [
         {'root_id': root, 'version_id': target} for root, target in selections.items()
         if root in rows and (target == root or valid.get(target) == root)]}
 

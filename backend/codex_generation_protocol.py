@@ -526,6 +526,13 @@ class CodexGenerationProtocol:
     async def append_exchange(self, thread_id: str, question: str, answer: str) -> None:
         items = [{"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
                  for role, kind, text in (("user", "input_text", question), ("assistant", "output_text", answer))]
+        await self._append_history(thread_id, items)
+
+    async def append_user_message(self, thread_id: str, question: str, *, image_content=()) -> None:
+        content = ([{"type": "input_text", "text": question}] if question else []) + list(image_content)
+        await self._append_history(thread_id, [{"type": "message", "role": "user", "content": content}])
+
+    async def _append_history(self, thread_id, items):
         if await self._request("thread/inject_items", {"threadId": _safe_id(thread_id, "codex_generation_thread_invalid"),
                                                       "items": items}) != {}:
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")

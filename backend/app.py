@@ -546,7 +546,7 @@ def set_reaction(message_id, who, emoji):
     # Set/clear one party's reaction on an existing message.
     # Returns the message's reactions dict, or None if the target doesn't exist.
     with db() as conn:
-        row = conn.execute("SELECT meta FROM messages WHERE id = ?", (message_id,)).fetchone()
+        row = conn.execute("SELECT meta FROM messages WHERE id = ? AND json_extract(meta,'$.web_deleted') IS NULL", (message_id,)).fetchone()
         if not row:
             return None
         meta = json.loads(row["meta"] or "{}")
@@ -570,7 +570,7 @@ def set_reaction(message_id, who, emoji):
 def history(since: int, limit: int) -> list:
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM messages WHERE id > ? AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id ASC LIMIT ?",
             (since, limit),
         ).fetchall()
     return rows_to_messages(rows)
@@ -591,7 +591,7 @@ def history_for_session(session_id: str, since: int, limit: int) -> list:
         else:
             rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE id > ? AND json_extract(meta, '$.api_session') = ? "
+                "WHERE id > ? AND json_extract(meta, '$.api_session') = ? AND json_extract(meta,'$.web_deleted') IS NULL "
                 "ORDER BY id ASC LIMIT ?",
                 (since, session_id, limit),
             ).fetchall()
@@ -601,7 +601,7 @@ def history_for_session(session_id: str, since: int, limit: int) -> list:
 def inbound_history(since: int, limit: int) -> list:
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM messages WHERE id > ? AND direction = 'in' ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM messages WHERE id > ? AND direction = 'in' AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id ASC LIMIT ?",
             (since, limit),
         ).fetchall()
     return rows_to_messages(rows)
@@ -2879,7 +2879,7 @@ def latest_message():
     """Newest real conversational message (excludes 'thinking' stream)."""
     with db() as conn:
         row = conn.execute(
-            "SELECT * FROM messages WHERE kind != 'thinking' ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM messages WHERE kind != 'thinking' AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id DESC LIMIT 1"
         ).fetchone()
     if not row:
         return None
@@ -2928,8 +2928,20 @@ async def app_status(request: Request):
 @app.get("/app/history")
 async def app_history(request: Request, since: int = 0, limit: int = 200, session_id: str = ""):
     check_auth(request)
-    rows = history_for_session(session_id, since, min(limit, 500)) if session_id else history(since, min(limit, 500))
-    return {"messages": [app_payload(m) for m in rows]}
+    if not session_id.strip() or session_id.strip() == "__legacy__":
+        rows = history_for_session(session_id, since, min(limit, 500))
+        return {"messages": [app_payload(m) for m in rows]}
+    from .web_message_deletion import state, VISIBLE
+    sid = session_id.strip()
+    # The history page and deletion revision must describe the same snapshot.
+    with db() as conn:
+        conn.execute("BEGIN")
+        rows = rows_to_messages(conn.execute(
+            f"""SELECT * FROM messages WHERE id>? AND json_extract(meta,'$.api_session')=?
+                AND {VISIBLE} ORDER BY id ASC LIMIT ?""", (since, sid, min(limit, 500))
+        ).fetchall())
+        deletion = state(conn, sid)
+    return {"messages": [app_payload(m) for m in rows], **({"message_deletion": deletion} if deletion else {})}
 
 
 @app.get("/app/stream")

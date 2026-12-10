@@ -1,0 +1,167 @@
+"""Run retained-image deletion against the pinned App Server and a loopback model."""
+import asyncio
+import base64
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import struct
+from threading import RLock
+import unittest
+from unittest.mock import AsyncMock
+import uuid
+import zlib
+
+from backend import codex_generation_store as store
+from backend import web_codex_message_cutover as cutover
+from backend import web_message_deletion as deletion
+from backend import web_message_versions as versions
+from backend.codex_app_server_shared_transport import CodexSharedAppServerRuntime, CodexSharedTransportConfig
+from backend.codex_generation_images import MAX_IMAGE_BYTES, MAX_IMAGES, load_image_web_message
+from backend.codex_generation_protocol import CodexGenerationConfig, ModelSelection
+from backend.codex_shared_provider_foundation import SharedCodexProviderFoundation
+from backend.tests import test_web_codex_fork as fixture
+from backend.web_codex_fork import fork_codex_conversation
+
+
+PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGO4t/3YtrMHGCAUAEEWCT3AjKoyAAAAAElFTkSuQmCC')
+
+
+def padded_png(label, size):
+    chunk = b'tEXt' + b'Fixture\0' + label * (size - len(PNG) - 20)
+    return PNG[:-12] + struct.pack('>I', len(chunk)-4) + chunk + struct.pack('>I', zlib.crc32(chunk)) + PNG[-12:]
+
+
+class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
+    setUp = fixture.WebCodexForkTests.setUp
+
+    async def test_delete_and_regenerate_preserves_images_through_native_restart(self):
+        observed = []
+
+        async def provider(reader, writer):
+            try:
+                headers = await reader.readuntil(b'\r\n\r\n')
+                fields = dict(line.split(b':', 1) for line in headers.lower().split(b'\r\n')[1:] if b':' in line)
+                request = json.loads(await reader.readexactly(int(fields[b'content-length'])))
+                observed.append([
+                    (entry['role'], [(part['type'], part.get('text') if part['type'] != 'input_image' else
+                                      hashlib.sha256(base64.b64decode(part['image_url'].split(',', 1)[1])).hexdigest())
+                                     for part in entry['content']])
+                    for entry in request['input'] if entry.get('role') in {'user', 'assistant'}
+                ])
+                n = len(observed)
+                reply = {'type':'message','id':f'item-{n}','role':'assistant','status':'completed',
+                         'content':[{'type':'output_text','text':f'answer{n}','annotations':[]}]}
+                response = {'id':f'response-{n}','status':'completed','output':[reply],
+                            'usage':{'input_tokens':5,'output_tokens':2,'total_tokens':7}}
+                events = [{'type':'response.output_item.done','item':reply,'output_index':0},
+                          {'type':'response.completed','response':response}]
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n')
+                for event in events:
+                    writer.write(('data: ' + json.dumps(event) + '\n\n').encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(provider, '127.0.0.1', 0)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        home = self.root / 'native-home'
+        workspace = self.root / 'native-workspace'
+        uploads = self.root / 'uploads'
+        for directory in (home, workspace, uploads):
+            directory.mkdir()
+        (home / 'config.toml').write_text(
+            f'project_doc_max_bytes=0\nmodel_provider="fixture"\n[model_providers.fixture]\nname="fixture"\n'
+            f'base_url="http://127.0.0.1:{port}/v1"\nwire_api="responses"\n', encoding='utf-8',
+        )
+
+        async def launch(*args, **kwargs):
+            kwargs['env'] = {**kwargs['env'], 'HTTP_PROXY':'http://127.0.0.1:1',
+                             'HTTPS_PROXY':'http://127.0.0.1:1', 'NO_PROXY':'127.0.0.1,localhost'}
+            return await asyncio.create_subprocess_exec(*args, **kwargs)
+
+        statuses = asyncio.Queue()
+        selection = ModelSelection('fixture-model', 'high')
+
+        def start_foundation():
+            config = CodexSharedTransportConfig(True, home, workspace, 8)
+            transport = CodexSharedAppServerRuntime(config, _process_launcher=launch)
+            foundation = SharedCodexProviderFoundation(config, CodexGenerationConfig(True, workspace), _runtime=transport)
+            self.addAsyncCleanup(foundation.close)
+            self.runtime.foundation = foundation
+            foundation.generation.qualify = AsyncMock(return_value=selection)
+            return foundation, transport.scope(methods=frozenset({'thread/turns/list'}),
+                notifications=frozenset({'turn/completed'}), handler=lambda _method, params: statuses.put_nowait(params))
+
+        async def turn(generation, thread, question):
+            started = await generation.start_turn(thread_id=thread, client_message_id=uuid.uuid4().hex,
+                text=question, model=selection.model, reasoning_effort=selection.reasoning_effort)
+            completed = await asyncio.wait_for(statuses.get(), 10)
+            self.assertEqual((completed['threadId'], completed['turn']['id'], completed['turn']['status']),
+                             (thread, started.turn_id, 'completed'))
+            return started.turn_id
+
+        original_images = [padded_png(bytes([ord('A') + i]), MAX_IMAGE_BYTES) for i in range(MAX_IMAGES)]
+        attachments = []
+        for index, data in enumerate(original_images):
+            name = f'att-{index:014}.png'
+            (uploads / name).write_bytes(data)
+            attachments.append({'kind':'image','url':f'/uploads/{name}','mime':'image/png','size':len(data)})
+        question = '原提问含图'
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute('UPDATE messages SET text=?,meta=? WHERE id=5', (question, json.dumps(
+                {'api_session':'source','channel':'web','source':'relay','provider':'codex','attachments':attachments})))
+        self.runtime.upload_dir = uploads
+        image_input = load_image_web_message(self.relay, canonical_message_id=5, api_session='source', upload_dir=uploads)
+
+        foundation, _ = start_foundation()
+        native = await foundation.generation.start_thread(api_session='source', attempt_id='original',
+                                                           persona='persona', selection=selection)
+        turns = [await turn(foundation.generation, native.thread_id, value) for value in ('first', 'typo', image_input)]
+        with closing(store.connect(self.db)) as conn:
+            conn.execute('UPDATE codex_sessions SET thread_id=?,cwd=?,model_provider=? WHERE api_session=?',
+                         (native.thread_id, str(native.cwd), native.model_provider, 'source'))
+            for mid, tid in zip((1,3,5), turns):
+                conn.execute('UPDATE codex_generation_jobs SET turn_id=? WHERE canonical_message_id=?', (tid, mid))
+
+        rid = str(uuid.uuid4())
+        with closing(versions.connect(self.relay)) as conn:
+            preview, _, cuts = deletion.plan(conn, self.authority, 'source', 6)
+        async with foundation.activity_gate.control():
+            prepared = await cutover.prepare(self.runtime, self.relay, cuts, rid)
+            cutover.fence(self.db, rid, prepared)
+            deletion.commit(self.authority, self.relay, 'source', 6, rid, preview['plan'], native=prepared)
+            cutover.recover(self.relay, self.db)
+        self.assertEqual(len(observed), 3, 'deletion does not start a model request')
+        self.assertEqual(preview['following'], 0)
+        retained = store.get_session(self.db, 'source')
+        self.assertNotEqual(native.thread_id, retained['thread_id'])
+        await foundation.close()
+
+        restarted, scope = start_foundation()
+        await restarted.generation.resume_thread(thread_id=retained['thread_id'], model=retained['model'],
+            model_provider=retained['model_provider'], reasoning_effort=retained['reasoning_effort'], cwd=Path(retained['cwd']),
+            persona='persona')
+        kept_turns = await scope.request('thread/turns/list', {'threadId':retained['thread_id'],'itemsView':'summary'})
+        self.assertEqual({v['id'] for v in kept_turns['data']}, set(turns[:2]))
+        body = {'message_id':6, 'mode':'regenerate', 'request_id':str(uuid.uuid4())}
+        edge = versions.prepare(self.authority, 'source', body, relay_db=self.relay)
+        result = await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                                runtime=self.runtime, lock=RLock())
+        branch = result['created']['id']
+        versions.finish(self.authority, branch, relay_db=self.relay)
+        self.assertEqual(branch, edge['version_id'])
+        await turn(restarted.generation, store.get_session(self.db, branch)['thread_id'], image_input)
+        await turn(restarted.generation, retained['thread_id'], '删回答后的追问')
+
+        def question_parts(request):
+            return [parts for role, parts in request if role == 'user' and ('input_text', question) in parts]
+
+        self.assertEqual(len(question_parts(observed[2])), 1)
+        self.assertEqual(question_parts(observed[3]), question_parts(observed[2]))
+        self.assertEqual(question_parts(observed[4]), [[('input_text', question),
+            *[('input_image', hashlib.sha256(data).hexdigest()) for data in original_images]]])
+        self.assertTrue(all(('output_text', 'answer3') not in parts for request in observed[3:] for _, parts in request))
