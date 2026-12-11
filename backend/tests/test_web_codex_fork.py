@@ -24,7 +24,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name); self.relay = self.root / 'relay.db'; self.db = self.root / 'jobs.db'
         self.legacy = FakeLegacy({'sessions':[{'id':'source','title':'原会话','provider':'codex'}], 'active_session':'source'})
-        self.authority = WebSessionProviderAuthority(self.legacy); self.calls = []; self.fail = False
+        self.authority = WebSessionProviderAuthority(self.legacy); self.calls = []; self.fork_fails = False
         store.initialize(self.db)
         store.pin_session(self.db, api_session='source', model='fixture-model', model_provider='openai', reasoning_effort='high', persona_hash=hashlib.sha256(b'persona').hexdigest())
         with closing(store.connect(self.db)) as conn:
@@ -40,7 +40,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         async def qualify(*args): self.calls.append(('qualify',args))
         async def native_fork(**kwargs):
             self.calls.append(('fork',kwargs))
-            if self.fail: raise CodexGenerationError('codex_generation_unavailable')
+            if self.fork_fails: raise CodexGenerationError('codex_generation_unavailable')
             return SimpleNamespace(thread_id='native-'+kwargs['api_session'],cwd=self.root/kwargs['api_session'])
         self.runtime = SimpleNamespace(generation_enabled=True,config=SimpleNamespace(store_path=self.db),persona_loader=lambda:'persona',foundation=SimpleNamespace(activity_gate=CodexProcessActivityGate(),generation=SimpleNamespace(qualify=qualify,fork_thread=native_fork)))
         self.body = {'request_id':str(uuid.uuid4()),'message_id':4,'mode':'branch'}
@@ -93,7 +93,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         first=await self.fork(); replay=await self.fork()
         self.assertTrue(replay['duplicate']); self.assertEqual(first['created'],replay['created']); self.assertEqual(len(self.native_calls()),1)
         with self.assertRaisesRegex(ForkError,'fork_request_conflict'):await self.fork(message_id=2)
-        self.body['request_id']=str(uuid.uuid4()); self.fail=True
+        self.body['request_id']=str(uuid.uuid4()); self.fork_fails=True
         with self.assertRaisesRegex(ForkError,'codex_fork_unavailable'):await self.fork()
         with self.assertRaisesRegex(ForkError,'codex_fork_result_unknown'):await self.fork()
         self.assertEqual(len(self.native_calls()),2)

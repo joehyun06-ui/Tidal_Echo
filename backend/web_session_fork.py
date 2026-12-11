@@ -11,7 +11,10 @@ import json
 import sqlite3
 import uuid
 from contextlib import closing
+from pathlib import Path
 
+from .codex_canary_ingress import CodexCanaryIngressError
+from .codex_generation_images import validate_image_uploads
 from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
@@ -20,8 +23,21 @@ class ForkError(Exception):
         self.category, self.status = category, status
 
 
+def validate_resend_images(prompt, upload_dir: Path | None) -> None:
+    attachments = json.loads(prompt["meta"]).get("attachments")
+    if not attachments:
+        return
+    if (upload_dir is None or prompt["kind"] != "user" or not isinstance(attachments, list)
+            or any(not isinstance(item, dict) or item.get("kind") != "image" for item in attachments)):
+        raise ForkError("fork_attachment_resend_unavailable")
+    try:
+        validate_image_uploads(attachments, upload_dir)
+    except CodexCanaryIngressError:
+        raise ForkError("fork_history_attachment_unavailable") from None
+
+
 def fork_conversation(authority, session_id: str, body: object, *, relay_db: str,
-                      rewritten_reply: dict | None = None) -> dict:
+                      rewritten_reply: dict | None = None, upload_dir: Path | None = None) -> dict:
     if not isinstance(body, dict) or set(body) != {"request_id", "message_id", "mode"}:
         raise ForkError("invalid_fork_request", 400)
     try:
@@ -94,8 +110,7 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             if selected is None:
                 raise ForkError("fork_prompt_missing")
         if mode != "branch":
-            if retained is None and json.loads(selected["meta"]).get("attachments"):
-                raise ForkError("fork_attachment_resend_unavailable")
+            validate_resend_images(selected, upload_dir)
             rows = [r for r in rows if r["id"] < selected["id"]]
         if sum(len(r["text"])+len(r["meta"]) for r in rows) > 8*1024*1024:
             raise ForkError("fork_history_too_large", 413)
