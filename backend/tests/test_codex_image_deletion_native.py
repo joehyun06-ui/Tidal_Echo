@@ -20,6 +20,7 @@ from backend import web_message_rewrite as rewrite
 from backend import web_message_versions as versions
 from backend.codex_app_server_shared_transport import CodexSharedAppServerRuntime, CodexSharedTransportConfig
 from backend.codex_generation_images import MAX_IMAGE_BYTES, MAX_IMAGES, load_image_web_message
+from backend.web_session_fork import ForkError
 from backend.codex_generation_protocol import CodexGenerationConfig, ModelSelection
 from backend.codex_shared_provider_foundation import SharedCodexProviderFoundation
 from backend.tests import test_web_codex_fork as fixture
@@ -203,3 +204,61 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed[-1][-3:], [('user', exact_question),
                 ('assistant', [('output_text', '修订段落\r\n3')]), ('user', [('input_text', '改写后的追问')])])
         self.assertTrue(all(('output_text', 'answer3') not in parts for request in observed[3:] for _, parts in request))
+
+        with closing(versions.connect(self.relay)) as conn:
+            copied_question = versions.messages(conn, copied_session)[-2]['id']
+        prefix = observed[2][:-1]
+        version_histories = []
+
+        async def make_version(body):
+            return await fork_codex_conversation(self.authority, copied_session, body,
+                relay_db=self.relay, runtime=self.runtime, lock=RLock())
+
+        for mode, point, caption in [('edit', copied_question, ''), ('regenerate', copied_reply, question)]:
+            body = {'message_id':point, 'mode':mode, 'request_id':str(uuid.uuid4())}
+            edge = versions.prepare(self.authority, copied_session, body, relay_db=self.relay)
+            calls_before_version = len(observed)
+            original = uploads / 'att-00000000000000.png'
+            unavailable = original.with_suffix('.missing')
+            original.rename(unavailable)
+            try:
+                with self.assertRaisesRegex(ForkError, 'fork_history_attachment_unavailable'):
+                    await make_version(body)
+                self.assertIsNone(self.authority.row_for_session(edge['version_id']))
+            finally:
+                unavailable.rename(original)
+            saved = await make_version(body)
+            sid = saved['created']['id']
+            self.assertEqual(sid, edge['version_id'])
+            self.assertTrue((await make_version(body))['duplicate'])
+            self.assertEqual(len(observed), calls_before_version)
+            versions.finish(self.authority, sid, relay_db=self.relay, select=True)
+            with closing(versions.connect(self.relay)) as conn, conn:
+                self.assertEqual([row['text'] for row in versions.messages(conn, sid)],
+                                 ['first','answer1','typo','answer2'])
+                pending = conn.execute('INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)',
+                    ('2026-12-12','in','user',caption,json.dumps({'api_session':sid, 'channel':'web', 'source':'relay',
+                        'provider':'codex','attachments':attachments}))).lastrowid
+            prompt = load_image_web_message(self.relay, canonical_message_id=pending, api_session=sid, upload_dir=uploads)
+            await turn(restarted.generation, store.get_session(self.db,sid)['thread_id'], prompt)
+            expected = exact_question if caption else exact_question[1:]
+            self.assertEqual(observed[-1][:-1], prefix)
+            role, parts = observed[-1][-1]
+            # The App Server wraps local images with path annotations of its own.
+            actual = [(kind, value) for kind, value in parts if not (
+                kind == 'input_text' and (value.startswith('<image name=[Image #') or value == '</image>'))]
+            self.assertEqual((role, actual), ('user', expected))
+            version_histories.append((sid, observed[-1], f'answer{len(observed)}'))
+        with closing(versions.connect(self.relay)) as conn:
+            self.assertEqual([row['text'] for row in versions.messages(conn,copied_session)][-2:], [question,'answer3'])
+
+        await restarted.close()
+        after_versions, _ = start_foundation()
+        for sid, history, answer in version_histories:
+            pin = store.get_session(self.db, sid)
+            await resume(after_versions.generation, pin)
+            await turn(after_versions.generation, pin['thread_id'], '继续看这组原图')
+            self.assertEqual(observed[-1], [
+                *history, ('assistant', [('output_text', answer)]),
+                ('user', [('input_text', '继续看这组原图')]),
+            ])

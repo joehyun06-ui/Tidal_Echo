@@ -170,12 +170,14 @@ def _install_capability_route() -> None:
                 payload["web_sessions"]["providers"]["api"]["steer"] = relay_app.brain_target() == "loop"
                 payload["web_sessions"]["providers"]["api"]["message_delete"] = relay_app.brain_target() == "loop"
                 payload["web_sessions"]["providers"]["api"]["message_rewrite"] = relay_app.brain_target() == "loop"
+                payload["web_sessions"]["providers"]["api"]["message_image_versions"] = relay_app.brain_target() == "loop"
             if getattr(relay_app, "_CODEX_GENERATION_CONTROLS_INSTALLED", False):
                 codex = payload["web_sessions"]["providers"]["codex"]
                 codex["generation_controls"] = codex["create"]
                 codex["steer"] = codex["create"] and relay_app.brain_target() == "loop"
                 codex["message_delete"] = codex["steer"]
                 codex["message_rewrite"] = codex["create"] and relay_app.brain_target() == "loop"
+                codex["message_image_versions"] = codex["create"] and relay_app.brain_target() == "loop"
                 codex["image_input"] = codex["create"]
                 codex["text_only"] = not codex["create"]
             payload["session_context"] = bool(getattr(relay_app, "_WEB_SESSION_CONTEXT_INSTALLED", False) and relay_app.brain_target() == "loop")

@@ -5,6 +5,7 @@ import sqlite3
 import asyncio
 import os
 from contextlib import closing
+from pathlib import Path
 from .web_session_fork import ForkError, fork_conversation
 from . import web_message_versions as versions
 from .web_session_provider_authority import WebSessionProviderAuthorityError
@@ -27,8 +28,9 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
                         runtime=runtime, lock=lock,
                     )
                 else:
+                    upload_dir = Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads')
                     with lock:
-                        result = fork_conversation(authority, session_id, body, relay_db=legacy.RELAY_DB)
+                        result = fork_conversation(authority, session_id, body, relay_db=legacy.RELAY_DB, upload_dir=upload_dir)
                 from .web_session_context import copy_branch
                 with lock:
                     copy_branch(legacy.RELAY_DB, session_id, result['created']['id'])

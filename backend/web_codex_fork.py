@@ -17,7 +17,7 @@ from . import codex_generation_store as store
 from .codex_canary_ingress import CodexCanaryIngressError
 from .codex_generation_images import load_history_images
 from .codex_generation_protocol import CodexGenerationError
-from .web_session_fork import ForkError
+from .web_session_fork import ForkError, validate_resend_images
 
 
 def _request(body):
@@ -95,16 +95,16 @@ def _prefix(conn, store_path, session_id, body):
     # A native fork ends at a completed turn. Branching from a user message
     # therefore keeps that question as a draft instead of including its answer.
     if mode != "branch" or selected["direction"] == "in":
-        if retained is None and json.loads(prompt["meta"]).get("attachments"):
-            raise ForkError("fork_attachment_resend_unavailable")
         if mode == "branch":
+            if json.loads(prompt["meta"]).get("attachments"):
+                raise ForkError("fork_attachment_resend_unavailable")
             draft = prompt["text"]
         kept = [r for r in rows if r["id"] < prompt["id"]]
     else:
         kept = rows
     bindings = prefix_bindings(conn, store_path, session_id, rows)
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
-    return kept, bindings, draft
+    return kept, bindings, draft, prompt if mode != "branch" else None
 
 
 def prefix_bindings(conn, store_path, session_id, rows):
@@ -266,7 +266,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         return result
                     if receipt and receipt["phase"] == "dispatching":
                         raise ForkError("codex_fork_result_unknown")
-                    rows, bindings, draft = _prefix(conn, runtime.config.store_path, session_id, body)
+                    rows, bindings, draft, resend_prompt = _prefix(conn, runtime.config.store_path, session_id, body)
                     if rewritten is not None:
                         if body["mode"] != "branch" or len(rows) < 2 or rows[-1]["text"] != rewritten["source"]:
                             raise ForkError("rewrite_source_changed")
@@ -274,6 +274,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             raise ForkError("fork_attachment_resend_unavailable")
                     native = json.loads(receipt["native"]) if receipt else None
             if not receipt:
+                if resend_prompt is not None:
+                    await asyncio.to_thread(validate_resend_images, resend_prompt, getattr(runtime, "upload_dir", None))
                 rewritten_images = await _history_images(runtime, rows[-2]) if rewritten is not None else None
                 await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
                 # Persist before crossing the process boundary; no RPC retry on

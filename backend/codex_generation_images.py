@@ -104,6 +104,11 @@ def _image_uploads(attachments, upload_dir: Path):
         yield _read_image(attachment, upload_dir)
 
 
+def validate_image_uploads(attachments, upload_dir: Path) -> None:
+    for _ in _image_uploads(attachments, upload_dir):
+        pass
+
+
 def load_history_images(attachments, upload_dir: Path) -> list[dict]:
     return [{"type": "input_image", "detail": "auto",
              "image_url": f"data:{image.mime};base64,{base64.b64encode(data).decode('ascii')}"}
