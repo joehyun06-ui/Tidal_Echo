@@ -38,7 +38,12 @@ async def prepare(runtime, relay_db, cuts, rid):
             cutovers.append((sid, pin, rows, bindings, prompt))
     prepared = []
     for sid, pin, rows, bindings, prompt in cutovers:
-        new = await _copy_native_prefix(runtime, pin, sid, persona, rows, bindings, None, attempt_id=rid)
+        try:
+            new = await _copy_native_prefix(runtime, pin, sid, persona, rows, bindings, None, attempt_id=rid)
+        except ForkError as error:
+            if error.category == "fork_history_attachment_unavailable":
+                raise ForkError("message_delete_attachment_unavailable") from None
+            raise
         prepared.append((sid, pin["thread_id"], new.get("thread_id"), new.get("cwd"), prompt))
     return prepared
 

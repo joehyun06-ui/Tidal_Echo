@@ -139,7 +139,7 @@ def _image_history_header(message: Mapping[str, object]) -> Mapping[str, object]
         return None
     params = message.get("params")
     items = params.get("items") if isinstance(params, dict) else None
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+    if not isinstance(items, list) or len(items) not in (1, 2) or not isinstance(items[0], dict):
         return None
     item = items[0]
     content = item.get("content")
@@ -169,7 +169,17 @@ def _image_history_header(message: Mapping[str, object]) -> Mapping[str, object]
         header_parts.append({**part, "image_url": url[:prefix.end()]})
     if image_count > MAX_IMAGES or len(content) - image_count > 1:
         raise ValueError
-    return {**message, "params": {**params, "items": [{**item, "content": header_parts}]}}
+    if len(items) == 2:
+        answer = items[1]
+        if (not isinstance(answer, dict) or set(answer) != {"type", "role", "content"}
+                or answer["type"] != "message" or answer["role"] != "assistant"):
+            raise ValueError
+        output = answer["content"]
+        if not isinstance(output, list) or len(output) != 1 or not isinstance(output[0], dict):
+            raise ValueError
+        if set(output[0]) != {"type", "text"} or output[0]["type"] != "output_text" or not isinstance(output[0]["text"], str):
+            raise ValueError
+    return {**message, "params": {**params, "items": [{**item, "content": header_parts}, *items[1:]]}}
 
 
 def _image_history_chunks(message: Mapping[str, object]):

@@ -203,6 +203,12 @@ class SharedTransportTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(CodexTransportError, "codex_app_server_protocol_error"):
                 await scope.request("thread/inject_items", {"threadId":"thread-1", "items":[
                     {"type":"message", "role":"user", "content":content}]})
+        user = {"type":"message", "role":"user", "content":[image]}
+        for answer in (user, {"type":"message", "role":"assistant", "content":[image]},
+                       {"type":"message", "role":"assistant", "content":[
+                           {"type":"output_text", "text":"a" * (1024 * 1024)}]}):
+            with self.assertRaisesRegex(CodexTransportError, "codex_app_server_protocol_error"):
+                await scope.request("thread/inject_items", {"threadId":"thread-1", "items":[user, answer]})
         self.assertEqual((await scope.request("account/read", {}))["account"]["type"], "chatgpt")
 
     async def test_partial_history_frame_timeout_reaps_the_pipe_before_the_next_request(self):
