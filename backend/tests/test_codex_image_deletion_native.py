@@ -1,4 +1,4 @@
-"""Run retained-image deletion against the pinned App Server and a loopback model."""
+"""Exercise retained-image history with the pinned App Server and a loopback model."""
 import asyncio
 import base64
 from contextlib import closing
@@ -16,6 +16,7 @@ import zlib
 from backend import codex_generation_store as store
 from backend import web_codex_message_cutover as cutover
 from backend import web_message_deletion as deletion
+from backend import web_message_rewrite as rewrite
 from backend import web_message_versions as versions
 from backend.codex_app_server_shared_transport import CodexSharedAppServerRuntime, CodexSharedTransportConfig
 from backend.codex_generation_images import MAX_IMAGE_BYTES, MAX_IMAGES, load_image_web_message
@@ -36,7 +37,7 @@ def padded_png(label, size):
 class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixture.WebCodexForkTests.setUp
 
-    async def test_delete_and_regenerate_preserves_images_through_native_restart(self):
+    async def test_rewrite_delete_and_regenerate_preserve_images_through_native_restart(self):
         observed = []
 
         async def provider(reader, writer):
@@ -104,6 +105,11 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                              (thread, started.turn_id, 'completed'))
             return started.turn_id
 
+        async def resume(generation, pin):
+            await generation.resume_thread(thread_id=pin['thread_id'], model=pin['model'],
+                model_provider=pin['model_provider'], reasoning_effort=pin['reasoning_effort'], cwd=Path(pin['cwd']),
+                persona='persona')
+
         original_images = [padded_png(bytes([ord('A') + i]), MAX_IMAGE_BYTES) for i in range(MAX_IMAGES)]
         attachments = []
         for index, data in enumerate(original_images):
@@ -127,6 +133,33 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             for mid, tid in zip((1,3,5), turns):
                 conn.execute('UPDATE codex_generation_jobs SET turn_id=? WHERE canonical_message_id=?', (tid, mid))
 
+        # Use an independent copy so the tail-delete assertion still exercises
+        # the original conversation and the two branches can diverge.
+        original_copy = await fork_codex_conversation(self.authority, 'source',
+            {'message_id':6,'mode':'branch','request_id':str(uuid.uuid4())},
+            relay_db=self.relay, runtime=self.runtime, lock=RLock())
+        copied_session = original_copy['created']['id']
+        with closing(versions.connect(self.relay)) as conn:
+            copied_reply = versions.messages(conn, copied_session)[-1]['id']
+        request, edge, replacement = rewrite.prepare_save(self.authority, copied_session,
+            {'request_id':str(uuid.uuid4()),'message_id':copied_reply,'start':0,'end':6,
+             'source_sha256':hashlib.sha256(b'answer3').hexdigest(),'replacement':'修订段落\r\n'},
+            relay_db=self.relay, provider='codex')
+        saved = await fork_codex_conversation(self.authority, copied_session, {**request,'mode':'branch'},
+            relay_db=self.relay, runtime=self.runtime, lock=RLock(), rewritten=replacement)
+        rewritten_session = saved['created']['id']
+        versions.finish(self.authority, rewritten_session, relay_db=self.relay)
+        self.assertEqual(rewritten_session, edge['version_id'])
+        with closing(versions.connect(self.relay)) as conn:
+            saved_question, saved_reply = versions.messages(conn, rewritten_session)[-2:]
+            self.assertEqual(json.loads(saved_question['meta'])['attachments'], attachments)
+            self.assertEqual(saved_reply['text'], '修订段落\r\n3')
+            self.assertEqual(versions.messages(conn, copied_session)[-1]['text'], 'answer3')
+        copied_rewrite = await fork_codex_conversation(self.authority, rewritten_session,
+            {'message_id':saved_reply['id'],'mode':'branch','request_id':str(uuid.uuid4())},
+            relay_db=self.relay, runtime=self.runtime, lock=RLock())
+        self.assertEqual(len(observed), 3, 'saving or copying a rewrite does not start a model request')
+
         rid = str(uuid.uuid4())
         with closing(versions.connect(self.relay)) as conn:
             preview, _, cuts = deletion.plan(conn, self.authority, 'source', 6)
@@ -142,9 +175,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         await foundation.close()
 
         restarted, scope = start_foundation()
-        await restarted.generation.resume_thread(thread_id=retained['thread_id'], model=retained['model'],
-            model_provider=retained['model_provider'], reasoning_effort=retained['reasoning_effort'], cwd=Path(retained['cwd']),
-            persona='persona')
+        await resume(restarted.generation, retained)
         kept_turns = await scope.request('thread/turns/list', {'threadId':retained['thread_id'],'itemsView':'summary'})
         self.assertEqual({v['id'] for v in kept_turns['data']}, set(turns[:2]))
         body = {'message_id':6, 'mode':'regenerate', 'request_id':str(uuid.uuid4())}
@@ -162,6 +193,13 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(question_parts(observed[2])), 1)
         self.assertEqual(question_parts(observed[3]), question_parts(observed[2]))
-        self.assertEqual(question_parts(observed[4]), [[('input_text', question),
-            *[('input_image', hashlib.sha256(data).hexdigest()) for data in original_images]]])
+        exact_question = [('input_text', question), *[('input_image', hashlib.sha256(data).hexdigest())
+                                                     for data in original_images]]
+        self.assertEqual(question_parts(observed[4]), [exact_question])
+        for sid in (rewritten_session, copied_rewrite['created']['id']):
+            pin = store.get_session(self.db, sid)
+            await resume(restarted.generation, pin)
+            await turn(restarted.generation, pin['thread_id'], '改写后的追问')
+            self.assertEqual(observed[-1][-3:], [('user', exact_question),
+                ('assistant', [('output_text', '修订段落\r\n3')]), ('user', [('input_text', '改写后的追问')])])
         self.assertTrue(all(('output_text', 'answer3') not in parts for request in observed[3:] for _, parts in request))

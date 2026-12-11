@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import sqlite3
@@ -146,11 +147,54 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.native_calls()[-1]['last_turn_id'], 'turn-1')
         self.assertEqual(self.calls[-1], ('append', ('typo', 'an  好\r\ner2')))
 
+    async def test_rewrite_of_image_only_prompt_can_retry_after_upload_is_restored(self):
+        from backend import web_message_rewrite as rewrite, web_message_versions as versions
+        from unittest.mock import AsyncMock
+
+        raw = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGO4t/3YtrMHGCAUAEEWCT3AjKoyAAAAAElFTkSuQmCC')
+        self.runtime.upload_dir = self.root / 'uploads'
+        self.runtime.upload_dir.mkdir()
+        filename = 'att-abcdefghijklmn.png'
+        attachments = [{'kind':'image','url':f'/uploads/{filename}','mime':'image/png','size':len(raw)}]
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET text='',meta=json_set(meta,'$.attachments',json(?)) WHERE id=3",
+                         (json.dumps(attachments),))
+        self.runtime.foundation.generation.append_exchange = AsyncMock()
+        body = {'request_id':self.body['request_id'],'message_id':4,'start':2,'end':4,
+                'source_sha256':hashlib.sha256(b'answer2').hexdigest(),'replacement':'新词'}
+
+        async def save():
+            req, edge, rewritten = rewrite.prepare_save(self.authority, 'source', body, relay_db=self.relay, provider='codex')
+            result = await fork_codex_conversation(self.authority, 'source', {**req, 'mode':'branch'},
+                relay_db=self.relay, runtime=self.runtime, lock=RLock(), rewritten=rewritten)
+            versions.finish(self.authority, edge['version_id'], relay_db=self.relay)
+            return result
+
+        with self.assertRaisesRegex(ForkError, 'fork_history_attachment_unavailable'):
+            await save()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(versions.public_state(self.authority, relay_db=self.relay)['versions'], [])
+        self.assertEqual(self.rows('source')[3]['text'], 'answer2')
+        (self.runtime.upload_dir / filename).write_bytes(raw)
+        result = await save()
+        target = result['created']['id']
+        copied = self.rows(target)
+        self.assertEqual([r['text'] for r in copied], ['first','answer1','','an新词er2'])
+        self.assertEqual(json.loads(copied[-2]['meta'])['attachments'], attachments)
+        self.runtime.foundation.generation.append_exchange.assert_awaited_once_with(
+            'native-'+target, '', 'an新词er2', image_content=[{
+                'type':'input_image','detail':'auto','image_url':'data:image/png;base64,'+base64.b64encode(raw).decode()}])
+        self.assertTrue((await save())['duplicate'])
+        self.assertEqual(len(self.native_calls()), 1)
+
     async def test_isolated_preview_only_sends_selection_and_correlates_early_completion(self):
         from backend import web_message_rewrite as rewrite
         from unittest.mock import AsyncMock
         self.legacy.RELAY_DB = self.relay
         self.runtime.foundation.generation.config = SimpleNamespace(enabled=True, workspace_root=self.root)
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET meta=json_set(meta,'$.attachments',json(?)) WHERE id=3",
+                         (json.dumps([{'kind':'image','url':'/uploads/att-abcdefghijklmn.png'}]),))
         final = '   新句\r\n'
         def scope(**options):
             async def request(method, params):
@@ -169,6 +213,8 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
                             'sandbox':{'type':'readOnly'},'approvalPolicy':'never'}
                 if method == 'turn/start':
                     self.assertEqual(params['threadId'], 'preview')
+                    self.assertEqual(len(params['input']), 1)
+                    self.assertEqual(params['input'][0]['type'], 'text')
                     self.assertEqual(json.loads(params['input'][0]['text']),
                                      {'selected_passage':'sw','editing_request':'简洁'})
                     options['handler']('item/completed', {'threadId':'preview','turnId':'turn-preview',

@@ -523,16 +523,17 @@ class CodexGenerationProtocol:
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         return ThreadStartResult(fork_id, model, model_provider, reasoning_effort, cwd)
 
-    async def append_exchange(self, thread_id: str, question: str, answer: str) -> None:
-        items = [{"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
-                 for role, kind, text in (("user", "input_text", question), ("assistant", "output_text", answer))]
-        await self._append_history(thread_id, items)
+    async def append_exchange(self, thread_id: str, question: str, answer: str, *, image_content=()) -> None:
+        await self._append_history(thread_id, question, answer=answer, image_content=image_content)
 
     async def append_user_message(self, thread_id: str, question: str, *, image_content=()) -> None:
-        content = ([{"type": "input_text", "text": question}] if question else []) + list(image_content)
-        await self._append_history(thread_id, [{"type": "message", "role": "user", "content": content}])
+        await self._append_history(thread_id, question, image_content=image_content)
 
-    async def _append_history(self, thread_id, items):
+    async def _append_history(self, thread_id, question, *, answer=None, image_content=()):
+        content = ([{"type": "input_text", "text": question}] if question or not image_content else []) + list(image_content)
+        items = [{"type": "message", "role": "user", "content": content}]
+        if answer is not None:
+            items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}]})
         if await self._request("thread/inject_items", {"threadId": _safe_id(thread_id, "codex_generation_thread_invalid"),
                                                       "items": items}) != {}:
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")

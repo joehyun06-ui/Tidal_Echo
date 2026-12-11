@@ -177,7 +177,21 @@ def _bind_target(store_path, target, source_pin, native):
             raise
 
 
-async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten, *, attempt_id=None):
+async def _history_images(runtime, question):
+    attachments = json.loads(question["meta"]).get("attachments")
+    if not attachments:
+        return []
+    upload_dir = getattr(runtime, "upload_dir", None)
+    if upload_dir is None:
+        raise ForkError("fork_history_attachment_unavailable")
+    try:
+        return await asyncio.to_thread(load_history_images, attachments, upload_dir)
+    except CodexCanaryIngressError:
+        raise ForkError("fork_history_attachment_unavailable") from None
+
+
+async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten, *, attempt_id=None,
+                              rewritten_images=None):
     """Fork at the last retained native turn, then replay preserved injected items."""
     generation = runtime.foundation.generation
     attempt = attempt_id or target
@@ -203,25 +217,17 @@ async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rew
         if thread.model_provider != pin["model_provider"]:
             raise ForkError("fork_provider_mismatch")
     for i, (question, reply, _) in enumerate(units[boundary+1:], start=boundary+1):
+        replaced = rewritten is not None and i == len(units)-1
+        images = rewritten_images if replaced and rewritten_images is not None else await _history_images(runtime, question)
+        media = {"image_content": images} if images else {}
         if reply is None:
-            attachments = json.loads(question["meta"]).get("attachments")
-            if attachments:
-                upload_dir = getattr(runtime, "upload_dir", None)
-                if upload_dir is None:
-                    raise ForkError("message_delete_attachment_unavailable")
-                try:
-                    images = await asyncio.to_thread(load_history_images, attachments, upload_dir)
-                except CodexCanaryIngressError:
-                    raise ForkError("message_delete_attachment_unavailable") from None
-                await generation.append_user_message(thread.thread_id, question["text"], image_content=images)
-                del images
-            elif not question["text"].strip():
+            if not images and not question["text"].strip():
                 raise ForkError("message_delete_native_prompt_unavailable")
-            else:
-                await generation.append_user_message(thread.thread_id, question["text"])
+            await generation.append_user_message(thread.thread_id, question["text"], **media)
         else:
-            text = rewritten["text"] if rewritten is not None and i == len(units)-1 else reply["text"]
-            await generation.append_exchange(thread.thread_id, question["text"], text)
+            text = rewritten["text"] if replaced else reply["text"]
+            await generation.append_exchange(thread.thread_id, question["text"], text, **media)
+        del images, media
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
 
@@ -264,17 +270,19 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                     if rewritten is not None:
                         if body["mode"] != "branch" or len(rows) < 2 or rows[-1]["text"] != rewritten["source"]:
                             raise ForkError("rewrite_source_changed")
-                        if json.loads(rows[-2]["meta"]).get("attachments") or rows[-2]["kind"] != "user":
+                        if rows[-2]["kind"] != "user":
                             raise ForkError("fork_attachment_resend_unavailable")
                     native = json.loads(receipt["native"]) if receipt else None
             if not receipt:
+                rewritten_images = await _history_images(runtime, rows[-2]) if rewritten is not None else None
                 await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
                 # Persist before crossing the process boundary; no RPC retry on
                 # timeout/restart, even if the upstream created an orphan thread.
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("INSERT INTO web_codex_forks VALUES (?,?,?,?)", (target, fingerprint, "dispatching", "{}"))
                 native = {"contract": {key: pin[key] for key in ("model", "model_provider", "reasoning_effort", "persona_hash")}}
-                native.update(await _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten))
+                native.update(await _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten,
+                                                        rewritten_images=rewritten_images))
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("UPDATE web_codex_forks SET phase='ready',native=? WHERE target=?", (json.dumps(native), target))
             with lock:
