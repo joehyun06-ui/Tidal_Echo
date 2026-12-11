@@ -14,6 +14,7 @@ import uuid
 from contextlib import closing
 
 from . import codex_generation_store as store
+from . import web_codex_voice as voice
 from .codex_canary_ingress import CodexCanaryIngressError
 from .codex_generation_images import MAX_IMAGES, load_history_images
 from .codex_generation_protocol import CodexGenerationError
@@ -121,21 +122,22 @@ def _prefix(conn, store_path, session_id, body):
         kept = [r for r in rows if r["id"] < prompt["id"]]
     else:
         kept = rows
-    bindings = prefix_bindings(conn, store_path, session_id, rows)
+    bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows)
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
     draft = _branch_draft(selected, body.get("image_draft")) if mode == "branch" else {}
-    return kept, bindings, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
+    return kept, bindings, voice_metadata, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
 
 
 def prefix_bindings(conn, store_path, session_id, rows):
     bindings = {}
+    voice_metadata = {}
     with closing(store.connect(store_path)) as jobs:
         for row in rows:
             copied = conn.execute(
                 "SELECT turn_id FROM web_codex_fork_turns WHERE message_id=?", (row["id"],),
             ).fetchone()
             job = jobs.execute(
-                "SELECT turn_id,status FROM codex_generation_jobs WHERE api_session=? "
+                "SELECT turn_id,status,input_digest,canonical_message_id FROM codex_generation_jobs WHERE api_session=? "
                 "AND (canonical_message_id=? OR assistant_message_id=?)",
                 (session_id, row["id"], row["id"]),
             ).fetchone()
@@ -143,7 +145,16 @@ def prefix_bindings(conn, store_path, session_id, rows):
                 bindings[row["id"]] = copied["turn_id"]
             elif job and job["status"] == "completed" and job["turn_id"]:
                 bindings[row["id"]] = job["turn_id"]
-    return bindings
+            meta = json.loads(row["meta"])
+            if voice.is_voice(row, meta):
+                if job and job["status"] == "completed" and job["canonical_message_id"] == row["id"]:
+                    voice_metadata[row["id"]] = voice.copy_metadata(meta, job["input_digest"])
+                elif copied and meta.get("source") == "web_fork":
+                    if meta.get(voice.DIGEST_KEY):
+                        voice_metadata[row["id"]] = voice.copy_metadata(meta, meta[voice.DIGEST_KEY])
+                    else:
+                        voice_metadata[row["id"]] = voice.previous_copy_metadata(conn, jobs, row, meta, copied["turn_id"])
+    return bindings, voice_metadata
 
 
 def history_units(rows, bindings):
@@ -210,25 +221,41 @@ async def _history_images(runtime, question):
         raise ForkError("fork_history_attachment_unavailable") from None
 
 
-async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten, *, attempt_id=None,
-                              rewritten_images=None):
-    """Fork at the last retained native turn, then replay preserved injected items."""
-    generation = runtime.foundation.generation
-    attempt = attempt_id or target
+def _native_plan(rows, bindings, target, rewritten):
     native_rows = rows[:-2] if rewritten is not None else rows
     units = list(history_units(native_rows, bindings))
     if rewritten is not None:
         question, reply = rows[-2:]
         units.append((question, reply, "rewrite:" + target))
-    if not units:
+    boundary = next((i for i in range(len(units)-1, -1, -1)
+                     if not units[i][2].startswith(("rewrite:", "prompt:"))), -1)
+    return units[boundary][2] if boundary >= 0 else None, units[boundary+1:]
+
+
+async def prepare_voice_history(runtime, plan, voice_metadata):
+    texts = {}
+    for question, _, _ in plan[1]:
+        meta = json.loads(question["meta"])
+        if voice.is_voice(question, meta):
+            evidence = voice_metadata.get(question["id"], {})
+            texts[question["id"]] = await asyncio.to_thread(voice.history_text, question, {**meta, **evidence},
+                evidence.get(voice.DIGEST_KEY), getattr(runtime, "upload_dir", None))
+    return texts
+
+
+async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts, *, attempt_id=None,
+                              rewritten_images=None):
+    """Fork at the last retained native turn, then replay preserved injected items."""
+    generation = runtime.foundation.generation
+    attempt = attempt_id or target
+    boundary, suffix = plan
+    if not boundary and not suffix:
         return {}
     if not pin["thread_id"]:
         raise ForkError("codex_fork_history_unavailable")
-    boundary = next((i for i in range(len(units)-1, -1, -1)
-                     if not units[i][2].startswith(("rewrite:", "prompt:"))), -1)
-    if boundary >= 0:
+    if boundary is not None:
         thread = await generation.fork_thread(
-            thread_id=pin["thread_id"], last_turn_id=units[boundary][2],
+            thread_id=pin["thread_id"], last_turn_id=boundary,
             api_session=target, attempt_id=attempt, model=pin["model"], model_provider=pin["model_provider"],
             reasoning_effort=pin["reasoning_effort"], persona=persona)
     else:
@@ -236,17 +263,23 @@ async def _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rew
         thread = await generation.start_thread(api_session=target, attempt_id=attempt, persona=persona, selection=selection)
         if thread.model_provider != pin["model_provider"]:
             raise ForkError("fork_provider_mismatch")
-    for i, (question, reply, _) in enumerate(units[boundary+1:], start=boundary+1):
-        replaced = rewritten is not None and i == len(units)-1
-        images = rewritten_images if replaced and rewritten_images is not None else await _history_images(runtime, question)
+    for i, (question, reply, _) in enumerate(suffix):
+        replaced = rewritten is not None and i == len(suffix)-1
+        user_text = voice_texts.get(question["id"], question["text"])
+        if question["id"] in voice_texts:
+            images = []
+        elif replaced and rewritten_images is not None:
+            images = rewritten_images
+        else:
+            images = await _history_images(runtime, question)
         media = {"image_content": images} if images else {}
         if reply is None:
-            if not images and not question["text"].strip():
+            if not images and not user_text.strip():
                 raise ForkError("message_delete_native_prompt_unavailable")
-            await generation.append_user_message(thread.thread_id, question["text"], **media)
+            await generation.append_user_message(thread.thread_id, user_text, **media)
         else:
             text = rewritten["text"] if replaced else reply["text"]
-            await generation.append_exchange(thread.thread_id, question["text"], text, **media)
+            await generation.append_exchange(thread.thread_id, user_text, text, **media)
         del images, media
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
@@ -287,24 +320,26 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         return result
                     if receipt and receipt["phase"] == "dispatching":
                         raise ForkError("codex_fork_result_unknown")
-                    rows, bindings, draft, resend_prompt = _prefix(conn, runtime.config.store_path, session_id, body)
+                    rows, bindings, voice_metadata, draft, resend_prompt = _prefix(conn, runtime.config.store_path, session_id, body)
                     if rewritten is not None:
                         if body["mode"] != "branch" or len(rows) < 2 or rows[-1]["text"] != rewritten["source"]:
                             raise ForkError("rewrite_source_changed")
-                        if rows[-2]["kind"] != "user":
-                            raise ForkError("fork_attachment_resend_unavailable")
                     native = json.loads(receipt["native"]) if receipt else None
             if resend_prompt is not None and (not receipt or draft.get("draft_attachments")):
                 await asyncio.to_thread(validate_resend_images, resend_prompt, getattr(runtime, "upload_dir", None))
+            plan = _native_plan(rows, bindings, target, rewritten)
+            voice_texts = await prepare_voice_history(runtime, plan, voice_metadata)
             if not receipt:
-                rewritten_images = await _history_images(runtime, rows[-2]) if rewritten is not None else None
+                rewritten_images = None
+                if rewritten is not None and rows[-2]["id"] not in voice_texts:
+                    rewritten_images = await _history_images(runtime, rows[-2])
                 await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
                 # Persist before crossing the process boundary; no RPC retry on
                 # timeout/restart, even if the upstream created an orphan thread.
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("INSERT INTO web_codex_forks VALUES (?,?,?,?)", (target, fingerprint, "dispatching", "{}"))
                 native = {"contract": {key: pin[key] for key in ("model", "model_provider", "reasoning_effort", "persona_hash")}}
-                native.update(await _copy_native_prefix(runtime, pin, target, persona, rows, bindings, rewritten,
+                native.update(await _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts,
                                                         rewritten_images=rewritten_images))
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("UPDATE web_codex_forks SET phase='ready',native=? WHERE target=?", (json.dumps(native), target))
@@ -333,7 +368,10 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             meta = {"api_session": target, "source": "web_fork", "provider": "codex",
                                     "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
                             text, binding = row["text"], bindings[row["id"]]
-                            attachments = json.loads(row["meta"]).get("attachments")
+                            source_meta = json.loads(row["meta"])
+                            if voice.is_voice(row, source_meta):
+                                meta.update(voice_metadata.get(row["id"]) or voice.copy_metadata(source_meta, None))
+                            attachments = source_meta.get("attachments")
                             if attachments:
                                 meta["attachments"] = attachments
                             if rewritten is not None and row["id"] in (rows[-2]["id"], rows[-1]["id"]):

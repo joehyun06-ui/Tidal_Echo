@@ -218,6 +218,105 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await save())['duplicate'])
         self.assertEqual(len(self.native_calls()), 1)
 
+    async def test_voice_rewrite_requires_verified_transcript_and_original_recording(self):
+        from backend import web_message_rewrite as rewrite, web_message_versions as versions
+        from backend import web_session_context as context
+        from unittest.mock import AsyncMock
+
+        self.runtime.upload_dir = self.root
+        recording = self.root / 'voice-abcdefghijklmn.webm'
+        recording.write_bytes(b'recorded bytes')
+        attachment = dict(url='/relay/uploads/'+recording.name, kind='audio', mime='audio/webm;codecs=opus',
+                          size=recording.stat().st_size)
+        snapshot = context.snapshot(self.relay, 'source')
+        text = '🎤 第一句。\n第二句。'
+        meta = dict(api_session='source', voice=True, transcribed=True, attachments=[attachment],
+                    **{context.META_KEY:snapshot})
+        submitted = context.prompt(meta) + '\n\n【当前用户消息】\n' + text.removeprefix('🎤 ')
+        digest = hashlib.sha256(submitted.encode()).hexdigest()
+        def replace_meta(**changes):
+            with sqlite3.connect(self.relay) as conn:
+                conn.execute("UPDATE messages SET kind='voice',text=?,meta=? WHERE id=3",
+                             (text, json.dumps({**meta, **changes})))
+        replace_meta()
+        self.runtime.foundation.generation.append_exchange = AsyncMock()
+        body = dict(request_id=self.body['request_id'], message_id=4, start=2, end=4,
+                    source_sha256=hashlib.sha256(b'answer2').hexdigest(), replacement='新词')
+        async def save():
+            req, edge, rewritten = rewrite.prepare_save(self.authority, 'source', body, relay_db=self.relay, provider='codex')
+            result = await fork_codex_conversation(self.authority, 'source', {**req,'mode':'branch'},
+                relay_db=self.relay, runtime=self.runtime, lock=RLock(), rewritten=rewritten)
+            versions.finish(self.authority, edge['version_id'], relay_db=self.relay)
+            return result['created']['id']
+
+        # A visible transcript or a digest supplied on a source message alone
+        # cannot establish which input this session actually sent.
+        replace_meta(voice_input_sha256=digest)
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_transcript_unavailable'):
+            await save()
+        with closing(store.connect(self.db)) as conn:
+            conn.execute("UPDATE codex_generation_jobs SET input_digest=? WHERE canonical_message_id=3", (digest,))
+        replace_meta(transcribed=False)
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_transcript_unavailable'):
+            await save()
+        for attachments in ([], [dict(attachment, size=1)], [dict(attachment, url='https://other.invalid/voice.wav')],
+                            [dict(attachment, url='/uploads/../'+recording.name)], [attachment, attachment]):
+            replace_meta(attachments=attachments)
+            with self.assertRaisesRegex(ForkError, 'rewrite_voice_recording_unavailable'):
+                await save()
+        self.assertFalse(self.calls)
+        self.assertEqual(versions.public_state(self.authority, relay_db=self.relay)['versions'], [])
+        self.assertEqual(self.rows('source')[3]['text'], 'answer2')
+        replace_meta()
+        target = await save()
+        self.runtime.foundation.generation.append_exchange.assert_awaited_once_with('native-'+target, submitted, 'an新词er2')
+        copied = self.rows(target)
+        self.assertEqual(json.loads(copied[-2]['meta'])['attachments'], [attachment])
+        hidden = recording.with_suffix('.hidden')
+        recording.rename(hidden)
+        branch_request = str(uuid.uuid4())
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_recording_unavailable'):
+            await self.fork(source=target, message_id=copied[-1]['id'], request_id=branch_request)
+        hidden.rename(recording)
+        child = await self.fork(source=target, message_id=copied[-1]['id'], request_id=branch_request)
+        self.runtime.foundation.generation.append_exchange.assert_awaited_with(
+            'native-'+child['created']['id'], submitted, 'an新词er2')
+
+    async def test_rewrite_recovers_old_copy_only_from_the_bound_matching_recording(self):
+        from unittest.mock import AsyncMock
+        from backend import web_message_rewrite as rewrite
+
+        self.runtime.upload_dir = self.root
+        self.runtime.foundation.generation.append_exchange = AsyncMock()
+        recording = self.root / 'voice-abcdefghijklmn.wav'
+        recording.write_bytes(b'audio')
+        attachment = dict(url='/uploads/'+recording.name, kind='audio', mime='audio/wav', size=5)
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET kind='voice',meta=json_set(meta,'$.transcribed',json('true'),"
+                         "'$.attachments',json(?)) WHERE id=3", (json.dumps([attachment]),))
+        with closing(store.connect(self.db)) as conn:
+            conn.execute("UPDATE codex_generation_jobs SET input_digest=? WHERE canonical_message_id=3",
+                         (hashlib.sha256(b'typo').hexdigest(),))
+        source = (await self.fork())['created']['id']
+        question, reply = self.rows(source)[-2:]
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET meta=json_remove(meta,'$.transcribed','$.voice_input_sha256') WHERE id=?",
+                         (question['id'],))
+        body = dict(message_id=reply['id'], request_id=str(uuid.uuid4()), start=0, end=2,
+                    source_sha256=hashlib.sha256(b'answer2').hexdigest(), replacement='新')
+        request, _, changed = rewrite.prepare_save(self.authority, source, body, relay_db=self.relay, provider='codex')
+        async def save():
+            return await fork_codex_conversation(self.authority, source, {**request, 'mode':'branch'},
+                relay_db=self.relay, runtime=self.runtime, lock=RLock(), rewritten=changed)
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET text='other' WHERE id=?", (question['id'],))
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_transcript_unavailable'):
+            await save()
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET text='typo' WHERE id=?", (question['id'],))
+        target = (await save())['created']['id']
+        self.runtime.foundation.generation.append_exchange.assert_awaited_once_with('native-'+target, 'typo', '新swer2')
+
     async def test_isolated_preview_only_sends_selection_and_correlates_early_completion(self):
         from backend import web_message_rewrite as rewrite
         from unittest.mock import AsyncMock

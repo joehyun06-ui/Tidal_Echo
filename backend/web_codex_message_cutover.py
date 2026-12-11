@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import codex_generation_store as store
 from . import web_message_versions as versions
-from .web_codex_fork import _copy_native_prefix, _pin, _tables, prefix_bindings, validate_prefix
+from .web_codex_fork import _copy_native_prefix, _native_plan, _pin, _tables, prefix_bindings, prepare_voice_history
 from .web_session_fork import ForkError
 
 
@@ -30,18 +30,20 @@ async def prepare(runtime, relay_db, cuts, rid):
             if not isinstance(persona, str) or hashlib.sha256(persona.encode()).hexdigest() != pin["persona_hash"]:
                 raise ForkError("codex_generation_persona_changed")
             rows = [r for r in versions.messages(conn, sid, visible_only=True) if r["id"] <= cut["after"]]
-            bindings = prefix_bindings(conn, runtime.config.store_path, sid, rows)
+            bindings, voice_metadata = prefix_bindings(conn, runtime.config.store_path, sid, rows)
             prompt = rows[-1]["id"] if rows and rows[-1]["direction"] == "in" else None
             if prompt:
                 bindings[prompt] = "prompt:" + rid
-            validate_prefix(rows, bindings)
-            cutovers.append((sid, pin, rows, bindings, prompt))
+            plan = _native_plan(rows, bindings, sid, None)
+            cutovers.append((sid, pin, plan, voice_metadata, prompt))
     prepared = []
-    for sid, pin, rows, bindings, prompt in cutovers:
+    for sid, pin, plan, voice_metadata, prompt in cutovers:
         try:
-            new = await _copy_native_prefix(runtime, pin, sid, persona, rows, bindings, None, attempt_id=rid)
+            voice_texts = await prepare_voice_history(runtime, plan, voice_metadata)
+            new = await _copy_native_prefix(runtime, pin, sid, persona, plan, None, voice_texts, attempt_id=rid)
         except ForkError as error:
-            if error.category == "fork_history_attachment_unavailable":
+            if error.category in {"fork_history_attachment_unavailable", "rewrite_voice_recording_unavailable",
+                                  "rewrite_voice_transcript_unavailable"}:
                 raise ForkError("message_delete_attachment_unavailable") from None
             raise
         prepared.append((sid, pin["thread_id"], new.get("thread_id"), new.get("cwd"), prompt))

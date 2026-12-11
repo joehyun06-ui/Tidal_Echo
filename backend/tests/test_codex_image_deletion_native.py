@@ -3,6 +3,7 @@ import asyncio
 import base64
 from contextlib import closing
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,7 @@ from threading import RLock
 import unittest
 from unittest.mock import AsyncMock
 import uuid
+import wave
 import zlib
 
 from backend import codex_generation_store as store
@@ -38,7 +40,7 @@ def padded_png(label, size):
 class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixture.WebCodexForkTests.setUp
 
-    async def test_rewrite_delete_and_regenerate_preserve_images_through_native_restart(self):
+    async def native_fixture(self):
         observed = []
 
         async def provider(reader, writer):
@@ -111,6 +113,11 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                 model_provider=pin['model_provider'], reasoning_effort=pin['reasoning_effort'], cwd=Path(pin['cwd']),
                 persona='persona')
 
+        self.runtime.upload_dir = uploads
+        return observed, uploads, start_foundation, turn, resume, selection
+
+    async def test_rewrite_delete_and_regenerate_preserve_images_through_native_restart(self):
+        observed, uploads, start_foundation, turn, resume, selection = await self.native_fixture()
         original_images = [padded_png(bytes([ord('A') + i]), MAX_IMAGE_BYTES) for i in range(MAX_IMAGES)]
         attachments = []
         for index, data in enumerate(original_images):
@@ -269,3 +276,66 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                 *history, ('assistant', [('output_text', answer)]),
                 ('user', [('input_text', '继续看这组原图')]),
             ])
+
+    async def test_recorded_question_keeps_verified_transcript_after_rewrite_fork_and_restart(self):
+        observed, uploads, start_foundation, turn, resume, selection = await self.native_fixture()
+        transcript = '听我说，保留 **这句**。\n再听一句。'
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as writer:
+            writer.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+            writer.writeframes(bytes(3200))
+        recording = uploads / 'voice-abcdefghijklmn.wav'
+        recording.write_bytes(wav.getvalue())
+        attachment = {'url':'/relay/uploads/'+recording.name, 'kind':'audio', 'mime':'audio/wav',
+                      'name':'提问.wav', 'size':recording.stat().st_size}
+        foundation, _ = start_foundation()
+        native = await foundation.generation.start_thread(api_session='source', attempt_id='original',
+                                                           persona='persona', selection=selection)
+        turn_id = await turn(foundation.generation, native.thread_id, transcript)
+        with closing(store.connect(self.db)) as conn:
+            conn.execute('UPDATE codex_sessions SET thread_id=?,cwd=?,model_provider=? WHERE api_session=?',
+                         (native.thread_id, str(native.cwd), native.model_provider, 'source'))
+            conn.execute('UPDATE codex_generation_jobs SET turn_id=?,input_digest=? WHERE canonical_message_id=1',
+                         (turn_id, hashlib.sha256(transcript.encode()).hexdigest()))
+        meta = {'api_session':'source','voice':True,'transcribed':True,'attachments':[attachment]}
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET kind='voice',text=?,meta=? WHERE id=1",
+                         ('🎤 ' + transcript, json.dumps(meta)))
+        command = dict(request_id=str(uuid.uuid4()), message_id=2, start=2, end=4, replacement='**新句**\r\n',
+                       source_sha256=hashlib.sha256(b'answer1').hexdigest())
+        request, edge, replacement = rewrite.prepare_save(self.authority, 'source', command,
+                                                         relay_db=self.relay, provider='codex')
+        async def save():
+            return await fork_codex_conversation(self.authority, 'source', {**request, 'mode':'branch'},
+                relay_db=self.relay, runtime=self.runtime, lock=RLock(), rewritten=replacement)
+
+        hidden = recording.with_suffix('.missing')
+        recording.rename(hidden)
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_recording_unavailable'):
+            await save()
+        self.assertEqual(versions.public_state(self.authority, relay_db=self.relay)['versions'], [])
+        hidden.rename(recording)
+        target = (await save())['created']['id']
+        versions.finish(self.authority, target, relay_db=self.relay)
+        self.assertEqual(versions.public_state(self.authority, relay_db=self.relay)['versions'], [edge])
+        self.assertTrue((await save())['duplicate'])
+        new_answer = 'an**新句**\r\ner1'
+        with closing(versions.connect(self.relay)) as conn:
+            question, answer = versions.messages(conn, target)
+            self.assertEqual(question['text'], '🎤 ' + transcript)
+            self.assertEqual(json.loads(question['meta'])['attachments'], [attachment])
+            self.assertEqual(answer['text'], new_answer)
+            self.assertEqual(versions.messages(conn, 'source')[1]['text'], 'answer1')
+        self.assertEqual(recording.read_bytes(), wav.getvalue())
+        await foundation.close()
+        restarted, _ = start_foundation()
+        child = await fork_codex_conversation(self.authority, target, dict(message_id=answer['id'], mode='branch',
+            request_id=str(uuid.uuid4())), relay_db=self.relay, runtime=self.runtime, lock=RLock())
+        self.assertEqual(len(observed), 1)
+        for sid in (target, child['created']['id']):
+            pin = store.get_session(self.db, sid)
+            await resume(restarted.generation, pin)
+            await turn(restarted.generation, pin['thread_id'], '继续')
+            self.assertEqual(observed[-1][:-3], observed[0][:-1])
+            self.assertEqual(observed[-1][-3:], [('user', [('input_text', transcript)]),
+                ('assistant', [('output_text', new_answer)]), ('user', [('input_text', '继续')])])
