@@ -79,6 +79,37 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.native_calls()[-1]['last_turn_id'],'turn-1')
             self.assertEqual([r['text'] for r in self.rows(result['created']['id'])],['first','answer1'])
             self.assertEqual(result.get('draft'),'typo' if mode=='branch' else None)
+    async def test_first_image_only_question_creates_one_empty_branch_with_an_unsent_draft(self):
+        self.runtime.upload_dir = self.root / 'uploads'
+        self.runtime.upload_dir.mkdir()
+        raw = b'\x89PNG\r\n\x1a\n' + bytes(16)
+        image = self.runtime.upload_dir / 'att-abcdefghijklmn.png'
+        attachments = [{'kind':'image', 'mime':'image/png', 'url':'/uploads/'+image.name, 'size':len(raw)}]
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("UPDATE messages SET text='', meta=json_set(meta,'$.attachments',json(?)) WHERE id=1",
+                         (json.dumps(attachments),))
+        manifest = {'text_sha256':hashlib.sha256(b'').hexdigest(), 'attachments':attachments}
+        with self.assertRaisesRegex(ForkError, 'fork_attachment_resend_unavailable'):
+            await self.fork(message_id=1)
+        with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+            await self.fork(message_id=1, image_draft={**manifest, 'text_sha256':'a'*64})
+        with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+            await self.fork(message_id=1, image_draft={**manifest, 'attachments':[{'url':'/uploads/other.png'}]})
+        with self.assertRaisesRegex(ForkError, 'fork_history_attachment_unavailable'):
+            await self.fork(message_id=1, image_draft=manifest)
+        self.assertFalse(self.calls)
+        self.assertEqual(len(self.authority.session_rows()), 1)
+        image.write_bytes(raw)
+        first = await self.fork(message_id=1, image_draft=manifest)
+        repeat = await self.fork(message_id=1, image_draft=manifest)
+        self.assertEqual(first['draft_attachments'], attachments)
+        self.assertEqual(repeat, {**first, 'duplicate':True})
+        self.assertEqual(self.rows(first['created']['id']), [])
+        self.assertEqual(len(self.rows('source')), 6)
+        self.assertEqual(self.native_calls(), [])
+        with self.assertRaisesRegex(ForkError, 'fork_request_conflict'):
+            await self.fork(message_id=1)
+
     async def test_first_turn_edit_is_empty_and_never_copies_the_old_answer(self):
         result=await self.fork(mode='edit',message_id=1)
         self.assertEqual(self.rows(result['created']['id']),[]); self.assertEqual(self.native_calls(),[])

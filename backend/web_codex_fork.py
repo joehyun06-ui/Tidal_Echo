@@ -15,13 +15,14 @@ from contextlib import closing
 
 from . import codex_generation_store as store
 from .codex_canary_ingress import CodexCanaryIngressError
-from .codex_generation_images import load_history_images
+from .codex_generation_images import MAX_IMAGES, load_history_images
 from .codex_generation_protocol import CodexGenerationError
 from .web_session_fork import ForkError, validate_resend_images
 
 
 def _request(body):
-    if not isinstance(body, dict) or set(body) != {"request_id", "message_id", "mode"}:
+    fields = {"request_id", "message_id", "mode"}
+    if not isinstance(body, dict) or set(body) not in (fields, fields | {"image_draft"}):
         raise ForkError("invalid_fork_request", 400)
     try:
         request_id = str(uuid.UUID(body["request_id"]))
@@ -30,6 +31,12 @@ def _request(body):
     if (type(body["message_id"]) is not int or body["message_id"] <= 0
             or body["mode"] not in {"branch", "edit", "regenerate"}):
         raise ForkError("invalid_fork_request", 400)
+    if "image_draft" in body:
+        draft = body["image_draft"]
+        if (body["mode"] != "branch" or not isinstance(draft, dict) or set(draft) != {"text_sha256", "attachments"}
+                or not isinstance(draft["text_sha256"], str) or len(draft["text_sha256"]) != 64
+                or not isinstance(draft["attachments"], list) or not 1 <= len(draft["attachments"]) <= MAX_IMAGES):
+            raise ForkError("invalid_fork_request", 400)
     return "codex-fork-" + request_id.replace("-", "")
 
 
@@ -68,6 +75,23 @@ def _pin(store_path, session_id):
     return pin
 
 
+def _branch_draft(question, expected):
+    if question is None or question["direction"] != "in":
+        if expected is not None:
+            raise ForkError("fork_draft_changed")
+        return {}
+    attachments = json.loads(question["meta"]).get("attachments") or []
+    if expected is not None:
+        digest = hashlib.sha256(question["text"].encode()).hexdigest()
+        if expected["text_sha256"] != digest or expected["attachments"] != attachments:
+            raise ForkError("fork_draft_changed")
+        return {"draft_attachments": attachments}
+    if attachments:
+        # An older client can only restore the text portion of a draft.
+        raise ForkError("fork_attachment_resend_unavailable")
+    return {"draft": question["text"]}
+
+
 def _prefix(conn, store_path, session_id, body):
     from .web_message_deletion import retained_prompt
     retained = retained_prompt(conn, session_id, body["message_id"]) if body["mode"] == "regenerate" else None
@@ -85,7 +109,6 @@ def _prefix(conn, store_path, session_id, body):
     if (mode == "edit" and selected["direction"] != "in"
             or mode == "regenerate" and retained is None and selected["direction"] != "out"):
         raise ForkError("fork_message_role_invalid")
-    draft = None
     if mode == "regenerate":
         prompt = next((r for r in reversed(rows) if r["direction"] == "in"), None)
         if not prompt:
@@ -95,16 +118,13 @@ def _prefix(conn, store_path, session_id, body):
     # A native fork ends at a completed turn. Branching from a user message
     # therefore keeps that question as a draft instead of including its answer.
     if mode != "branch" or selected["direction"] == "in":
-        if mode == "branch":
-            if json.loads(prompt["meta"]).get("attachments"):
-                raise ForkError("fork_attachment_resend_unavailable")
-            draft = prompt["text"]
         kept = [r for r in rows if r["id"] < prompt["id"]]
     else:
         kept = rows
     bindings = prefix_bindings(conn, store_path, session_id, rows)
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
-    return kept, bindings, draft, prompt if mode != "branch" else None
+    draft = _branch_draft(selected, body.get("image_draft")) if mode == "branch" else {}
+    return kept, bindings, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
 
 
 def prefix_bindings(conn, store_path, session_id, rows):
@@ -236,6 +256,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
         raise ForkError("codex_generation_disabled", 503)
     target = _request(body)
     identity = [session_id, body["message_id"], body["mode"]]
+    if "image_draft" in body:
+        identity.append(json.dumps(body["image_draft"], sort_keys=True))
     if rewritten is not None:
         identity.append(rewritten)
     fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -260,9 +282,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             raise ForkError("fork_request_conflict")
                         result = {"ok": True, "created": existing, "duplicate": True}
                         if body["mode"] == "branch":
-                            question = conn.execute("SELECT text FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], session_id)).fetchone()
-                            if question:
-                                result["draft"] = question["text"]
+                            question = conn.execute("SELECT direction,text,meta FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], session_id)).fetchone()
+                            result.update(_branch_draft(question, body.get("image_draft")))
                         return result
                     if receipt and receipt["phase"] == "dispatching":
                         raise ForkError("codex_fork_result_unknown")
@@ -273,9 +294,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         if rows[-2]["kind"] != "user":
                             raise ForkError("fork_attachment_resend_unavailable")
                     native = json.loads(receipt["native"]) if receipt else None
+            if resend_prompt is not None and (not receipt or draft.get("draft_attachments")):
+                await asyncio.to_thread(validate_resend_images, resend_prompt, getattr(runtime, "upload_dir", None))
             if not receipt:
-                if resend_prompt is not None:
-                    await asyncio.to_thread(validate_resend_images, resend_prompt, getattr(runtime, "upload_dir", None))
                 rewritten_images = await _history_images(runtime, rows[-2]) if rewritten is not None else None
                 await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
                 # Persist before crossing the process boundary; no RPC retry on
@@ -326,10 +347,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             conn.execute("INSERT INTO web_codex_fork_turns VALUES (?,?)", (copied.lastrowid, binding))
                         conn.execute("UPDATE web_codex_forks SET phase='copied' WHERE target=?", (target,))
                 authority.publish_row(new, activate=False)
-            result = {"ok": True, "created": new, "duplicate": bool(receipt)}
-            if draft is not None:
-                result["draft"] = draft
-            return result
+            return {"ok": True, "created": new, "duplicate": bool(receipt), **draft}
     except CodexGenerationError as error:
         category = "codex_generation_busy" if error.category == "codex_generation_busy" else "codex_fork_unavailable"
         raise ForkError(category, 409 if category == "codex_generation_busy" else 503) from None
