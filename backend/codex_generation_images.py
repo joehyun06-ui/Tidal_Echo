@@ -118,7 +118,7 @@ def load_history_images(attachments, upload_dir: Path) -> list[dict]:
 def load_image_web_message(
     relay_db: str | Path, *, canonical_message_id: int, api_session: str,
     upload_dir: Path, expected_text: str | None = None, expected_digest: str | None = None,
-    include_context: bool = False,
+    include_context: bool = False, allow_recording: bool = False,
 ) -> str | ImageMessageInput:
     text, meta = read_web_message(relay_db, canonical_message_id=canonical_message_id, api_session=api_session)
     if not isinstance(text, str) or len(text) > 1_048_576:
@@ -128,6 +128,16 @@ def load_image_web_message(
     attachments = meta.get("attachments") or []
     if not text and not attachments:
         raise CodexCanaryIngressError("codex_canary_text_invalid")
+    if allow_recording and meta.get("codex_recording") is True:
+        from .web_codex_voice import recording_digest
+        from .web_session_fork import ForkError
+        try:
+            if (meta.get("provider") != "codex" or meta.get("transcribed") is not True or not text.strip()
+                    or recording_digest(attachments, upload_dir) != meta.get("recording_sha256")):
+                raise CodexCanaryIngressError("codex_recording_invalid")
+        except ForkError:
+            raise CodexCanaryIngressError("codex_recording_unavailable") from None
+        attachments = []  # The recording stays in relay history; Codex receives the confirmed transcript.
     if include_context:
         from .web_session_context import prompt, ContextError
         try:

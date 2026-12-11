@@ -23,7 +23,7 @@ def is_voice(row, meta):
 
 
 def copy_metadata(meta, digest):
-    result = {key: meta[key] for key in ("voice", "transcribed", META_KEY) if key in meta}
+    result = {key: meta[key] for key in ("voice", "transcribed", "recording_sha256", META_KEY) if key in meta}
     if digest:
         result[DIGEST_KEY] = digest
     return result
@@ -48,7 +48,7 @@ def previous_copy_metadata(relay, jobs, question, meta, turn_id):
     return copy_metadata(original, job["input_digest"])
 
 
-def _check_recording(attachments, upload_dir):
+def recording_digest(attachments, upload_dir):
     error = ForkError("rewrite_voice_recording_unavailable")
     if not isinstance(attachments, list) or len(attachments) != 1 or upload_dir is None:
         raise error
@@ -65,14 +65,17 @@ def _check_recording(attachments, upload_dir):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 raise error
+            digest = hashlib.sha256()
             remaining = size
             while remaining:
                 chunk = recording.read(min(65536, remaining))
                 if not chunk:
                     raise error
+                digest.update(chunk)
                 remaining -= len(chunk)
             if recording.read(1):
                 raise error
+            return digest.hexdigest()
     except OSError:
         raise error from None
 
@@ -96,6 +99,8 @@ def history_text(row, meta, digest, upload_dir):
         for candidate in (bare, text):
             value = prefix + candidate
             if hashlib.sha256(value.encode()).hexdigest() == digest:
-                _check_recording(meta.get("attachments"), upload_dir)
+                actual = recording_digest(meta.get("attachments"), upload_dir)
+                if meta.get("recording_sha256", actual) != actual:
+                    raise ForkError("rewrite_voice_recording_unavailable")
                 return value
     raise error
