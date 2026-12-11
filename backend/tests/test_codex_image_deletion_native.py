@@ -214,9 +214,13 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             return await fork_codex_conversation(self.authority, copied_session, body,
                 relay_db=self.relay, runtime=self.runtime, lock=RLock())
 
-        for mode, point, caption in [('edit', copied_question, ''), ('regenerate', copied_reply, question)]:
+        for mode, point, caption in [('edit', copied_question, ''), ('regenerate', copied_reply, question),
+                                     ('branch', copied_question, '分支里修改的说明')]:
             body = {'message_id':point, 'mode':mode, 'request_id':str(uuid.uuid4())}
-            edge = versions.prepare(self.authority, copied_session, body, relay_db=self.relay)
+            if mode == 'branch':
+                body['image_draft'] = {'text_sha256':hashlib.sha256(question.encode()).hexdigest(), 'attachments':attachments}
+            else:
+                edge = versions.prepare(self.authority, copied_session, body, relay_db=self.relay)
             calls_before_version = len(observed)
             original = uploads / 'att-00000000000000.png'
             unavailable = original.with_suffix('.missing')
@@ -224,15 +228,18 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             try:
                 with self.assertRaisesRegex(ForkError, 'fork_history_attachment_unavailable'):
                     await make_version(body)
-                self.assertIsNone(self.authority.row_for_session(edge['version_id']))
+                self.assertIsNone(self.authority.row_for_session('codex-fork-' + body['request_id'].replace('-', '')))
             finally:
                 unavailable.rename(original)
             saved = await make_version(body)
             sid = saved['created']['id']
-            self.assertEqual(sid, edge['version_id'])
+            if mode == 'branch':
+                self.assertEqual(saved['draft_attachments'], attachments)
+            else:
+                self.assertEqual(sid, edge['version_id'])
+                versions.finish(self.authority, sid, relay_db=self.relay, select=True)
             self.assertTrue((await make_version(body))['duplicate'])
             self.assertEqual(len(observed), calls_before_version)
-            versions.finish(self.authority, sid, relay_db=self.relay, select=True)
             with closing(versions.connect(self.relay)) as conn, conn:
                 self.assertEqual([row['text'] for row in versions.messages(conn, sid)],
                                  ['first','answer1','typo','answer2'])
@@ -241,7 +248,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                         'provider':'codex','attachments':attachments}))).lastrowid
             prompt = load_image_web_message(self.relay, canonical_message_id=pending, api_session=sid, upload_dir=uploads)
             await turn(restarted.generation, store.get_session(self.db,sid)['thread_id'], prompt)
-            expected = exact_question if caption else exact_question[1:]
+            expected = ([('input_text', caption)] if caption else []) + exact_question[1:]
             self.assertEqual(observed[-1][:-1], prefix)
             role, parts = observed[-1][-1]
             # The App Server wraps local images with path annotations of its own.
