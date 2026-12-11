@@ -90,15 +90,17 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         statuses = asyncio.Queue()
         selection = ModelSelection('fixture-model', 'high')
 
-        def start_foundation():
+        def start_foundation(event_handler=None):
             config = CodexSharedTransportConfig(True, home, workspace, 8)
             transport = CodexSharedAppServerRuntime(config, _process_launcher=launch)
-            foundation = SharedCodexProviderFoundation(config, CodexGenerationConfig(True, workspace), _runtime=transport)
+            foundation = SharedCodexProviderFoundation(config, CodexGenerationConfig(True, workspace), _runtime=transport,
+                generation_event_handler=event_handler)
             self.addAsyncCleanup(foundation.close)
             self.runtime.foundation = foundation
             foundation.generation.qualify = AsyncMock(return_value=selection)
             return foundation, transport.scope(methods=frozenset({'thread/turns/list'}),
-                notifications=frozenset({'turn/completed'}), handler=lambda _method, params: statuses.put_nowait(params))
+                notifications=frozenset() if event_handler else frozenset({'turn/completed'}),
+                handler=lambda _method, params: statuses.put_nowait(params))
 
         async def turn(generation, thread, question):
             started = await generation.start_turn(thread_id=thread, client_message_id=uuid.uuid4().hex,
@@ -339,3 +341,125 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed[-1][:-3], observed[0][:-1])
             self.assertEqual(observed[-1][-3:], [('user', [('input_text', transcript)]),
                 ('assistant', [('output_text', new_answer)]), ('user', [('input_text', '继续')])])
+
+    async def test_new_recording_routes_to_selected_version_and_survives_rewrite(self):
+        import httpx
+        from fastapi import FastAPI, HTTPException
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from backend import web_codex_recording as recording, codex_web_completion
+        from backend.codex_canary_controller import CodexCanaryController
+        from backend.codex_generation_worker import CodexGenerationWorker, CodexGenerationEventInbox
+        from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
+        from backend.web_session_context import prompt
+
+        observed, uploads, start, turn, resume, selection = await self.native_fixture()
+        inbox = CodexGenerationEventInbox()
+        foundation, _ = start(inbox.on_event)
+        sid = 'codex-fork-' + uuid.uuid4().hex
+        self.authority.publish_row(self.authority.new_row(title='录音目标版本', provider='codex', session_id=sid),
+                                   activate=False)
+        store.pin_session(self.db, api_session=sid, model=selection.model, model_provider='fixture',
+            reasoning_effort='high', persona_hash=hashlib.sha256(b'persona').hexdigest())
+        self.runtime.relay_db = self.relay
+        self.runtime.controller = CodexCanaryController(store_path=self.db, relay_db=self.relay,
+            protocol=foundation.generation, persona_loader=self.runtime.persona_loader, upload_dir=uploads)
+        def complete(job, text, usage):
+            return codex_web_completion.complete_codex_web_generation(self.relay,
+                api_session=job['api_session'], generation_id=job['generation_id'], reply_to=job['canonical_message_id'],
+                client_message_id=job['client_message_id'], callback_identity=job['callback_identity'], text=text,
+                ts=store.now_iso(), usage=usage)['message']['id']
+        worker = CodexGenerationWorker(store_path=self.db, protocol=foundation.generation, activity_gate=foundation.activity_gate,
+            persona_loader=self.runtime.persona_loader, event_inbox=inbox, completion_callback=complete, turn_timeout_seconds=15,
+            canonical_message_loader=lambda job:StreamingCodexGenerationRuntime._load_canonical_message(self.runtime,job))
+        self.legacy.RELAY_DB = self.relay
+        loop = FastAPI()
+        self.legacy.check_internal_auth = lambda req: None
+        self.legacy.read_internal_json = lambda req:req.json()
+        integration = SimpleNamespace(session_authority=self.authority, _session_lock=RLock(), _continuity_status=lambda **kw:'empty')
+        recording.install_loop(loop,self.legacy,integration,self.runtime)
+        event_loop = asyncio.get_running_loop()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=loop),base_url='http://loop') as internal:
+            def loop_json(path, *, method, body):
+                future = asyncio.run_coroutine_threadsafe(internal.request(method,path,json=body),event_loop)
+                result = future.result(timeout=10)
+                if result.is_error:
+                    raise HTTPException(result.status_code, result.text)
+                return result.json()
+            def db():
+                conn=sqlite3.connect(self.relay)
+                conn.row_factory=sqlite3.Row
+                return conn
+            public = FastAPI()
+            relay = SimpleNamespace(app=public, brain_target=lambda:'loop', check_auth=lambda req:None, db=db,
+                VOICE_MAX_BYTES=8*1024*1024, MAX_UPLOAD_BYTES=10*1024*1024, UPLOAD_DIR=uploads,
+                transcribe_with_command=Mock(return_value=''), PUBLIC_PREFIX='/relay', loop_json=loop_json,
+                rows_to_messages=lambda rows:rows, app_payload=lambda row:row, broadcast=AsyncMock(), app_subs=[])
+            recording.install_relay(relay)
+            wav=io.BytesIO()
+            with wave.open(wav,'wb') as writer:
+                writer.setparams((1,2,8000,0,'NONE','not compressed'))
+                writer.writeframes(bytes(3200))
+            files={'audio':('question.wav',wav.getvalue(),'audio/wav')}
+            rid=str(uuid.uuid4())
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=public),base_url='http://relay') as ui:
+                async def send(target=sid, transcript='', request_id=rid):
+                    return await ui.post('/app/sessions/'+target+'/voice',files=files,
+                        data={'request_id':request_id,'transcript':transcript,'timezone':'Asia/Singapore'})
+                self.assertEqual((await send('missing')).status_code,409)
+                self.assertEqual((await send()).status_code,422)
+                self.assertEqual(list(uploads.iterdir()),[])
+                transcript='请记住这个窗口的提问。'
+                relay.transcribe_with_command.return_value=transcript
+                integration._continuity_status=lambda **kw:'unavailable'
+                self.assertEqual((await send()).status_code,409)
+                self.assertEqual(list(uploads.iterdir()),[])
+                with closing(versions.connect(self.relay)) as conn:
+                    self.assertEqual(versions.messages(conn,sid),[])
+                integration._continuity_status=lambda **kw:'empty'
+                first, repeat = await asyncio.gather(send(), send())
+                self.assertEqual((first.status_code,repeat.status_code),(200,200),(first.text,repeat.text))
+                mid=first.json()['id']
+                self.assertEqual(repeat.json()['id'],mid)
+                self.assertEqual(first.json()['api_session'],sid)
+                self.assertEqual((await send('source')).status_code,409)
+                self.assertEqual((await send(transcript='换个问题')).status_code,409)
+                self.assertTrue(await worker.run_once())
+                with closing(store.connect(self.db)) as jobs:
+                    job=jobs.execute("SELECT * FROM codex_generation_jobs WHERE canonical_message_id=?",(mid,)).fetchone()
+                    self.assertEqual(job['status'],'completed',dict(job))
+                with closing(versions.connect(self.relay)) as conn:
+                    question, answer=versions.messages(conn,sid)
+                    meta=json.loads(question['meta'])
+                    self.assertEqual(question['text'],transcript)
+                    self.assertEqual(int(json.loads(answer['meta'])['reply_to']),mid)
+                    self.assertEqual(versions.messages(conn,'source')[0]['text'],'first')
+                self.assertEqual(len(list(uploads.iterdir())),1)
+                self.assertEqual(next(uploads.iterdir()).read_bytes(),wav.getvalue())
+                actual=prompt(meta)+'\n\n【当前用户消息】\n'+transcript
+                self.assertEqual(observed[0][-1],('user',[('input_text',actual)]))
+                self.assertTrue((await send()).json()['duplicate'])
+                self.assertFalse(await worker.run_once())
+                request, edge, changed=rewrite.prepare_save(self.authority,sid,dict(request_id=str(uuid.uuid4()),
+                    message_id=answer['id'],start=0,end=6,replacement='修改后',
+                    source_sha256=hashlib.sha256(answer['text'].encode()).hexdigest()),relay_db=self.relay, provider='codex')
+                forked=await fork_codex_conversation(self.authority,sid,{**request,'mode':'branch'},relay_db=self.relay,
+                    runtime=self.runtime,lock=RLock(),rewritten=changed)
+                self.assertEqual(forked['created']['id'],edge['version_id'])
+                self.assertEqual(len(observed),1)
+                await foundation.close()
+                restarted,_=start()
+                pin=store.get_session(self.db,edge['version_id'])
+                await resume(restarted.generation,pin)
+                await turn(restarted.generation,pin['thread_id'],'继续')
+                self.assertEqual(observed[-1][-3:],[('user',[('input_text',actual)]),
+                    ('assistant',[('output_text','修改后1')]),('user',[('input_text','继续')])])
+                relay.transcribe_with_command.reset_mock()
+                manual = await send(transcript='手动核对的转写', request_id=str(uuid.uuid4()))
+                self.assertEqual(manual.status_code, 200, manual.text)
+                relay.transcribe_with_command.assert_not_called()
+                with closing(versions.connect(self.relay)) as conn:
+                    question = versions.messages(conn, sid)[-1]
+                    self.assertEqual(question['id'], manual.json()['id'])
+                    self.assertEqual(question['text'], '手动核对的转写')
+                    self.assertEqual(json.loads(question['meta'])['transcript_source'], 'user')

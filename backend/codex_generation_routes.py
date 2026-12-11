@@ -50,6 +50,9 @@ async def read_steer_body(request):
 
 
 def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
+    from .web_codex_recording import install_loop as install_recording
+    install_recording(app, legacy, integration, runtime)
+
     def check(session_id):
         if not safe_id(session_id):
             raise GenerationControlError("generation_request_invalid", 400)
@@ -118,6 +121,8 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
 def install_relay(relay):
     if getattr(relay, "_CODEX_GENERATION_CONTROLS_INSTALLED", False):
         return
+    from .web_codex_recording import install_relay as install_recording
+    install_recording(relay)
     original = relay.handle_stream_delta
 
     async def stream_delta(kind, body):
