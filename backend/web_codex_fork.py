@@ -104,7 +104,7 @@ def _branch_draft(question, body):
     return {"draft": question["text"]}
 
 
-def _prefix(conn, store_path, session_id, body):
+def _prefix(conn, store_path, session_id, body, *, edit_version=False):
     from .web_message_deletion import retained_prompt
     retained = retained_prompt(conn, session_id, body["message_id"]) if body["mode"] == "regenerate" else None
     rows = conn.execute(
@@ -133,13 +133,13 @@ def _prefix(conn, store_path, session_id, body):
         kept = [r for r in rows if r["id"] < prompt["id"]]
     else:
         kept = rows
-    bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows)
+    bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows, edit_version=edit_version)
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
     draft = _branch_draft(selected, body) if mode == "branch" else {}
     return kept, bindings, voice_metadata, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
 
 
-def prefix_bindings(conn, store_path, session_id, rows):
+def prefix_bindings(conn, store_path, session_id, rows, *, edit_version=False):
     bindings = {}
     voice_metadata = {}
     with closing(store.connect(store_path)) as jobs:
@@ -148,7 +148,7 @@ def prefix_bindings(conn, store_path, session_id, rows):
                 "SELECT turn_id FROM web_codex_fork_turns WHERE message_id=?", (row["id"],),
             ).fetchone()
             job = jobs.execute(
-                "SELECT turn_id,status,input_digest,canonical_message_id FROM codex_generation_jobs WHERE api_session=? "
+                "SELECT turn_id,status,input_digest,canonical_message_id,assistant_message_id FROM codex_generation_jobs WHERE api_session=? "
                 "AND (canonical_message_id=? OR assistant_message_id=?)",
                 (session_id, row["id"], row["id"]),
             ).fetchone()
@@ -156,6 +156,13 @@ def prefix_bindings(conn, store_path, session_id, rows):
                 bindings[row["id"]] = copied["turn_id"]
             elif job and job["status"] == "completed" and job["turn_id"]:
                 bindings[row["id"]] = job["turn_id"]
+            elif edit_version and job and row["kind"] == "user" and row["direction"] == "in" and (
+                    job["status"] == "failed" and job["assistant_message_id"] is None
+                    and job["canonical_message_id"] == row["id"]):
+                # A stopped turn with no reply is still a visible user message.
+                bindings[row["id"]] = "prompt:" + str(row["id"])
+            elif edit_version and job and job["status"] == "completed" and job["assistant_message_id"]:
+                bindings[row["id"]] = "rewrite:stored-" + str(job["canonical_message_id"])
             meta = json.loads(row["meta"])
             if voice.is_voice(row, meta):
                 if job and job["status"] == "completed" and job["canonical_message_id"] == row["id"]:
@@ -211,7 +218,7 @@ def _bind_target(store_path, target, source_pin, native):
             conn.execute(
                 "UPDATE codex_sessions SET thread_id=?,thread_attempt_id=?,cwd=?,updated_at=? "
                 "WHERE api_session=? AND status='active'",
-                (native["thread_id"], target, native["cwd"], store.now_iso(), target),
+                (native["thread_id"], native.get("edit_attempt", target), native["cwd"], store.now_iso(), target),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -295,10 +302,53 @@ async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, vo
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
 
-async def fork_codex_conversation(authority, session_id, body, *, relay_db, runtime, lock, rewritten=None):
+def _text_edit(rows):
+    return all(row["kind"] in ("user", "reply") and not json.loads(row["meta"]).get("attachments")
+               and not voice.is_voice(row, json.loads(row["meta"])) for row in rows)
+
+
+async def _restore_text_edit(runtime, pin, target, persona, rows, bindings, selection):
+    """Do not depend on access to old app-server turn IDs for a text edit.
+
+    Only replay validated messages strictly before the edited question. Never
+    copy internal tool events, generated traces, or any of the discarded tail.
+    """
+    if not rows:
+        return {}
+    units = list(history_units(rows, bindings))
+    generation = runtime.foundation.generation
+    attempt = "edit-" + uuid.uuid4().hex
+    thread = await generation.start_thread(api_session=target, attempt_id=attempt,
+                                           persona=persona, selection=selection)
+    if thread.model_provider != pin["model_provider"] or thread.thread_id == pin["thread_id"]:
+        raise ForkError("fork_provider_mismatch")
+    await generation.append_text_history(thread.thread_id, (
+        (q["text"], a["text"] if a is not None else None) for q, a, _ in units))
+    return {"thread_id": thread.thread_id, "cwd": str(thread.cwd), "edit_attempt": attempt}
+
+
+def _edit_digest(rows, prompt):
+    # Recheck the exact visible cut before publishing or resuming a ready copy.
+    digest = hashlib.sha256()
+    for row in (*rows, prompt):
+        digest.update(json.dumps(list(row), ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
+def _restored_bindings(rows, bindings, target):
+    # Injected exchanges have no turn IDs of their own. A later branch must
+    # replay them rather than searching the new thread for the source IDs.
+    for question, reply, _ in list(history_units(rows, bindings)):
+        if reply is not None:
+            key = "rewrite:" + target + ":" + str(question["id"])
+            bindings[question["id"]] = bindings[reply["id"]] = key
+
+
+async def fork_codex_conversation(authority, session_id, body, *, relay_db, runtime, lock, rewritten=None, edit_version=False):
     if not runtime.generation_enabled:
         raise ForkError("codex_generation_disabled", 503)
     target = _request(body)
+    edit_version = edit_version and body["mode"] == "edit" and rewritten is None
     manifest = body.get("image_draft", body.get("voice_draft"))
     if manifest is not None and rewritten is None:
         fingerprint = branch_fingerprint(session_id, body["message_id"], manifest)
@@ -331,9 +381,18 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             question = conn.execute("SELECT direction,text,meta FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], session_id)).fetchone()
                             result.update(_branch_draft(question, body))
                         return result
-                    if receipt and receipt["phase"] == "dispatching":
+                    # A V98 native fork may have lost its result before any target
+                    # was bound or published. Never repeat that RPC. Only an
+                    # explicit edit of the same point may reserve one new rebuild.
+                    rebuild = bool(receipt and receipt["phase"] in ("dispatching", "prepare_failed") and edit_version
+                                  and receipt["native"] == "{}" and not store.get_session(runtime.config.store_path, target))
+                    if receipt and receipt["phase"] in ("dispatching", "prepare_failed", "restoring") and not rebuild:
                         raise ForkError("codex_fork_result_unknown")
-                    rows, bindings, voice_metadata, draft, resend_prompt = _prefix(conn, runtime.config.store_path, session_id, body)
+                    rows, bindings, voice_metadata, draft, resend_prompt = _prefix(
+                        conn, runtime.config.store_path, session_id, body, edit_version=edit_version)
+                    restore = edit_version and _text_edit(rows)
+                    if rebuild and not restore:
+                        raise ForkError("codex_fork_result_unknown")
                     if rewritten is not None:
                         if body["mode"] != "branch" or len(rows) < 2 or rows[-1]["text"] != rewritten["source"]:
                             raise ForkError("rewrite_source_changed")
@@ -344,26 +403,47 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 if voice.is_voice(resend_prompt, json.loads(resend_prompt["meta"])):
                     recording = await asyncio.to_thread(voice.recording_for_resend, resend_prompt,
                         voice_metadata.get(resend_prompt["id"], {}), upload_dir, body["mode"])
-                    if receipt and native.get("recording") != recording:
+                    if receipt and not rebuild and native.get("recording") != recording:
                         raise ForkError("fork_draft_changed")
-                elif not receipt or draft.get("draft_attachments"):
+                elif not receipt or rebuild or draft.get("draft_attachments"):
                     await asyncio.to_thread(validate_resend_images, resend_prompt, upload_dir)
             plan = _native_plan(rows, bindings, target, rewritten)
             voice_texts = await prepare_voice_history(runtime, plan, voice_metadata)
-            if not receipt:
+            if not receipt or rebuild:
                 rewritten_images = None
                 if rewritten is not None and rows[-2]["id"] not in voice_texts:
                     rewritten_images = await _history_images(runtime, rows[-2])
-                await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
+                selection = await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
                 # Persist before crossing the process boundary; no RPC retry on
                 # timeout/restart, even if the upstream created an orphan thread.
                 with sqlite3.connect(relay_db, timeout=20) as conn:
-                    conn.execute("INSERT INTO web_codex_forks VALUES (?,?,?,?)", (target, fingerprint, "dispatching", "{}"))
+                    if rebuild:
+                        reserved = conn.execute("""UPDATE web_codex_forks SET phase='restoring'
+                            WHERE target=? AND fingerprint=? AND phase=? AND native='{}'""",
+                            (target, fingerprint, receipt["phase"]))
+                        if reserved.rowcount != 1:
+                            raise ForkError("codex_fork_result_unknown")
+                    else:
+                        conn.execute("INSERT INTO web_codex_forks VALUES (?,?,?,?)",
+                                     (target, fingerprint, "restoring" if restore else "dispatching",
+                                      '{"native_edit":true}' if edit_version and not restore else "{}"))
                 native = {"contract": {key: pin[key] for key in ("model", "model_provider", "reasoning_effort", "persona_hash")}}
                 if recording:
                     native["recording"] = recording
-                native.update(await _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts,
-                                                        rewritten_images=rewritten_images))
+                if restore:
+                    native["edit_digest"] = _edit_digest(rows, resend_prompt)
+                    try:
+                        native.update(await _restore_text_edit(runtime, pin, target, persona, rows, bindings, selection))
+                    except CodexGenerationError:
+                        # No turn was requested and no target was bound. Only a
+                        # later explicit save can prepare a different empty thread.
+                        with sqlite3.connect(relay_db, timeout=20) as conn:
+                            conn.execute("UPDATE web_codex_forks SET phase='prepare_failed' "
+                                         "WHERE target=? AND phase='restoring'", (target,))
+                        raise
+                else:
+                    native.update(await _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts,
+                                                            rewritten_images=rewritten_images))
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("UPDATE web_codex_forks SET phase='ready',native=? WHERE target=?", (json.dumps(native), target))
             with lock:
@@ -377,6 +457,14 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                                               (body["message_id"], session_id)).fetchone()
                     if not original or original[0] != rewritten["source"]:
                         raise ForkError("rewrite_source_changed")
+                if "edit_digest" in native:
+                    _pin(runtime.config.store_path, session_id)
+                    with closing(sqlite3.connect(relay_db, timeout=20)) as db:
+                        db.row_factory = sqlite3.Row
+                        latest, _, _, _, prompt = _prefix(db, runtime.config.store_path, session_id, body, edit_version=True)
+                    if _edit_digest(latest, prompt) != native["edit_digest"]:
+                        raise ForkError("fork_draft_changed")
+                    _restored_bindings(rows, bindings, target)
                 _bind_target(runtime.config.store_path, target, pin, native)
                 suffix = {"branch": " · 分支", "edit": " · 编辑", "regenerate": " · 新回答"}[body["mode"]]
                 new = authority.new_row(title=source["title"][:120-len(suffix)]+suffix, provider="codex", session_id=target)
@@ -413,6 +501,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 authority.publish_row(new, activate=False)
             return {"ok": True, "created": new, "duplicate": bool(receipt), **draft}
     except CodexGenerationError as error:
+        if edit_version:
+            import logging
+            logging.getLogger(__name__).warning("codex_edit_preparation_failed category=%s", error.category)
         category = "codex_generation_busy" if error.category == "codex_generation_busy" else "codex_fork_unavailable"
         raise ForkError(category, 409 if category == "codex_generation_busy" else 503) from None
     except store.CodexGenerationStoreError:

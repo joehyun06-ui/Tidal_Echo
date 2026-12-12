@@ -2,6 +2,7 @@
 from fastapi import Request
 from fastapi.responses import JSONResponse
 import sqlite3
+import logging
 import asyncio
 import os
 from contextlib import closing
@@ -25,7 +26,7 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
                     from .web_codex_fork import fork_codex_conversation
                     result = await fork_codex_conversation(
                         authority, session_id, body, relay_db=legacy.RELAY_DB,
-                        runtime=runtime, lock=lock,
+                        runtime=runtime, lock=lock, edit_version=version and body.get("mode") == "edit",
                     )
                 else:
                     upload_dir = Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads')
@@ -40,6 +41,8 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
                     result['version'] = edge
                 return result
         except ForkError as error:
+            if version:
+                logging.getLogger(__name__).warning("web_version_rejected category=%s", error.category)
             return JSONResponse({"ok": False, "error": error.category}, status_code=error.status)
         except WebSessionProviderAuthorityError:
             return JSONResponse({"ok": False, "error": "fork_authority_unavailable"}, status_code=409)
