@@ -67,6 +67,7 @@ def _complete_codex_reply(relay_module, msg: Mapping[str, object]) -> dict | Non
             ts=meta.get("ts") or relay_module.now_iso(),
             usage=meta.get("usage") if isinstance(meta.get("usage"), dict) else None,
             finish_reason=meta.get("finish_reason", "completed"),
+            turn_timing=meta.get("turn_timing"),
             timeout_seconds=float(relay_module.DEPLOYMENT.sqlite_busy_timeout_seconds),
         )
     except codex_web_completion.CodexWebCompletionError as exc:

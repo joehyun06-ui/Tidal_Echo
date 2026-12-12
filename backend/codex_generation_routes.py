@@ -79,6 +79,8 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
                 with closing(connect(relay_db)) as conn:
                     if not generation_visible(conn, session_id, payload["generation"]):
                         return {**payload, "generation": None, "snapshot": None}
+                    from .web_public_process import add_live_facts
+                    add_live_facts(conn, payload.get("provider", "codex"), session_id, payload["generation"])
             return payload
         except (GenerationControlError, ApiGenerationError) as error:
             return error_response(error)
