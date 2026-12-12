@@ -8,14 +8,14 @@ from .inner_trace import classify
 
 # Avoid co-triggering the three different kinds of pleasure with a single phrase.
 PATTERNS = {
-    'attachment': r'抱抱|想你了|喜欢你|爱你|一起待|陪我一会',
+    'attachment': r'抱抱|想抱你|想被你抱|想你(?=$|[啦了啊呀哦呢嘛哇呐～…，。!！~,、\s]|得|的一天|[\U0001F300-\U0001FAFF])|喜欢你|爱你|一起待|陪我一会',
     'curiosity': r'猜猜|有件趣事|告诉你个秘密|你知道吗|你猜',
     'reflection': r'犹豫|纠结|舍不得|又想起|想了很久|意识到|拿不定主意',
-    'social': r'聊聊天|陪我聊|说说话|聊会儿|讲点什么',
+    'social': r'聊聊天|想(?:和|跟)你(?:说话|聊聊|聊天)|陪我聊|说说话|聊会儿|讲点什么',
     'desire': r'想吻你|亲亲我|想亲你|想要一个吻',
     'mischief': r'逗你的|略略略|捉弄|骗你的|开玩笑|逗我玩',
-    'miss': r'好久不见|我回来啦|想念|还记得|回来找你|等消息|等结果',
-    'tenderness': r'累了|好困|孤独|寂寞|难过|害怕|不安|委屈|失落|哭了|心慌|焦虑|撑不下去|崩溃',
+    'miss': r'好久不见|我回来[了啦]|想念|还记得|回来找你|等消息|等结果',
+    'tenderness': r'(?:好|很|真|太|有点|好像有点|特别|真的|心)累|累[了死坏]|(?:^|[，,。])(?:我)?累(?:$|[呀啊啦…，。\s])|(?:好|很|真|太|有点|特别)烦|烦死了|孤单|不开心|心情(?:很|有点)?(?:不好|糟)|睡不着|失眠|好难熬|失望|想哭|难受|我(?:有点|好|很)?怕(?:$|[呀啊，。])|好困|孤独|寂寞|难过|害怕|不安|委屈|失落|哭了|心慌|焦虑|撑不下去|崩溃',
     'protect': r'被欺负|有人威胁|被冤枉|被骂了|被人凶|有人为难',
     'jealousy': r'有人追我|有人跟我表白|有人向我表白|约我去约会|收到情书',
     'glee': r'你逗笑我了|你把我逗笑了|被你逗笑|你好会哄|你真棒|被你笑死|你真厉害',
@@ -31,7 +31,7 @@ TASK = re.compile(r'今天几号|几点了|现在几点|明天几号|天气怎�
 STOP = re.compile('别再提|不要再说|别提了|不想再聊|不想说了|别再问|不要再提|别追问')
 DONE = re.compile('解决了|已经解决|和好了|已经和好|翻篇|过去了|我没事了|不生气了')
 APOLOGY = re.compile('是我错了|对不起|我错了|我道歉|和好吧|别生气啦|抱歉')
-SHARING = re.compile('我(?:突然|今天|刚刚|刚|有点|好)?(?:想吃|想喝|想去|买了|吃了|看到|看见|听到|梦到|拍了|发现|喜欢)|给你留|刚刚看见|今天的[天云雨猫]|今天吃了|一起去')
+SHARING = re.compile('我(?:突然|今天|刚刚|刚|有点|好)?(?:想吃|想喝|想去|买了|吃了|看到|看见|听到|梦到|拍了|发现|喜欢)|给你留|(?:今天|刚才|刚刚)(?:看见|看到|见到|遇到|吃到|发现)|今天的[天云雨猫]|今天吃了|一起去')
 WEAK = re.compile(r'^(?:哦|嗯|哼|好|行吧|随便|随便你吧|算了|没事|好吧|知道了)[。.!！…~～]*$')
 TOPICS = {'孤独': '孤独|孤单|寂寞|站台', '面试': '面试|录取通知', '考试': '考试|考完|考过|成绩', '工作': '工作|离职|搬家|辞职',
         '争执':'争执|吵架|我们之间|你从来|你的气|你根本', '日常':'冰淇淋|草莓|奶茶|晚餐|晚饭'}
@@ -46,7 +46,11 @@ def public_history(text):
 def clean(text):
     text = re.sub(r'(?s)\x60{3}.*?(?:\x60{3}|\Z)|“[^”]*”|「[^」]*」|‘[^’]*’|"[^"]*"', '', text)
     parts = [p.strip() for p in re.split(r'[。！？!?；\n]+', text) if p.strip() and not TASK.search(p.strip())]
-    return re.sub(r'(?:没有|并不|不是|不再|一点也不|没那么|不)(?:觉得|感到)?(?:很|太|好|特别)?(?:难过|孤独|寂寞|委屈|害怕|生气|开心|失落|想哭|想你了|心慌|焦虑|纠结|犹豫|想起|爱你|喜欢你)', '', '。'.join(parts))
+    # Keep 不开心 as a feeling. Negating that feeling, a request for help
+    # or reporting another speaker's words should not create a first-person cue.
+    parts = [p for p in parts if not re.match(r'^(?:他说|她说|我朋友说|朋友说|我想你帮我|我想请你)', p)]
+    return re.sub(r'(?:没有|并不|不是|不再|一点也不|没那么|没|不)(?:觉得|感到)?(?:很|太|好|特别)?'
+                  r'(?:不开心|难过|孤独|孤单|寂寞|委屈|害怕|生气|失落|想哭|想你了?|想念|心慌|焦虑|纠结|犹豫|想起|爱你|喜欢你|累|烦|失望|难受|失眠|想抱你|想抱抱|想见你)', '', '。'.join(parts))
 
 
 @dataclass(frozen=True)
@@ -260,7 +264,9 @@ def step(s:State, mid, raw, now, history=(), extra=(), *, last_light=999, thresh
     elif reopening or event.recall or event.decision or apology and s.conflict or event.drive or (
             not weak and (delta >= 1 or len(current) >= 2 or (previous != topic and current and not sharing))):
         level, reason = 'active', 'resumed' if reopening else 'change'
-    elif (sharing or 'mischief' in current) and last_light > 2 and not weak:
+    # A single grounded cue is intentionally weaker than a direct expression.
+    # It can earn a short piece without crossing the active threshold.
+    elif (sharing or 'mischief' in current or additions) and last_light > 2 and not weak:
         reason = 'small_detail'
     if repeated or weak or text in ('换个话题', '不说这个了', '聊点别的') or (original and not reopening and delta < .45 and not explicit):
         level, reason = 'quiet', 'repeat' if repeated else 'pause'

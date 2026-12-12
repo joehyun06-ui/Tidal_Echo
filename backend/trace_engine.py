@@ -1,4 +1,4 @@
-"""Shared V97 API/Codex adapter. Only public fictional role writing is accepted."""
+"""Shared API/Codex adapter. Only public fictional role writing is accepted."""
 from __future__ import annotations
 
 import asyncio
@@ -34,7 +34,8 @@ def decode(result):
     raw = result.get('text')
     if not isinstance(raw, str) or len(raw) > 8000:
         raise ValueError('format')
-    obj = json.loads(raw)
+    fenced = re.fullmatch(r'\s*`{3}(?:json)?\s*(\{.*\})\s*`{3}\s*', raw, re.S | re.I)
+    obj = json.loads(fenced[1] if fenced else raw)
     if not isinstance(obj, dict):
         raise ValueError('format')
     return obj
@@ -42,14 +43,15 @@ def decode(result):
 
 def validated(piece, plan):
     obj = decode(piece)
-    if set(obj) != {'voice', 'response_mode'} or obj['response_mode'] not in plan.allowed:
+    if set(obj) not in ({'voice'}, {'voice', 'response_mode'}):
         raise ValueError('format')
     text = obj['voice']
     if not isinstance(text, str) or len(text) > LIMIT[plan.level] or UNSAFE.search(text):
         raise ValueError('format')
     if not text.strip() or not re.search(r'[\u3400-\u9fff]', text):
         return '', None
-    return text.strip(), obj['response_mode']
+    mode = obj.get('response_mode')
+    return text.strip(), mode if mode in plan.allowed else None
 
 
 async def sense(events, ask):
@@ -89,9 +91,15 @@ def prompt(events, plan, persona, provider):
               'feelings':[AXES[k].name for k in plan.hits],
               'permission': cue(plan), 'roles': {k: ACTIONS[k] for k in plan.allowed},
               'level':plan.level, 'max_chars':LIMIT[plan.level]}
-    style = QUALITY + LENGTH[plan.level] + '。只选择本次提供的 response_mode。'
+    style = (QUALITY + LENGTH[plan.level] + f'。用简体中文写，至多{LIMIT[plan.level]}字。'
+             + 'response_mode 只填 ' + ' 或 '.join(plan.allowed) + '。仅返回 JSON 对象。')
     body = json.dumps(material, ensure_ascii=False)
     return persona + '\n' + VOICE, (style + '\n' + body if provider == 'codex' else body + '\n' + style)
+
+
+# Both calls precede the reply. Limit the wait and never retry automatically.
+WRITE_SECONDS = {'api': {'quiet': 6, 'active': 10, 'deep': 14},
+                 'codex': {'quiet': 10, 'active': 14, 'deep': 18}}
 
 
 async def prepare(path, sid, mid, provider, persona, write, scorer):
@@ -109,7 +117,7 @@ async def prepare(path, sid, mid, provider, persona, write, scorer):
     if plan.call:
         try:
             instruction, material = prompt(events, plan, persona, provider)
-            async with asyncio.timeout(2 if plan.level == 'quiet' else 10):
+            async with asyncio.timeout(WRITE_SECONDS[provider][plan.level]):
                 output = await write(instruction, material, LIMIT[plan.level])
             prose, mode = validated(output, plan)
             status_write = 'valid' if prose else 'empty'
