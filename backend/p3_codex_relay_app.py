@@ -30,6 +30,8 @@ from backend.web_mcp_settings_routes import install as install_mcp_settings
 install_mcp_settings(bridge.relay_app)
 from backend.web_mcp_chat_routes import install_relay as install_mcp_chat
 install_mcp_chat(bridge.relay_app)
+from backend.thought_routes import install as install_thoughts
+install_thoughts(bridge.relay_app)
 install_ledger_relay(bridge.relay_app, os.environ)
 app = bridge.app
 

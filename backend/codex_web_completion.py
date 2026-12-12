@@ -185,6 +185,8 @@ def complete_codex_web_generation(
                 "INSERT INTO messages (ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
                 (ts, "out", "reply", text, encoded),
             )
+            from .thought_store import seal
+            seal(conn, cur.lastrowid, meta)
             row = conn.execute(
                 "SELECT id,ts,direction,kind,text,meta FROM messages WHERE id=?",
                 (cur.lastrowid,),

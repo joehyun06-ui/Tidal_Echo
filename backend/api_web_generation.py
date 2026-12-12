@@ -264,6 +264,8 @@ class Store:
                     if unknown:
                         facts["upstream_unknown"] = True
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
+                from .thought_store import seal
+                seal(conn, reply_id, meta)
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
 
     def notification(self, sid, mid):
@@ -430,6 +432,26 @@ class ApiWebRuntime:
             messages = input_messages(self.legacy, sid, mid, text, evidence=evidence)
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope
+            from .inner_trace import prepare
+
+            async def writer(instruction, material, limit):
+                with capture_scope(self.usage_collector, sid, f"trace-{mid}"):
+                    return await self.legacy.run_model(
+                        [{"role": "system", "content": instruction}, {"role": "user", "content": material}],
+                        session_id=sid, allow_fallback=False, max_tokens=limit * 2 + 250, rewrite=True)
+
+            self.providers[mid] = asyncio.create_task(prepare(self.legacy.RELAY_DB, sid, mid,
+                "api", getattr(self.legacy, "PERSONA", ""), writer))
+            try:
+                hint = await self.providers[mid]
+            except asyncio.CancelledError:
+                self.store.finish(sid, mid, status="failed" if self.closing else "interrupted")
+                return
+            if self.closing or self.store.get(sid, mid)["status"] != "running":
+                self.store.finish(sid, mid, status="failed" if self.closing else "interrupted")
+                return
+            if hint:
+                messages.insert(len(messages) - 1, {"role": "user", "content": hint})
             while True:
                 with capture_scope(self.usage_collector, sid, gid):
                     if correction.directions:

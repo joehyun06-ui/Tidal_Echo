@@ -181,6 +181,28 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
+    async def _dispatch_turn(self, job_id, session, text, persona):
+        # Both new and resumed threads arrive here after canonical digest checks.
+        from dataclasses import replace
+        from .inner_trace import prepare
+        from .web_codex_rewrite import generate
+        from .codex_generation_images import ImageMessageInput
+
+        job = self.chat_mcp.active
+        sid, mid = job["api_session"], job["canonical_message_id"]
+
+        async def writer(instruction, material, limit):
+            return await generate(self.runtime, sid, "trace-" + str(mid), instruction,
+                                  material, owned_session=session)
+
+        hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer)
+        if hint:
+            body = text.text if isinstance(text, ImageMessageInput) else text
+            augmented = hint + "\n\n【当前用户消息】\n" + body
+            if len(augmented) <= 1_048_576:
+                text = replace(text, text=augmented) if isinstance(text, ImageMessageInput) else augmented
+        await super()._dispatch_turn(job_id, session, text, persona)
+
     async def _process(self, job):
         try:
             try:
@@ -204,4 +226,5 @@ def install(runtime):
         persona_loader=worker.persona_loader, canonical_message_loader=worker.canonical_message_loader,
         completion_callback=worker.completion_callback, event_inbox=ToolAwareInbox(runtime.event_inbox, manager),
         turn_timeout_seconds=worker.turn_timeout_seconds)
+    runtime.worker.runtime = runtime
     runtime.worker.chat_mcp = manager
