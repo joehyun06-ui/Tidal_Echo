@@ -40,9 +40,11 @@ GENERATION_RPC_METHODS = frozenset({
     "thread/start",
     "thread/resume",
     "thread/fork",
+    "thread/inject_items",
     "thread/unsubscribe",
     "turn/start",
     "turn/interrupt",
+    "turn/steer",
 })
 
 GENERATION_NOTIFICATIONS = frozenset({
@@ -462,6 +464,7 @@ class CodexGenerationProtocol:
         attempt_id: str,
         persona: str,
         selection: ModelSelection | None = None,
+        ephemeral: bool = False,
         before_send: Callable[[], None] | None = None,
     ) -> ThreadStartResult:
         try:
@@ -477,7 +480,7 @@ class CodexGenerationProtocol:
             "model": selection.model,
             "cwd": str(cwd),
             "baseInstructions": persona,
-            "ephemeral": False,
+            "ephemeral": ephemeral,
             "historyMode": "paginated",
         }
         if selection.reasoning_effort is not None:
@@ -492,7 +495,7 @@ class CodexGenerationProtocol:
         raw = _mapping(response, "codex_generation_thread_start_failed")
         thread = _mapping(raw.get("thread"), "codex_generation_thread_start_failed")
         thread_id = _safe_id(thread.get("id"), "codex_generation_thread_start_failed")
-        if thread.get("ephemeral") is not False or thread.get("historyMode") != "paginated":
+        if thread.get("ephemeral") is not ephemeral or thread.get("historyMode") != "paginated":
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         response_model = _safe_model(raw.get("model"))
         if response_model != selection.model:
@@ -536,6 +539,21 @@ class CodexGenerationProtocol:
                 or raw.get("modelProvider") != model_provider or raw.get("cwd") != str(cwd)):
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         return ThreadStartResult(fork_id, model, model_provider, reasoning_effort, cwd)
+
+    async def append_exchange(self, thread_id: str, question: str, answer: str, *, image_content=()) -> None:
+        await self._append_history(thread_id, question, answer=answer, image_content=image_content)
+
+    async def append_user_message(self, thread_id: str, question: str, *, image_content=()) -> None:
+        await self._append_history(thread_id, question, image_content=image_content)
+
+    async def _append_history(self, thread_id, question, *, answer=None, image_content=()):
+        content = ([{"type": "input_text", "text": question}] if question or not image_content else []) + list(image_content)
+        items = [{"type": "message", "role": "user", "content": content}]
+        if answer is not None:
+            items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}]})
+        if await self._request("thread/inject_items", {"threadId": _safe_id(thread_id, "codex_generation_thread_invalid"),
+                                                      "items": items}) != {}:
+            raise CodexGenerationError("codex_generation_thread_contract_mismatch")
 
     async def resume_thread(
         self,
@@ -622,6 +640,18 @@ class CodexGenerationProtocol:
         if status != "inProgress":
             raise CodexGenerationError("codex_generation_turn_contract_mismatch")
         return TurnStartResult(turn_id, status)
+
+    async def steer(self, *, thread_id: str, turn_id: str, request_id: str, text: str) -> None:
+        turn_id = _safe_id(turn_id, "codex_generation_turn_invalid")
+        input_digest(text)
+        result = _mapping(await self._request("turn/steer", {
+            "threadId": _safe_id(thread_id, "codex_generation_thread_invalid"),
+            "expectedTurnId": turn_id,
+            "clientUserMessageId": _safe_id(request_id, "codex_generation_client_id_invalid"),
+            "input": [{"type": "text", "text": text}],
+        }), "codex_generation_steer_invalid")
+        if result.get("turnId") != turn_id:
+            raise CodexGenerationError("codex_generation_turn_contract_mismatch")
 
     async def interrupt(self, *, thread_id: str, turn_id: str) -> None:
         await self._request(

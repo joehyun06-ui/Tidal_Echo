@@ -7,6 +7,8 @@ relay integrations are still installed only by the alternate Codex relay entrypo
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import urllib.parse
 
@@ -171,10 +173,22 @@ def _install_capability_route() -> None:
             payload = web_provider_capabilities.public_capabilities()
             if getattr(relay_app, "_API_GENERATION_CONTROLS_INSTALLED", False):
                 payload["web_sessions"]["providers"]["api"]["generation_controls"] = relay_app.brain_target() == "loop"
-                payload["web_sessions"]["providers"]["api"]["steer"] = False
+                payload["web_sessions"]["providers"]["api"]["steer"] = relay_app.brain_target() == "loop"
+                payload["web_sessions"]["providers"]["api"]["message_delete"] = relay_app.brain_target() == "loop"
+                payload["web_sessions"]["providers"]["api"]["message_rewrite"] = relay_app.brain_target() == "loop"
+                payload["web_sessions"]["providers"]["api"]["message_image_versions"] = relay_app.brain_target() == "loop"
             if getattr(relay_app, "_CODEX_GENERATION_CONTROLS_INSTALLED", False):
                 codex = payload["web_sessions"]["providers"]["codex"]
                 codex["generation_controls"] = codex["create"]
+                codex["steer"] = codex["create"] and relay_app.brain_target() == "loop"
+                codex["message_delete"] = codex["steer"]
+                codex["message_rewrite"] = codex["create"] and relay_app.brain_target() == "loop"
+                codex["message_image_versions"] = codex["create"] and relay_app.brain_target() == "loop"
+                codex["recorded_questions"] = codex["message_image_versions"]
+                codex["message_voice_versions"] = codex["recorded_questions"]
+                if codex["recorded_questions"]:
+                    codex["recording_max_bytes"] = min(relay_app.VOICE_MAX_BYTES, relay_app.MAX_UPLOAD_BYTES)
+                codex["image_branch_draft"] = codex["message_image_versions"]
                 codex["image_input"] = codex["create"]
                 codex["text_only"] = not codex["create"]
             payload["session_context"] = bool(getattr(relay_app, "_WEB_SESSION_CONTEXT_INSTALLED", False) and relay_app.brain_target() == "loop")
@@ -492,6 +506,84 @@ async def app_version_selection(session_id: str, request: Request):
         return blocked
     encoded = urllib.parse.quote(session_id, safe="")
     return relay_app.loop_json(f"/loop/sessions/{encoded}/version-selection", method="POST", body=await request.json())
+
+@app.post("/app/sessions/{session_id}/rewrite/{operation}")
+async def app_message_rewrite(session_id: str, operation: str, request: Request):
+    relay_app.check_auth(request)
+    if (operation not in {"preview", "versions"}
+            or not getattr(relay_app, "_API_GENERATION_CONTROLS_INSTALLED", False)
+            or relay_app.brain_target() != "loop"):
+        raise HTTPException(status_code=404, detail="rewrite_unavailable")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 48 * 1024:
+            raise HTTPException(status_code=413, detail="request too large")
+        raw.extend(chunk)
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(status_code=400, detail="rewrite_invalid") from None
+    encoded = urllib.parse.quote(session_id, safe="")
+    return await asyncio.to_thread(relay_app.loop_json, f"/loop/sessions/{encoded}/rewrite/{operation}",
+                                   method="POST", body=body)
+
+_MESSAGE_DELETE_ERRORS = frozenset({
+    "message_delete_invalid", "message_delete_unavailable", "message_delete_busy",
+    "message_delete_source_not_found", "message_delete_changed", "message_delete_request_conflict",
+    "message_delete_history_too_large", "message_delete_native_prompt_unavailable", "message_delete_attachment_unavailable",
+    "codex_fork_history_unavailable", "web_session_not_found",
+})
+
+
+def _message_delete_path(session_id, message_id, request):
+    from .codex_generation_progress import safe_id
+    relay_app.check_auth(request)
+    if not getattr(relay_app, "_API_GENERATION_CONTROLS_INSTALLED", False) or relay_app.brain_target() != "loop":
+        raise HTTPException(status_code=404, detail="message_delete_unavailable")
+    if not safe_id(session_id) or not 0 < message_id < 2**53:
+        raise HTTPException(status_code=400, detail="message_delete_invalid")
+    return f"/loop/sessions/{urllib.parse.quote(session_id, safe='')}/messages/{message_id}"
+
+
+async def _message_delete_proxy(path, **kwargs):
+    try:
+        return await asyncio.to_thread(relay_app.loop_json, path, **kwargs)
+    except HTTPException as error:
+        try:
+            category = json.loads(error.detail).get("error")
+        except (AttributeError, TypeError, ValueError):
+            category = None
+        if isinstance(category, str) and category in _MESSAGE_DELETE_ERRORS:
+            raise HTTPException(status_code=error.status_code, detail=category) from None
+        raise HTTPException(status_code=503, detail="message_delete_unavailable") from None
+
+
+@app.get("/app/sessions/{session_id}/messages/{message_id}/delete-plan")
+async def app_message_delete_plan(session_id: str, message_id: int, request: Request):
+    path = _message_delete_path(session_id, message_id, request)
+    result = await _message_delete_proxy(f"{path}/delete-plan")
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/app/sessions/{session_id}/messages/{message_id}/delete")
+async def app_delete_message(session_id: str, message_id: int, request: Request):
+    path = _message_delete_path(session_id, message_id, request)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 1024:
+            raise HTTPException(status_code=400, detail="message_delete_invalid")
+        raw.extend(chunk)
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="message_delete_invalid") from None
+    result = await _message_delete_proxy(f"{path}/delete", method="POST", body=body)
+    if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(result.get("changes"), list):
+        raise HTTPException(status_code=502, detail="message_delete_unavailable")
+    for change in result["changes"]:
+        await relay_app.broadcast(relay_app.app_subs, {"type": "message_deleted", **change})
+    return result
+
 
 @app.delete("/app/conversations/{session_id}")
 async def app_conversation_delete(session_id: str, request: Request):

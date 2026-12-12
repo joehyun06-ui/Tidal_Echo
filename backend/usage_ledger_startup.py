@@ -20,9 +20,10 @@ def prepare(*, mode='disabled', activation_id=None, service_options=None):
         activation = uuid.UUID(activation_id).hex
         options = dict(service_options)
         allowed = {'ledger_path', 'relay_db', 'continuation_key', 'native_db', 'api_profiles',
-                   'fingerprint_key', 'codex_provider_id', 'codex_cli_version', 'exclusive_threads', 'max_pending'}
+                   'fingerprint_key', 'codex_provider_id', 'codex_cli_version', 'exclusive_threads', 'max_pending',
+                   'snapshot_hook'}
         if set(options)-allowed: raise ValueError()
-        capture_keys = {'api_profiles', 'fingerprint_key', 'codex_provider_id', 'codex_cli_version'}
+        capture_keys = {'api_profiles', 'fingerprint_key', 'codex_provider_id', 'codex_cli_version', 'snapshot_hook'}
         if mode == 'history' and (any(options.get(k) is not None for k in capture_keys) or options.get('exclusive_threads', False)):
             raise ValueError()
         if mode == 'capture' and options.get('api_profiles') is None and options.get('codex_provider_id') is None:

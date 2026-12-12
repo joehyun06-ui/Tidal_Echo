@@ -134,7 +134,7 @@ class CodexCanaryController:
             canonical_input = load_image_web_message(
                 self.relay_db, canonical_message_id=message_id,
                 api_session=api_session, upload_dir=self.upload_dir,
-                expected_text=ingress_text, include_context=True,
+                expected_text=ingress_text, include_context=True, allow_recording=True,
             )
             return input_digest(canonical_input)
         canonical_text = codex_canary_ingress.load_text_only_web_message(

@@ -427,6 +427,23 @@ class ApiVersionGroupDeletionTests(unittest.TestCase):
                     self.plan()
                 self.sql(f'DROP TABLE "{table}"')
 
+    def test_steer_receipt_cannot_be_orphaned_by_group_cleanup(self):
+        self.create_group(False)
+        self.sql("INSERT INTO api_web_steer_receipts VALUES (1, 'request', 1, ?)", ('a' * 64,))
+        before = self.dump()
+        with self.assertRaisesRegex(StorageError, 'unsupported group message pointer in api_web_steer_receipts'):
+            self.plan()
+        self.assertEqual(before, self.dump())
+
+    def test_steer_receipts_require_the_exact_schema_and_integral_pointers(self):
+        self.create_group(False)
+        self.sql("INSERT INTO api_web_steer_receipts VALUES ('bad', 'request', 1, ?)", ('a' * 64,))
+        with self.assertRaisesRegex(StorageError, 'invalid steer receipt pointer'):
+            self.plan()
+        self.sql('ALTER TABLE api_web_steer_receipts ADD COLUMN other INTEGER')
+        with self.assertRaisesRegex(StorageError, 'invalid steer receipt schema'):
+            self.plan()
+
     def test_unknown_empty_schema_with_fk_or_soft_pointer_rejected(self):
         self.create_group(False)
         for definition in (

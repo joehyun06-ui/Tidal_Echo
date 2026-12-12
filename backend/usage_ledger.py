@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -254,8 +255,9 @@ def timestamp(value):
 
 
 class Ledger:
-    def __init__(self, path):
+    def __init__(self, path, *, snapshot_hook=None):
         self.path = str(path)
+        self._snapshot_hook = snapshot_hook
         with closing(self.connect()) as conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('CREATE TABLE IF NOT EXISTS usage_ledger (mode TEXT NOT NULL, provider_id TEXT NOT NULL, request_id TEXT NOT NULL, session_id TEXT NOT NULL, at TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(mode,provider_id,request_id))')
@@ -372,6 +374,12 @@ class Ledger:
             if value['usage_complete'] and not normalized['issues']:
                 conn.execute("DELETE FROM usage_ledger_issues WHERE mode=? AND provider_id=? AND request_id=? AND reason='invalid_usage'",(mode,value['provider_id'],value['request_id']))
             conn.commit()
+            if self._snapshot_hook is not None:
+                try:
+                    self._snapshot_hook.after_commit(conn)
+                except Exception:
+                    # Accounting succeeded. Backup failures must never cause a resend.
+                    logging.getLogger(__name__).warning('ledger_snapshot_hook_failed')
         return True
 
     def event(self, value, *, continuation_receipt=None, manual_compaction_receipt=None):
