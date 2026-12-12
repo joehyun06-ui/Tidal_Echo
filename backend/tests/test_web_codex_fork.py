@@ -51,6 +51,41 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
             conn.row_factory=sqlite3.Row
             return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE json_extract(meta,'$.api_session')=? ORDER BY id", (sid,))]
     def native_calls(self): return [args for name,args in self.calls if name=='fork']
+
+    def delete_session(self, sid):
+        from backend.web_session_delete import delete_conversation
+        store.retire_session(self.db, api_session=sid)
+        return delete_conversation(self.authority, sid, relay_db=self.relay,
+            upload_dir=self.runtime.upload_dir, codex_store=self.db)["deleted"]
+
+    async def test_delete_source_preserves_unsent_recording_until_last_branch_is_deleted(self):
+        from backend.web_codex_recording import _retained_recording
+        self.runtime.upload_dir = self.root
+        audio = self.root / "voice-abcdefghijklmn.ogg"
+        audio.write_bytes(b"OggS-test")
+        item = dict(url="/uploads/"+audio.name, kind="audio", mime="audio/ogg", size=audio.stat().st_size)
+        text = "原来的转写"
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        raw_hash = hashlib.sha256(audio.read_bytes()).hexdigest()
+        meta = dict(api_session="source", provider="codex", transcribed=True, voice=True,
+                    codex_recording=True, recording_sha256=raw_hash, attachments=[item])
+        with sqlite3.connect(self.relay) as db:
+            db.execute("UPDATE messages SET text=?,meta=? WHERE id=1", (text, json.dumps(meta)))
+        with closing(store.connect(self.db)) as db:
+            db.execute("UPDATE codex_generation_jobs SET input_digest=? WHERE canonical_message_id=1", (digest,))
+        targets = []
+        for _ in range(2):
+            result = await self.fork(message_id=1, request_id=str(uuid.uuid4()),
+                voice_draft=dict(text_sha256=digest, attachments=[item]))
+            targets.append(result["created"]["id"])
+        self.assertEqual(self.delete_session("source")["attachments_deleted"], 0)
+        self.assertEqual(self.delete_session(targets[0])["attachments_deleted"], 0)
+        with sqlite3.connect(self.relay) as db:
+            db.row_factory = sqlite3.Row
+            self.assertEqual(_retained_recording(db, targets[1], item, text, self.root), raw_hash)
+        self.assertEqual(self.delete_session(targets[1])["attachments_deleted"], 1)
+        self.assertFalse(audio.exists())
+
     async def test_context_is_saved_before_native_branch_is_published(self):
         from backend import web_session_context as context
         context.save(self.relay,'source',{'revision':0,'config':{**context.defaults(),'tone':'codex tone'}})
@@ -109,6 +144,13 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.native_calls(), [])
         with self.assertRaisesRegex(ForkError, 'fork_request_conflict'):
             await self.fork(message_id=1)
+        # Simulate an unsent branch created before draft ownership was recorded.
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute("DROP TABLE web_branch_uploads")
+        self.assertEqual(self.delete_session("source")["attachments_deleted"], 0)
+        self.assertEqual(image.read_bytes(), raw)
+        self.assertEqual(self.delete_session(first["created"]["id"])["attachments_deleted"], 1)
+        self.assertFalse(image.exists())
 
     async def test_retained_voice_checks_legacy_transcript_and_draft_on_a_copied_turn(self):
         self.runtime.upload_dir = self.root

@@ -23,6 +23,22 @@ class ForkError(Exception):
         self.category, self.status = category, status
 
 
+def interrupted_prompt(conn, sid, mid):
+    """An API stop before the first token has no reply ID. Verify the exact
+    terminal job and the visible tip before allowing its prompt as a retry ID.
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_web_generations'").fetchone():
+        return False
+    job = conn.execute("""SELECT message_id,status,reply_id FROM api_web_generations
+                          WHERE session_id=? ORDER BY message_id DESC LIMIT 1""", (sid,)).fetchone()
+    if not job or tuple(job) != (mid, "interrupted", None):
+        return False
+    tip = conn.execute("""SELECT id,direction,kind FROM messages
+                          WHERE json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL
+                          AND kind IN ('user','voice','reply') ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
+    return bool(tip and tuple(tip) == (mid, "in", "user"))
+
+
 def validate_resend_images(prompt, upload_dir: Path | None) -> None:
     attachments = json.loads(prompt["meta"]).get("attachments")
     if not attachments:
@@ -85,6 +101,8 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             return {"ok": True, "created": existing, "duplicate": True}
         from .web_message_deletion import retained_prompt
         retained = retained_prompt(conn, session_id, message_id) if mode == "regenerate" else None
+        if mode == "regenerate" and retained is None and interrupted_prompt(conn, session_id, message_id):
+            retained = message_id
         rows = conn.execute(
             "SELECT id,ts,direction,kind,text,meta FROM messages "
             "WHERE id <= ? AND json_extract(meta,'$.api_session')=? "
