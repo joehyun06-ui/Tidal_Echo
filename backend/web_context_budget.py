@@ -142,7 +142,7 @@ def read(path, sid, provider, *, epoch=None):
         else:
             # Latest actual API reply only. Forked historical copies have no new usage.
             row = conn.execute("""SELECT id,ts,meta FROM messages WHERE direction='out' AND kind='reply'
-                AND json_extract(meta,'$.api_session')=? ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
+                AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
             meta = json.loads(row["meta"]) if row else {}
             api = meta.get("api")
             message_id = None
@@ -156,7 +156,7 @@ def read(path, sid, provider, *, epoch=None):
                 except (ValueError, TypeError):
                     pass
         latest = conn.execute("""SELECT id FROM messages WHERE direction='in' AND kind IN ('user','voice')
-            AND json_extract(meta,'$.api_session')=? ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
+            AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
         result["stale"] = not (latest and message_id == latest[0] and result["observed_at"])
     used, window = counter(result["context_tokens"]), counter(result["context_window"])
     if used is not None and window:

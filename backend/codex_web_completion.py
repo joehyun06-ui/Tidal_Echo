@@ -67,7 +67,7 @@ def _message_dict(row: sqlite3.Row) -> dict:
     }
 
 
-def _validate_source_message(conn: sqlite3.Connection, reply_to: str, api_session: str) -> None:
+def _validate_source_message(conn: sqlite3.Connection, reply_to: str, api_session: str) -> dict:
     row = conn.execute(
         "SELECT id,direction,kind,text,meta FROM messages WHERE id=?",
         (int(reply_to),),
@@ -86,6 +86,7 @@ def _validate_source_message(conn: sqlite3.Connection, reply_to: str, api_sessio
         or meta.get("api_session") != api_session
     ):
         raise CodexWebCompletionError("codex_web_source_message_mismatch")
+    return meta
 
 
 def complete_codex_web_generation(
@@ -101,6 +102,7 @@ def complete_codex_web_generation(
     usage: dict[str, int] | None = None,
     finish_reason: str = "completed",
     timeout_seconds: float = 30.0,
+    turn_timing: dict | None = None,
 ) -> dict:
     callback_identity = _safe_id(callback_identity, "codex_web_callback_identity_invalid")
     generation_id = _safe_id(generation_id, "codex_web_generation_id_invalid")
@@ -137,12 +139,11 @@ def complete_codex_web_generation(
     }
     if usage:
         meta["usage"] = usage
-    encoded = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     try:
         with closing(_connect(path, timeout_seconds)) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            _validate_source_message(conn, reply_to, api_session)
+            source_meta = _validate_source_message(conn, reply_to, api_session)
             rows = conn.execute(
                 """SELECT id,ts,direction,kind,text,meta FROM messages
                    WHERE direction='out' AND kind='reply'
@@ -175,6 +176,11 @@ def complete_codex_web_generation(
                     raise CodexWebCompletionError("codex_web_completion_conflict")
                 conn.execute("COMMIT")
                 return {"message": existing, "duplicate": True}
+            from .web_public_process import snapshot
+            facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing)
+            if facts:
+                meta["public_process"] = facts
+            encoded = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             cur = conn.execute(
                 "INSERT INTO messages (ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
                 (ts, "out", "reply", text, encoded),

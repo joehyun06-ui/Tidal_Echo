@@ -1,6 +1,7 @@
 """Isolated API Web cancellation, durability and at-most-once generation checks."""
 import asyncio
 import base64
+import importlib
 import json
 import sqlite3
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from backend.api_web_generation import ApiWebRuntime, ApiGenerationError, Store, assert_idle
+from backend.api_web_generation import ApiWebRuntime, ApiGenerationError, Store, assert_idle, input_messages
 
 
 class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
@@ -41,6 +42,43 @@ class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
 
     async def drain(self):
         if self.runtime.tasks: await asyncio.gather(*list(self.runtime.tasks.values()))
+
+    async def test_scoped_history_keeps_pure_images_and_branch_captions_in_order(self):
+        image = b"\x89PNG\r\n\x1a\n" + bytes(32)
+        path = self.path.parent / "att-abcdefghijklmn.png"
+        path.write_bytes(image)
+        item = dict(kind="image", mime="image/png", url="/uploads/" + path.name, size=len(image))
+        origin = dict(api_session="a", source="relay", channel="web")
+        with sqlite3.connect(self.path) as db:
+            def add(text, **changes):
+                meta = {**origin, "attachments": [item], **changes}
+                db.execute("INSERT INTO messages(direction,kind,text,meta) VALUES ('in','user',?,?)",
+                           (text, json.dumps(meta)))
+            add("older", attachments=[item] * 3)
+            add("")
+            add("deleted", web_deleted=1)
+            add("other", api_session="b")
+            add("caption", source="web_fork", channel=None, attachments=[item, item])
+        mid = self.accept(text="follow up")["id"]
+        with patch.dict("os.environ", {"RELAY_UPLOAD_DIR":str(path.parent),
+                "API_LOOP_INTERNAL_TOKEN":"test-internal-loop-token-1234567890","RENDER_TELEGRAM_MVP":"false"}):
+            loop = importlib.import_module("examples.api_loop")
+            with patch.multiple(loop, RELAY_DB=self.path, TRANSIENT_CONTINUITY_ENABLED=False, history_n=lambda:20):
+                evidence = {}
+                def history():
+                    return [m["content"] for m in input_messages(loop, "a", mid, "follow up", evidence=evidence)[1:]]
+                older, pure, caption, current = history()
+                self.assertEqual(evidence, dict(history_messages=3, history_images=3, omitted_groups=1))
+                self.assertIn("超出", older)
+                expected = {"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(image).decode()}}
+                self.assertEqual(pure, [expected])
+                self.assertEqual(caption, [{"type":"text","text":"caption"}, expected, expected])
+                self.assertEqual(current, "follow up")
+                with patch.object(loop, "history_n", return_value=0):
+                    self.assertEqual(history(), ["follow up"])
+                path.unlink()
+                self.assertIn("无法读取", history()[1])
+                self.assertNotIn(path.name, str(history()))
 
     async def test_stop_exact_request_preserves_partial_once_and_closes_provider(self):
         row = self.accept(); ack = await self.ingest(row); await self.started.wait()
@@ -76,6 +114,8 @@ class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
         status = self.runtime.status('a')['generation']; self.assertEqual(status['status'],'completed')
         reply = self.runtime.store.notification('a',first['id'])['message']
         self.assertEqual(reply['meta']['api']['usage']['total_tokens'],16)
+        facts = reply['meta']['public_process']
+        self.assertEqual((facts['question_id'], facts['provider'], facts['history_messages']), (first['id'], 'api', 0))
         self.assertGreaterEqual(reply['meta']['generation']['elapsed_ms'],0)
         second = self.accept(text='next')
         await self.runtime.stop('a',status['id'])
