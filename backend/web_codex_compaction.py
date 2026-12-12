@@ -93,7 +93,7 @@ class Compactions:
             pin = conn.execute('SELECT * FROM codex_sessions WHERE api_session=?', (sid,)).fetchone()
             if not pin or pin['status'] != 'active' or not pin['thread_id']:
                 raise CompactionError('compaction_no_thread')
-            if store.compaction_pending(conn,sid) or conn.execute("SELECT 1 FROM codex_generation_jobs WHERE status NOT IN ('completed','failed') LIMIT 1").fetchone():
+            if store.compaction_pending(conn,sid) or store.message_cutover_pending(conn,sid) or conn.execute("SELECT 1 FROM codex_generation_jobs WHERE status NOT IN ('completed','failed') LIMIT 1").fetchone():
                 raise CompactionError('compaction_busy')
             now = store.now_iso()
             conn.execute('INSERT INTO web_codex_compactions(request_id,session_id,thread_id,status,created_at,updated_at) VALUES (?,?,?,?,?,?)', (rid,sid,pin['thread_id'],'queued',now,now))

@@ -28,7 +28,14 @@ _UNSUPPORTED = {
     'usage_ledger_retired': 'session_id', 'usage_ledger_retired_modes': 'session_id',
     'usage_ledger_manual_compactions': 'session_id', 'usage_ledger_manual_purges': 'session_id',
 }
+# Steer receipts point at the original question. They are not owned by
+# lifecycle cleanup and must never be detached from their message.
+_STEER_TABLE = 'api_web_steer_receipts'
+_STEER_SCHEMA = """CREATE TABLE api_web_steer_receipts (
+                message_id INTEGER NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                text_sha256 TEXT NOT NULL, PRIMARY KEY(message_id, request_id))"""
 _MESSAGE_POINTERS = {
+    _STEER_TABLE: ('message_id',),
     'api_web_generations': ('message_id', 'reply_id'),
     'web_message_versions': ('message_id', 'point_key', 'prompt_key'),
     'web_mcp_actions': ('message_id',), 'web_mcp_codex_actions': ('message_id',),
@@ -87,6 +94,11 @@ def _schema_for_cleanup(conn, *, extra_owned=(), reviewed_triggers=None):
     check(not any(kind == 'trigger' and owner.lower() in touched
                   and (reviewed_triggers or {}).get(name) != sql for kind, name, owner, sql in objects),
           'unsupported cleanup trigger')
+    if _STEER_TABLE in tables:
+        check(_schema(conn, _STEER_TABLE) == _STEER_SCHEMA, 'invalid steer receipt schema')
+        check(conn.execute("SELECT 1 FROM main.api_web_steer_receipts "
+                           "WHERE typeof(message_id) != 'integer' OR message_id < 1 LIMIT 1").fetchone() is None,
+              'invalid steer receipt pointer')
     if CLOSED in tables:
         check([(col[1].lower(), col[2].upper(), col[5], col[6]) for col in _columns(conn, CLOSED)]
               == [('session_id', 'TEXT', 1, 0)], 'invalid API closed marker schema')

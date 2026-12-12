@@ -405,7 +405,7 @@ def _validate_schema(conn: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if actual_tables - {"web_codex_compactions", MODEL_RECEIPT_TABLE, RETIRE_RECEIPT_TABLE} != expected_tables:
+    if actual_tables - {"web_codex_compactions", "codex_message_cutovers", "codex_steer_receipts", MODEL_RECEIPT_TABLE, RETIRE_RECEIPT_TABLE} != expected_tables:
         raise CodexGenerationStoreError("codex_generation_store_schema_invalid")
     model_receipt_present(conn)
     retire_receipt_present(conn)
@@ -540,6 +540,12 @@ def compaction_pending(conn, api_session):
     return bool(conn.execute("SELECT 1 FROM web_codex_compactions WHERE session_id=? AND status NOT IN ('completed','failed') LIMIT 1", (api_session,)).fetchone())
 
 
+def message_cutover_pending(conn, api_session):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='codex_message_cutovers' AND type='table'").fetchone():
+        return False
+    return conn.execute("SELECT 1 FROM codex_message_cutovers WHERE session_id=?", (api_session,)).fetchone() is not None
+
+
 def enqueue_job(
     path: str | os.PathLike[str],
     *,
@@ -559,6 +565,8 @@ def enqueue_job(
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if message_cutover_pending(conn, api_session):
+            raise CodexGenerationStoreError("codex_message_cutover_pending")
         if compaction_pending(conn, api_session):
             raise CodexGenerationStoreError("codex_compaction_pending")
         session = conn.execute(
@@ -1185,7 +1193,7 @@ def retire_session(path: str | os.PathLike[str], *, api_session: str) -> dict:
     statuses = tuple(sorted(ACTIVE_JOB_STATUSES))
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if compaction_pending(conn, api_session):
+        if compaction_pending(conn, api_session) or message_cutover_pending(conn, api_session):
             raise CodexGenerationStoreError("codex_generation_session_busy")
         session = conn.execute(
             "SELECT * FROM codex_sessions WHERE api_session=?", (api_session,)

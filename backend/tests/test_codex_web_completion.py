@@ -39,7 +39,7 @@ class CodexWebCompletionTest(unittest.TestCase):
                 ),
             )
 
-    def complete(self, *, text="answer", callback="codex-callback-1"):
+    def complete(self, *, text="answer", callback="codex-callback-1", **fields):
         return codex_web_completion.complete_codex_web_generation(
             self.path,
             callback_identity=callback,
@@ -49,7 +49,7 @@ class CodexWebCompletionTest(unittest.TestCase):
             reply_to=41,
             text=text,
             ts="2026-08-27T12:00:00+00:00",
-            usage={"input_tokens": 4, "output_tokens": 2},
+            usage={"input_tokens": 4, "output_tokens": 2}, **fields,
         )
 
     def test_completion_cannot_insert_canonical_reply(self):
@@ -58,6 +58,13 @@ class CodexWebCompletionTest(unittest.TestCase):
             with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError,
                                         "blocked_by_upstream_capability"):
                 self.complete(text=text)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_turn_timing_cannot_reopen_automatic_completion(self):
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(codex_web_completion.CodexWebCompletionError,
+                                    "blocked_by_upstream_capability"):
+            self.complete(turn_timing={"model": "synthetic"})
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_cached_legacy_reply_cannot_be_replayed_or_overwritten(self):

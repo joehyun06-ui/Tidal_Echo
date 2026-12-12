@@ -12,13 +12,19 @@ import asyncio
 import inspect
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .codex_generation_images import MAX_IMAGES, MAX_IMAGE_BYTES
+
 
 MAX_JSONL_BYTES = 1024 * 1024
+IMAGE_HISTORY_WRITE_CHARS = 64 * 1024
+_HISTORY_IMAGE_PREFIX = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,")
+_BASE64_IMAGE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 MAX_OUTSTANDING_REQUESTS = 16
 PROCESS_TEARDOWN_STEP_TIMEOUT_SECONDS = 2.0
 PARENT_ENV_ALLOWLIST = (
@@ -125,6 +131,63 @@ def _validate_message(value: object, *, depth: int = 0, budget: list[int] | None
             _validate_message(item, depth=depth + 1, budget=budget)
         return
     raise ValueError
+
+
+def _image_history_header(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    """Keep only validated image bytes outside the usual outbound JSONL budget."""
+    if message.get("method") != "thread/inject_items":
+        return None
+    params = message.get("params")
+    items = params.get("items") if isinstance(params, dict) else None
+    if not isinstance(items, list) or len(items) not in (1, 2) or not isinstance(items[0], dict):
+        return None
+    item = items[0]
+    content = item.get("content")
+    if (item.get("type") != "message" or item.get("role") != "user" or not isinstance(content, list)
+            or not any(isinstance(part, dict) and part.get("type") == "input_image" for part in content)):
+        return None
+    if len(content) > MAX_IMAGES + 1 or set(item) != {"type", "role", "content"} or set(params) != {"threadId", "items"}:
+        raise ValueError
+    header_parts, image_count = [], 0
+    for part in content:
+        if not isinstance(part, dict):
+            raise ValueError
+        if part.get("type") == "input_text" and set(part) == {"type", "text"} and isinstance(part["text"], str):
+            header_parts.append(part)
+            continue
+        if part.get("type") != "input_image" or set(part) != {"type", "image_url", "detail"} or part["detail"] != "auto":
+            raise ValueError
+        url = part["image_url"]
+        prefix = _HISTORY_IMAGE_PREFIX.match(url) if isinstance(url, str) else None
+        if not prefix:
+            raise ValueError
+        size = len(url) - prefix.end()
+        padding = 2 if url.endswith("==") else int(url.endswith("="))
+        if not size or size % 4 or size // 4 * 3 - padding > MAX_IMAGE_BYTES or not _BASE64_IMAGE.fullmatch(url, prefix.end()):
+            raise ValueError
+        image_count += 1
+        header_parts.append({**part, "image_url": url[:prefix.end()]})
+    if image_count > MAX_IMAGES or len(content) - image_count > 1:
+        raise ValueError
+    if len(items) == 2:
+        answer = items[1]
+        if (not isinstance(answer, dict) or set(answer) != {"type", "role", "content"}
+                or answer["type"] != "message" or answer["role"] != "assistant"):
+            raise ValueError
+        output = answer["content"]
+        if not isinstance(output, list) or len(output) != 1 or not isinstance(output[0], dict):
+            raise ValueError
+        if set(output[0]) != {"type", "text"} or output[0]["type"] != "output_text" or not isinstance(output[0]["text"], str):
+            raise ValueError
+    return {**message, "params": {**params, "items": [{**item, "content": header_parts}, *items[1:]]}}
+
+
+def _image_history_chunks(message: Mapping[str, object]):
+    encoder = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+    for part in encoder.iterencode(message):
+        for start in range(0, len(part), IMAGE_HISTORY_WRITE_CHARS):
+            yield part[start:start + IMAGE_HISTORY_WRITE_CHARS].encode("utf-8")
+    yield b"\n"
 
 
 class CodexScopedTransport:
@@ -311,7 +374,8 @@ class CodexSharedAppServerRuntime:
             raise CodexTransportError("codex_app_server_protocol_error")
         if method == "initialize" and not allow_initialize:
             raise CodexTransportError("codex_app_server_protocol_error")
-        _validate_message(params)
+        if method != "thread/inject_items":
+            _validate_message(params)
         if owner is not self._process or owner.returncode is not None:
             raise CodexTransportError("codex_app_server_unavailable")
         if len(self._pending) >= MAX_OUTSTANDING_REQUESTS:
@@ -334,23 +398,39 @@ class CodexSharedAppServerRuntime:
         finally:
             if self._pending.get(request_id) == pending:
                 self._pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()  # Transport teardown may have completed this before the write returned.
 
     async def _write_message(self, message: Mapping[str, object], *, owner: Any) -> None:
         if owner is not self._process or owner.returncode is not None or owner.stdin is None:
             raise CodexTransportError("codex_app_server_unavailable")
         try:
-            _validate_message(message)
-            encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            header = _image_history_header(message)
+            bounded = message if header is None else header
+            _validate_message(bounded)
+            encoded = json.dumps(bounded, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             if not encoded or len(encoded) > MAX_JSONL_BYTES or b"\n" in encoded:
                 raise ValueError
-            async with self._write_lock:
-                owner.stdin.write(encoded + b"\n")
-                await owner.stdin.drain()
-        except CodexTransportError:
-            raise
-        except Exception:
-            await self._fail_process("codex_app_server_unavailable", owner=owner)
-            raise CodexTransportError("codex_app_server_unavailable") from None
+        except (TypeError, ValueError):
+            raise CodexTransportError("codex_app_server_protocol_error") from None
+        chunks = (encoded + b"\n",) if header is None else _image_history_chunks(message)
+        async with self._write_lock:
+            try:
+                async with asyncio.timeout(self._config.request_timeout_seconds if header is not None else None):
+                    for chunk in chunks:
+                        owner.stdin.write(chunk)
+                        await owner.stdin.drain()
+            except TimeoutError:
+                await self._fail_process("codex_app_server_timeout", owner=owner)
+                raise CodexTransportError("codex_app_server_timeout") from None
+            except asyncio.CancelledError:
+                if header is not None:
+                    # A partial image frame cannot share the pipe with a new request.
+                    await self._fail_process("codex_app_server_unavailable", owner=owner)
+                raise
+            except Exception:
+                await self._fail_process("codex_app_server_unavailable", owner=owner)
+                raise CodexTransportError("codex_app_server_unavailable") from None
 
     async def _reader_loop(self, owner: Any) -> None:
         category = "codex_app_server_unavailable"

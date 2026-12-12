@@ -1,10 +1,11 @@
 """Bounded, canonical image inputs for the production Codex Web runtime.
 
-Only relay-created local uploads are read. No URL is fetched and no credential is
-passed to Codex. LocalImage keeps the JSONL request below the transport limit.
+Only relay-created local uploads are read. Live turns use LocalImage. A retained
+question uses Responses API image content to restore history without a turn.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -61,7 +62,7 @@ def _mime(data: bytes) -> str:
     raise CodexCanaryIngressError("codex_image_format_unsupported")
 
 
-def _read_image(attachment: object, upload_dir: Path) -> ImageInput:
+def _read_image(attachment: object, upload_dir: Path) -> tuple[ImageInput, bytes]:
     if not isinstance(attachment, dict) or attachment.get("kind") != "image":
         raise CodexCanaryIngressError("codex_image_format_unsupported")
     raw = attachment.get("url")
@@ -93,13 +94,31 @@ def _read_image(attachment: object, upload_dir: Path) -> ImageInput:
     mime = _mime(data)
     if attachment.get("mime") != mime or attachment.get("size") != len(data):
         raise CodexCanaryIngressError("codex_image_metadata_invalid")
-    return ImageInput(path, hashlib.sha256(data).hexdigest(), mime, len(data))
+    return ImageInput(path, hashlib.sha256(data).hexdigest(), mime, len(data)), data
+
+
+def _image_uploads(attachments, upload_dir: Path):
+    if not isinstance(attachments, list) or len(attachments) > MAX_IMAGES:
+        raise CodexCanaryIngressError("codex_image_count_invalid")
+    for attachment in attachments:
+        yield _read_image(attachment, upload_dir)
+
+
+def validate_image_uploads(attachments, upload_dir: Path) -> None:
+    for _ in _image_uploads(attachments, upload_dir):
+        pass
+
+
+def load_history_images(attachments, upload_dir: Path) -> list[dict]:
+    return [{"type": "input_image", "detail": "auto",
+             "image_url": f"data:{image.mime};base64,{base64.b64encode(data).decode('ascii')}"}
+            for image, data in _image_uploads(attachments, upload_dir)]
 
 
 def load_image_web_message(
     relay_db: str | Path, *, canonical_message_id: int, api_session: str,
     upload_dir: Path, expected_text: str | None = None, expected_digest: str | None = None,
-    include_context: bool = False,
+    include_context: bool = False, allow_recording: bool = False,
 ) -> str | ImageMessageInput:
     text, meta = read_web_message(relay_db, canonical_message_id=canonical_message_id, api_session=api_session)
     if not isinstance(text, str) or len(text) > 1_048_576:
@@ -107,10 +126,18 @@ def load_image_web_message(
     if expected_text is not None and text != expected_text:
         raise CodexCanaryIngressError("codex_canary_input_contract_changed")
     attachments = meta.get("attachments") or []
-    if not isinstance(attachments, list) or len(attachments) > MAX_IMAGES:
-        raise CodexCanaryIngressError("codex_image_count_invalid")
     if not text and not attachments:
         raise CodexCanaryIngressError("codex_canary_text_invalid")
+    if allow_recording and meta.get("codex_recording") is True:
+        from .web_codex_voice import recording_digest
+        from .web_session_fork import ForkError
+        try:
+            if (meta.get("provider") != "codex" or meta.get("transcribed") is not True or not text.strip()
+                    or recording_digest(attachments, upload_dir) != meta.get("recording_sha256")):
+                raise CodexCanaryIngressError("codex_recording_invalid")
+        except ForkError:
+            raise CodexCanaryIngressError("codex_recording_unavailable") from None
+        attachments = []  # The recording stays in relay history; Codex receives the confirmed transcript.
     if include_context:
         from .web_session_context import prompt, ContextError
         try:
@@ -119,7 +146,7 @@ def load_image_web_message(
             raise CodexCanaryIngressError("codex_canary_input_contract_changed") from None
         if background:
             text = background + "\n\n【当前用户消息】\n" + text
-    value = ImageMessageInput(text, tuple(_read_image(item, upload_dir) for item in attachments)) if attachments else text
+    value = ImageMessageInput(text, tuple(image for image, _ in _image_uploads(attachments, upload_dir))) if attachments else text
     digest = value.digest() if isinstance(value, ImageMessageInput) else hashlib.sha256(text.encode()).hexdigest()
     if expected_digest is not None and digest != expected_digest:
         raise CodexCanaryIngressError("codex_canary_input_contract_changed")

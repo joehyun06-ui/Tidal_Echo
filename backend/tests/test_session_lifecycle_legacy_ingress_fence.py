@@ -107,8 +107,8 @@ def native_fixture(module, stack, folder):
     async def qualify(model, effort):
         return ModelSelection(model, effort or 'low')
 
-    async def model(legacy, sid, mid, messages, sink, route):
-        route({'model': 'synthetic-api'})
+    async def model(legacy, sid, mid, messages, sink, route, *, on_plain_route=None):
+        (on_plain_route or route)({'model': 'synthetic-api'})
         return {'outcome': 'success', 'model': 'synthetic-api', 'text': 'fixture reply'}
 
     stack.enter_context(patch.object(runtime.controller, 'pin_session', side_effect=pin))
@@ -273,7 +273,7 @@ class IngressFenceHttpTests(unittest.TestCase):
         self.denied(self.call('POST', '/provider/model', {'model': 'new'}))
         self.assertEqual(self.mark_count('loop-mutation'), 0)
         self.assertEqual(self.mark_count('db'), 0)
-        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'selections': []})
+        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'removed_answer_choices': [], 'selections': []})
         self.assertEqual(self.mark_count('read-only-open'), 1)
         self.unchanged(before)
         self.success(self.call('PATCH', f'/sessions/{ROOT}', {'title': 'ordinary internal'}, direct=True))
@@ -285,7 +285,7 @@ class IngressFenceHttpTests(unittest.TestCase):
             self.denied(self.call(method, path, body))
         self.denied(self.call('POST', '/loop_config', {'history_n': 5}))
         self.assertEqual(self.mark_count('loop-mutation'), len(MUTATIONS) + 1)
-        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'selections': []})
+        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'removed_answer_choices': [], 'selections': []})
         self.assertEqual(self.mark_count('read-only-open'), 1)
         self.unchanged(before)
 
@@ -437,7 +437,7 @@ class IngressFenceHttpTests(unittest.TestCase):
     def test_fenced_get_missing_tables_and_legacy_get_repairs_when_disabled(self):
         inner, outer = self.pair()
         before = self.disk()
-        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'selections': []})
+        self.assertEqual(self.success(self.call('GET', LIST_PATH)), {'ok': True, 'versions': [], 'removed_answer_choices': [], 'selections': []})
         self.unchanged(before)
         self.assertEqual(self.sql("SELECT name FROM sqlite_schema WHERE name LIKE 'web%version%'"), [])
         self.stop(inner)

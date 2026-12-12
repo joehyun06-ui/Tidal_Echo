@@ -16,6 +16,7 @@ PLAN = 'GUITING_LEDGER_PLAN'
 ACTIVATION = 'GUITING_LEDGER_ACTIVATION_ID'
 CONTINUATION_KEY = 'GUITING_LEDGER_CONTINUATION_KEY'
 FINGERPRINT_KEY = 'GUITING_LEDGER_FINGERPRINT_KEY'
+SNAPSHOT_CONTROL_DIR = 'GUITING_LEDGER_SNAPSHOT_CONTROL_DIR'
 
 
 def selected_mode(environ):
@@ -70,6 +71,13 @@ def load_loop(environ, *, persistent_root, relay_db, native_db):
         options = {'ledger_path': ledger, 'relay_db': relay_db, 'native_db': native_db,
                    'continuation_key': secret(environ, CONTINUATION_KEY, persistent_root=root)}
         if mode == 'capture':
+            control_dir = environ.get(SNAPSHOT_CONTROL_DIR)
+            if control_dir is not None:
+                from .usage_ledger_snapshot_hook import SnapshotHook
+                control_dir = absolute(control_dir)
+                if control_dir == root or root in control_dir.parents or control_dir in root.parents:
+                    raise ValueError()
+                options['snapshot_hook'] = SnapshotHook(control_dir)
             if plan['api'] is not None:
                 options['api_profiles'] = [RouteProfile(**{**p, 'cache': CachePolicy(**p.get('cache', {}))})
                                            for p in plan['api']['profiles']]

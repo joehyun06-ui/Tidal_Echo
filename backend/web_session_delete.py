@@ -17,6 +17,7 @@ its own derived text even when the source chat message has been purged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -112,6 +113,62 @@ def _attachment_names(meta_raw: object) -> set[str]:
         if _SAFE_UPLOAD_NAME.fullmatch(name):
             names.add(name)
     return names
+
+
+def _branch_upload_table(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS web_branch_uploads (
+        target TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(target, name))""")
+
+
+def retain_branch_uploads(conn, target, attachments):
+    """A verified independent draft owns its uploads even before its first send."""
+    _branch_upload_table(conn)
+    names = _attachment_names(json.dumps({"attachments": attachments}))
+    conn.executemany("INSERT OR IGNORE INTO web_branch_uploads VALUES (?,?)",
+                     ((target, name) for name in names))
+
+
+def _branch_uploads(conn, session_id, rows, live_targets):
+    """Release deleted targets and repair pre-upgrade attachment draft receipts."""
+    candidates = set()
+    for row in rows:
+        candidates.update(_attachment_names(row["meta"]))
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_codex_forks'").fetchone():
+        return candidates, set()
+    _branch_upload_table(conn)
+    # Older receipts store a fingerprint, not a source ID or a file name.
+    # Match the entire original manifest, never a transcript or a URL alone.
+    legacy = {}
+    for target, fingerprint in conn.execute("""SELECT target, fingerprint FROM web_codex_forks
+            WHERE phase='copied' AND target NOT IN (SELECT target FROM web_branch_uploads)"""):
+        if target in live_targets and target != session_id:
+            legacy.setdefault(fingerprint, []).append(target)
+    if legacy:
+        from .web_codex_fork import branch_fingerprint
+        for row in rows:
+            if not _attachment_names(row["meta"]):
+                continue
+            attachments = json.loads(row["meta"])["attachments"]
+            text = conn.execute("SELECT text FROM messages WHERE id=?", (row["id"],)).fetchone()[0]
+            if isinstance(text, str):
+                key = branch_fingerprint(session_id, row["id"], {
+                    "text_sha256": hashlib.sha256(text.encode()).hexdigest(), "attachments": attachments})
+                for target in legacy.get(key, ()):
+                    retain_branch_uploads(conn, target, attachments)
+    released = {r[0] for r in conn.execute(
+        "SELECT name FROM web_branch_uploads WHERE target=?", (session_id,))}
+    conn.execute("DELETE FROM web_branch_uploads WHERE target=?", (session_id,))
+    # If the first new question has been sent, its message owns the files.
+    # Only prune references for uploads already in this deletion scope.
+    candidates.update(released)
+    if candidates:
+        sent = {r[0] for r in conn.execute("""SELECT DISTINCT json_extract(meta,'$.api_session')
+            FROM messages WHERE direction='in' AND kind IN ('user','voice') AND json_valid(meta)
+            AND json_extract(meta,'$.branch_origin') IS NULL""")}
+        stale = [(target, name) for target, name in conn.execute("SELECT target,name FROM web_branch_uploads")
+                 if target in sent and name in candidates]
+        conn.executemany("DELETE FROM web_branch_uploads WHERE target=? AND name=?", stale)
+    return candidates, {r[0] for r in conn.execute("SELECT name FROM web_branch_uploads")}
 
 
 def _target_messages(conn: sqlite3.Connection, session_id: str) -> list[sqlite3.Row]:
@@ -253,6 +310,7 @@ def purge_messages(
     *,
     session_id: str,
     upload_dir: str | os.PathLike[str] | None = None,
+    live_targets: frozenset[str] = frozenset(),
 ) -> dict[str, int | bool]:
     """Erase one session's chat content without violating foreign-key integrity."""
     conn = _connect_relay(relay_db)
@@ -266,15 +324,13 @@ def purge_messages(
         delete_context(conn, session_id)
         rows = _target_messages(conn, session_id)
         ids = [int(row["id"]) for row in rows]
-        candidates: set[str] = set()
-        for row in rows:
-            candidates.update(_attachment_names(row["meta"]))
+        candidates, draft_uploads = _branch_uploads(conn, session_id, rows, live_targets)
         referenced = _referenced_message_ids(conn, ids)
         physically_deleted = [message_id for message_id in ids if message_id not in referenced]
         redacted = [message_id for message_id in ids if message_id in referenced]
         _delete_ids(conn, physically_deleted)
         _redact_ids(conn, redacted)
-        remaining_attachments = _remaining_attachment_names(conn)
+        remaining_attachments = _remaining_attachment_names(conn) | draft_uploads
         conn.execute("COMMIT")
     except web_session_provider_authority.WebSessionProviderAuthorityError:
         try:
@@ -526,6 +582,7 @@ def _delete_conversation(
         relay_db,
         session_id=session_id,
         upload_dir=upload_dir,
+        live_targets=frozenset(r["id"] for r in authority.session_rows() if r["provider"] == "codex"),
     )
 
     rows = [row for row in authority.session_rows() if row["id"] != session_id]

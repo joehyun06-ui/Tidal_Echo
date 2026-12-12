@@ -24,6 +24,7 @@ def complete_codex_web_generation(
     usage: dict[str, int] | None = None,
     finish_reason: str = "completed",
     timeout_seconds: float = 30.0,
+    turn_timing: dict | None = None,
 ) -> dict:
     try:
         ceiling.require_native_automatic_completion()
