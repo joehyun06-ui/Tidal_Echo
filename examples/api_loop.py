@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hmac
+import functools
 import json
 import os
 import re
@@ -38,6 +39,7 @@ from fastapi.responses import JSONResponse
 
 from backend import (
     channel_store,
+    loop_config_mutations,
     memory_evidence_readonly,
     memory_session_write_guard,
     codex_app_server_control,
@@ -150,6 +152,9 @@ def mask_key(key: str) -> str:
 
 
 def load_config() -> dict[str, Any]:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        return binding['load_config']()
     try:
         data = json.loads(LOOP_CONFIG.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -170,6 +175,9 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        binding['guard_write']('save_config', None)
     deployment_config.validate_loop_config_payload(cfg, render_mvp=RENDER_TELEGRAM_MVP)
     deployment_config.atomic_write_text(
         LOOP_CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
@@ -205,6 +213,9 @@ def kelivo_primary_route(provider_model: str) -> dict[str, str] | None:
 
 
 def history_n() -> int:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        return binding['history_n']()
     try:
         return max(0, min(int(load_config().get("history_n", HISTORY_N)), 200))
     except Exception:
@@ -238,7 +249,18 @@ def active_session_id() -> str:
     return rows[-1]["id"] if rows else ""
 
 
-def save_sessions(rows: list[dict[str, Any]], active: str | None = None) -> dict[str, Any]:
+def save_sessions(rows: list[dict[str, Any]], active: str | None = None, *, coordinated=None,
+                  request_id=None, access=None, expected_generation=None, expected_snapshot_sha=None,
+                  recover=False) -> dict[str, Any]:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        binding['guard_write']('save_sessions', coordinated)
+    if coordinated is not None:
+        return coordinated.save_sessions(request_id, rows, active, access=access,
+            expected_generation=expected_generation, expected_snapshot_sha=expected_snapshot_sha, recover=recover)
+    if (request_id is not None or access is not None or expected_generation is not None
+            or expected_snapshot_sha is not None or recover is not False):
+        raise HTTPException(status_code=409, detail='session_coordination_required')
     cfg = load_config()
     cfg["sessions"] = rows
     if active is not None:
@@ -251,7 +273,20 @@ def sessions_public() -> dict[str, Any]:
     return {"active_session": active_session_id(), "sessions": session_rows()}
 
 
-def create_session(title: str = "New chat", since_id: int = 0, activate: bool = True) -> dict[str, Any]:
+def create_session(title: str = "New chat", since_id: int = 0, activate: bool = True, *, coordinated=None,
+                    session_id=None, created_at=None, request_id=None, access=None,
+                    expected_generation=None, expected_snapshot_sha=None, recover=False) -> dict[str, Any]:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        binding['guard_write']('create_session', coordinated)
+    if coordinated is not None:
+        coordinated.assert_config_path(LOOP_CONFIG)
+        return coordinated.create_api_session(title=title,since_id=since_id,activate=activate,
+            session_id=session_id,created_at=created_at,request_id=request_id,access=access,
+            expected_generation=expected_generation,expected_snapshot_sha=expected_snapshot_sha,recover=recover)
+    if (session_id is not None or created_at is not None or request_id is not None or access is not None
+            or expected_generation is not None or expected_snapshot_sha is not None or recover is not False):
+        raise HTTPException(status_code=409,detail='session_coordination_required')
     rows = session_rows()
     sid = "api-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     row = {"id": sid, "title": title or "New chat", "since_id": int(since_id or 0), "created_at": now_iso()}
@@ -260,7 +295,12 @@ def create_session(title: str = "New chat", since_id: int = 0, activate: bool = 
     return row
 
 
-def patch_session(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def patch_session(session_id: str, body: dict[str, Any], *, coordinated=None, request_id=None, access=None) -> dict[str, Any]:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        binding['guard_write']('patch_session', coordinated)
+    if coordinated is not None:
+        return coordinated.patch_session(request_id, session_id, body, access=access)
     rows = session_rows()
     found = False
     for item in rows:
@@ -415,56 +455,30 @@ def public_config() -> dict[str, Any]:
     }
 
 
-def update_config(body: dict[str, Any]) -> dict[str, Any]:
+def update_config(body: dict[str, Any], *, coordinated=None, request_id=None, access=None) -> dict[str, Any]:
+    binding = globals().get('_session_lifecycle_config_io')
+    if binding is not None:
+        binding['guard_write']('update_config', coordinated)
+    if coordinated is not None:
+        return coordinated.update_config(request_id, body, access=access)
     try:
         deployment_config.validate_loop_config_update_request(body, render_mvp=RENDER_TELEGRAM_MVP)
     except deployment_config.DeploymentConfigError as exc:
         raise HTTPException(status_code=400, detail=exc.category) from None
-    cfg = load_config()
-    if "history_n" in body:
-        cfg["history_n"] = max(0, min(int(body.get("history_n") or 0), 200))
-    if isinstance(body.get("main_chain"), list):
-        old = main_chain()
-        new_chain = []
-        for pos, item in enumerate(body["main_chain"]):
-            if not isinstance(item, dict):
-                if RENDER_TELEGRAM_MVP:
-                    raise HTTPException(status_code=400, detail="invalid_loop_model_route")
-                continue
-            if RENDER_TELEGRAM_MVP:
-                allowed = {"index", "model", "url", "key"}
-                if not set(item).issubset(allowed):
-                    raise HTTPException(status_code=400, detail="invalid_loop_model_route")
-                if "index" in item and (not isinstance(item["index"], int) or isinstance(item["index"], bool)):
-                    raise HTTPException(status_code=400, detail="invalid_loop_model_route")
-                if any(name in item and not isinstance(item[name], str) for name in ("model", "url", "key")):
-                    raise HTTPException(status_code=400, detail="invalid_loop_model_route")
-            old_idx = int(item.get("index", pos) or 0)
-            prev = old[old_idx] if 0 <= old_idx < len(old) else {}
-            entry = {
-                "model": str(item.get("model") or prev.get("model") or "").strip(),
-                "url": str(item.get("url") or prev.get("url") or "").strip().rstrip("/"),
-                "key": str(item.get("key") or prev.get("key") or ""),
-            }
-            if not (entry["model"] and entry["url"] and entry["key"]):
-                raise HTTPException(status_code=400, detail=f"row {pos + 1}: model/url/key required")
-            new_chain.append(entry)
-        if new_chain:
-            cfg["main_chain"] = new_chain
-        elif RENDER_TELEGRAM_MVP:
-            raise HTTPException(status_code=400, detail="invalid_loop_model_route")
-    elif RENDER_TELEGRAM_MVP and "main_chain" in body:
-        raise HTTPException(status_code=400, detail="invalid_loop_config_structure")
-    if RENDER_TELEGRAM_MVP:
-        try:
-            deployment_config.validate_loop_config_payload(cfg, render_mvp=True)
-        except deployment_config.DeploymentConfigError as exc:
-            raise HTTPException(status_code=400, detail=exc.category) from None
+    try:
+        cfg = loop_config_mutations.updated_config(
+            load_config(), body, render_mvp=RENDER_TELEGRAM_MVP, fallback_routes=env_routes(),
+        )
+    except loop_config_mutations.LoopConfigMutationError as exc:
+        raise HTTPException(status_code=400, detail=exc.category) from None
     save_config(cfg)
     return public_config()
 
 
 async def relay_out(payload: dict[str, Any]) -> tuple[bool, Any, bool]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     if not RELAY_SECRET:
         return False, {"error": "relay_secret_missing"}, False
     try:
@@ -677,8 +691,22 @@ def _responses_event_error_metadata(event: dict[str, Any]) -> tuple[str | None, 
     )
 
 
+def _lifecycle_runtime_guarded(fn):
+    @functools.wraps(fn)
+    async def guarded(*args, **kwargs):
+        guard = globals().get('_session_lifecycle_runtime_interlock')
+        if guard is not None:
+            guard()
+        return await fn(*args, **kwargs)
+    return guarded
+
+
+@_lifecycle_runtime_guarded
 @usage_ledger_capture.observe_api(protocol='responses')
 async def stream_responses(route: dict[str, str], messages: list[dict[str, str]], sink) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=True), responses=True)
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
@@ -752,6 +780,7 @@ async def stream_responses(route: dict[str, str], messages: list[dict[str, str]]
     return {"text": "".join(text_parts).strip(), "usage": usage}
 
 
+@_lifecycle_runtime_guarded
 @usage_ledger_capture.observe_api(protocol='responses')
 async def complete_responses(
     route: dict[str, str],
@@ -760,6 +789,9 @@ async def complete_responses(
     max_tokens: int | None = None,
     rewrite: bool = False,
 ) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     body = usage_ledger_capture.prepare_body(_responses_body(route, messages, stream=False, max_tokens=max_tokens), responses=True)
     try:
         async with _provider_client(timeout=LOOP_MODEL_TOTAL_TIMEOUT_SECONDS, trust_env=False) as client:
@@ -832,8 +864,12 @@ async def complete_responses(
     return {"text": text, "usage": data.get("usage") or {}}
 
 
+@_lifecycle_runtime_guarded
 @usage_ledger_capture.observe_api(protocol='chat')
 async def stream_chat(route: dict[str, str], messages: list[dict[str, str]], sink) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     body = usage_ledger_capture.prepare_body(_chat_completion_body(route, messages, stream=True))
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
@@ -884,10 +920,14 @@ async def stream_chat(route: dict[str, str], messages: list[dict[str, str]], sin
     return {"text": "".join(text_parts).strip(), "usage": usage}
 
 
+@_lifecycle_runtime_guarded
 @usage_ledger_capture.observe_api(protocol='chat')
 async def complete_chat(route: dict[str, str], messages: list[dict[str, str]], *,
                         temperature: float | None = None, max_tokens: int | None = None,
                         rewrite: bool = False) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     body = _chat_completion_body(
         route,
         messages,
@@ -959,10 +999,16 @@ async def complete_chat(route: dict[str, str], messages: list[dict[str, str]], *
 
 
 def _provider_client(**kwargs):
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     return httpx.AsyncClient(**kwargs)
 
 
 async def _stream_provider(route: dict[str, str], messages: list[dict[str, str]], sink) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     if _uses_responses_api(route):
         return await stream_responses(route, messages, sink)
     return await stream_chat(route, messages, sink)
@@ -976,6 +1022,9 @@ async def _complete_provider(
     max_tokens: int | None = None,
     rewrite: bool = False,
 ) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     options = {}
     if max_tokens is not None:
         options["max_tokens"] = max_tokens
@@ -992,6 +1041,9 @@ async def run_model(messages: list[dict[str, str]], *, stream_id: str = "", sess
                     emit_stream: bool = False, allow_fallback: bool = True,
                     temperature: float | None = None, max_tokens: int | None = None,
                     progress_sink=None, on_route=None, rewrite: bool = False, selected_route=None) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     tried: list[str] = []
 
     async def execute() -> dict[str, Any]:
@@ -1049,6 +1101,9 @@ async def run_kelivo_provider_contract(
     provider_model: str, messages: list[dict[str, str]], *, temperature: float, max_tokens: int,
 ) -> dict[str, Any]:
     """Execute exactly the authenticated frozen Kelivo contract without fallback/default resolution."""
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     try:
         allowed = deployment_config.resolve_kelivo_provider_contract_defaults(os.environ, LOOP_CONFIG)
         route = kelivo_primary_route(provider_model)
@@ -1095,6 +1150,9 @@ async def handle_ingest(
     channel_account: str = "",
     channel_conversation: str = "",
 ) -> dict[str, Any]:
+    guard = globals().get('_session_lifecycle_runtime_interlock')
+    if guard is not None:
+        guard()
     stream_id = stream_id or ("api-" + uuid.uuid4().hex[:16])
     messages = build_ingest_messages(text, msg_id=msg_id, session_id=session_id)
     out = await run_model(messages, stream_id=stream_id, session_id=session_id, emit_stream=not dry)
