@@ -118,6 +118,108 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.upload_dir = uploads
         return observed, uploads, start_foundation, turn, resume, selection
 
+    async def test_edit_stale_turn_restores_visible_prefix_and_sends_only_new_text(self):
+        import httpx
+        from fastapi import FastAPI
+        from backend import codex_web_completion, web_session_fork_routes, web_codex_fork
+        from backend.codex_canary_controller import CodexCanaryController
+        from backend.codex_generation_worker import CodexGenerationEventInbox
+        from backend.codex_generation_subscription_reliability import ResubscribingCodexGenerationWorker
+        from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
+
+        observed, uploads, start, turn, resume, selection = await self.native_fixture()
+        foundation, scope = start()
+        original = await foundation.generation.start_thread(api_session='source', attempt_id='original',
+                                                           persona='persona', selection=selection)
+        for value in ('first', 'typo', 'later'):
+            await turn(foundation.generation, original.thread_id, value)
+        with closing(store.connect(self.db)) as jobs:
+            jobs.execute("UPDATE codex_sessions SET thread_id=?,cwd=?,model_provider=? WHERE api_session='source'",
+                         (original.thread_id, str(original.cwd), original.model_provider))
+            jobs.execute("UPDATE codex_generation_jobs SET turn_id='no-longer-present' WHERE canonical_message_id=1")
+        await scope.close()
+        await foundation.close()
+
+        # Simulate an unresolved older app-server fork. The target and edited
+        # user message were never published. Reuse the same idempotency key.
+        body = dict(mode='edit', message_id=3, request_id=str(uuid.uuid4()))
+        edge = versions.prepare(self.authority, 'source', body, relay_db=self.relay)
+        sid = edge['version_id']
+        fingerprint = hashlib.sha256(json.dumps(['source', 3, 'edit']).encode()).hexdigest()
+        with sqlite3.connect(self.relay) as conn:
+            web_codex_fork._tables(conn)
+            conn.execute("INSERT INTO web_codex_forks VALUES (?,?,'dispatching','{}')", (sid, fingerprint))
+        inbox = CodexGenerationEventInbox()
+        foundation, _ = start(inbox.on_event)
+        self.legacy.RELAY_DB = self.relay
+        self.legacy.check_internal_auth = lambda req: None
+        self.legacy.read_internal_json = lambda req: req.json()
+        loop = FastAPI()
+        web_session_fork_routes.install(loop, self.legacy, self.authority, RLock(), runtime=self.runtime)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=loop), base_url='http://loop') as client:
+            for _ in range(2):
+                response = await client.post('/loop/sessions/source/versions', json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()['version'], edge)
+                self.assertEqual(response.json()['created']['id'], sid)
+        self.assertEqual(len(observed), 3)
+        pin = store.get_session(self.db, sid)
+        self.assertNotEqual(pin['thread_id'], original.thread_id)
+        self.assertEqual(store.get_session(self.db, 'source')['thread_id'], original.thread_id)
+        with closing(versions.connect(self.relay)) as conn, conn:
+            copied = versions.messages(conn, sid)
+            self.assertEqual([r['text'] for r in copied], ['first', 'answer1'])
+            self.assertTrue(all(json.loads(r['meta'])['version_copy'] for r in copied))
+            meta = dict(api_session=sid, provider='codex', channel='web', source='relay',
+                        client_request_id=body['request_id'])
+            mid = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)",
+                               (store.now_iso(), '晚安', json.dumps(meta))).lastrowid
+        self.runtime.relay_db = self.relay
+        controller = CodexCanaryController(store_path=self.db, relay_db=self.relay, protocol=foundation.generation,
+            persona_loader=self.runtime.persona_loader, upload_dir=uploads)
+        controller.admit_if_pinned(canonical_message_id=mid, api_session=sid, ingress_text='晚安', continuity_status='empty')
+
+        def complete(job, text, usage):
+            return codex_web_completion.complete_codex_web_generation(self.relay,
+                api_session=job['api_session'], generation_id=job['generation_id'], reply_to=job['canonical_message_id'],
+                client_message_id=job['client_message_id'], callback_identity=job['callback_identity'], text=text,
+                ts=store.now_iso(), usage=usage)['message']['id']
+
+        worker = ResubscribingCodexGenerationWorker(store_path=self.db, protocol=foundation.generation,
+            activity_gate=foundation.activity_gate, persona_loader=self.runtime.persona_loader, event_inbox=inbox,
+            completion_callback=complete, turn_timeout_seconds=15,
+            canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
+        self.assertTrue(await worker.run_once())
+        self.assertFalse(await worker.run_once())
+        self.assertEqual(len(observed), 4)
+        self.assertEqual(observed[-1][-3:], [('user', [('input_text', 'first')]),
+            ('assistant', [('output_text', 'answer1')]), ('user', [('input_text', '晚安')])])
+        self.assertEqual(observed[-1][:-3], observed[0][:-1])
+        with closing(versions.connect(self.relay)) as conn:
+            self.assertEqual([r['text'] for r in versions.messages(conn, sid)], ['first', 'answer1', '晚安', 'answer4'])
+            self.assertEqual([r['text'] for r in versions.messages(conn, 'source')],
+                             ['first', 'answer1', 'typo', 'answer2', 'later', 'answer3'])
+
+    async def test_text_edit_keeps_stopped_prompt_without_guessing_a_reply(self):
+        observed, _, start, turn, resume, _ = await self.native_fixture()
+        foundation, _ = start()
+        with closing(store.connect(self.db)) as jobs:
+            jobs.execute("UPDATE codex_sessions SET model_provider='fixture'")
+            jobs.execute("UPDATE codex_generation_jobs SET status='failed',assistant_message_id=NULL,turn_id=NULL "
+                         "WHERE canonical_message_id=3")
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute('DELETE FROM messages WHERE id=4')
+        body = dict(mode='edit', message_id=5, request_id=str(uuid.uuid4()))
+        result = await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+        pin = store.get_session(self.db, result['created']['id'])
+        self.assertFalse(observed)
+        await resume(foundation.generation, pin)
+        await turn(foundation.generation, pin['thread_id'], '新内容')
+        self.assertEqual(observed[-1][-4:], [('user', [('input_text', 'first')]),
+            ('assistant', [('output_text', 'answer1')]), ('user', [('input_text', 'typo')]),
+            ('user', [('input_text', '新内容')])])
+
     async def test_rewrite_delete_and_regenerate_preserve_images_through_native_restart(self):
         observed, uploads, start_foundation, turn, resume, selection = await self.native_fixture()
         original_images = [padded_png(bytes([ord('A') + i]), MAX_IMAGE_BYTES) for i in range(MAX_IMAGES)]

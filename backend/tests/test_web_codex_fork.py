@@ -185,6 +185,53 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(audio.name, native)
         self.assertEqual([r['text'] for r in self.rows(saved['created']['id'])], ['first', 'answer1'])
 
+    async def test_text_edit_retries_only_on_explicit_save_without_reusing_partial_thread(self):
+        from unittest.mock import AsyncMock
+        generation = self.runtime.foundation.generation
+        generation.start_thread = AsyncMock(side_effect=[
+            SimpleNamespace(thread_id=tid, cwd=self.root / tid, model_provider='openai')
+            for tid in ('partial', 'complete')])
+        generation.append_text_history = AsyncMock(side_effect=[CodexGenerationError('codex_generation_unavailable'), None])
+        body = {**self.body, 'mode':'edit', 'message_id':3}
+        async def save():
+            return await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                                   runtime=self.runtime, lock=RLock(), edit_version=True)
+
+        with self.assertRaisesRegex(ForkError, 'codex_fork_unavailable'):
+            await save()
+        self.assertEqual(generation.start_thread.await_count, 1)
+        sid = 'codex-fork-' + body['request_id'].replace('-', '')
+        self.assertIsNone(self.authority.row_for_session(sid))
+        self.assertIsNone(store.get_session(self.db, sid))
+        self.assertEqual(self.rows(sid), [])
+        self.assertEqual((await save())['created']['id'], sid)
+        self.assertTrue((await save())['duplicate'])
+        self.assertEqual([call.args[0] for call in generation.append_text_history.await_args_list], ['partial', 'complete'])
+        attempts = [call.kwargs['attempt_id'] for call in generation.start_thread.await_args_list]
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertEqual(store.get_session(self.db, sid)['thread_attempt_id'], attempts[-1])
+        self.assertEqual([r['text'] for r in self.rows(sid)], ['first', 'answer1'])
+
+    async def test_text_edit_does_not_publish_a_changed_prefix_or_replay_it(self):
+        from unittest.mock import AsyncMock
+        generation = self.runtime.foundation.generation
+        generation.start_thread = AsyncMock(return_value=SimpleNamespace(
+            thread_id='new-thread', cwd=self.root / 'new', model_provider='openai'))
+        async def change_source(thread, exchanges):
+            with sqlite3.connect(self.relay) as conn:
+                conn.execute("UPDATE messages SET text='changed' WHERE id=1")
+        generation.append_text_history = change_source
+        body = {**self.body, 'mode':'edit', 'message_id':3}
+        for _ in range(2):
+            with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+                await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+        self.assertEqual(generation.start_thread.await_count, 1)
+        sid = 'codex-fork-' + body['request_id'].replace('-', '')
+        self.assertIsNone(self.authority.row_for_session(sid))
+        self.assertIsNone(store.get_session(self.db, sid))
+        self.assertFalse(self.rows(sid))
+
     async def test_first_turn_edit_is_empty_and_never_copies_the_old_answer(self):
         result=await self.fork(mode='edit',message_id=1)
         self.assertEqual(self.rows(result['created']['id']),[]); self.assertEqual(self.native_calls(),[])

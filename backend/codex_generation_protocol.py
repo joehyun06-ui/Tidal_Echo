@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Mapping
@@ -522,6 +523,30 @@ class CodexGenerationProtocol:
                 or raw.get("modelProvider") != model_provider or raw.get("cwd") != str(cwd)):
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         return ThreadStartResult(fork_id, model, model_provider, reasoning_effort, cwd)
+
+    async def append_text_history(self, thread_id: str, exchanges) -> None:
+        """Restore exact public messages on a fresh thread, without starting turns."""
+        thread_id = _safe_id(thread_id, "codex_generation_thread_invalid")
+        async def inject(items):
+            if await self._request("thread/inject_items", {"threadId": thread_id, "items": items}) != {}:
+                raise CodexGenerationError("codex_generation_thread_contract_mismatch")
+
+        batch, size = [], 0
+        for question, answer in exchanges:
+            pair = [{"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": question}]}]
+            if answer is not None:
+                pair.append({"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": answer}]})
+            # Bound both JSONL bytes and container count. Never truncate an exchange.
+            cost = len(json.dumps(pair, ensure_ascii=False).encode("utf-8"))
+            if batch and (len(batch) >= 120 or size + cost > 512 * 1024):
+                await inject(batch)
+                batch, size = [], 0
+            batch.extend(pair)
+            size += cost
+        if batch:
+            await inject(batch)
 
     async def append_exchange(self, thread_id: str, question: str, answer: str, *, image_content=()) -> None:
         await self._append_history(thread_id, question, answer=answer, image_content=image_content)

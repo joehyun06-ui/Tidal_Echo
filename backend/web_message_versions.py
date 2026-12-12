@@ -30,14 +30,15 @@ def messages(conn, session_id, *, visible_only=False):
                         f"AND kind IN ('user','voice','reply') {visible}ORDER BY id LIMIT 5001", (session_id,)).fetchall()
 
 
-def message_key(conn, session_id, row):
+def message_key(conn, session_id, row, *, fresh=None):
     meta = json.loads(row['meta'])
     if type(meta.get('version_key')) is int:
         return meta['version_key']
     edge = conn.execute("SELECT * FROM web_message_versions WHERE version_id=?", (session_id,)).fetchone()
     if edge:
         # The first new pair is the alternative; later turns have their own IDs.
-        fresh = [r for r in messages(conn, session_id) if not json.loads(r['meta']).get('version_copy')]
+        if fresh is None:
+            fresh = [r for r in messages(conn, session_id) if not json.loads(r['meta']).get('version_copy')]
         first = next((r for r in fresh if r['direction'] == row['direction']), None)
         if first and first['id'] == row['id']:
             if row['direction'] == 'in':
@@ -117,6 +118,9 @@ def finish(authority, target, *, relay_db, select=False):
         if not edge or not authority.row_for_session(target):
             return
         with conn:
+            # A nested edit can copy thousands of turns. Read the parent's
+            # first new message in each direction once for the whole copy.
+            first = None
             for row in messages(conn, target):
                 meta = json.loads(row['meta'])
                 origin = meta.get('branch_origin', {})
@@ -127,7 +131,17 @@ def finish(authority, target, *, relay_db, select=False):
                 if not original:
                     raise ForkError('version_history_unavailable')
                 original_meta = json.loads(original['meta'])
-                meta.update(version_copy=True, version_key=message_key(conn, edge['parent_id'], original))
+                if first is None:
+                    first = []
+                    seen = set()
+                    for previous in messages(conn, edge['parent_id']):
+                        direction = previous['direction']
+                        if direction not in seen and not json.loads(previous['meta']).get('version_copy'):
+                            first.append(previous)
+                            seen.add(direction)
+                            if len(seen) == 2:
+                                break
+                meta.update(version_copy=True, version_key=message_key(conn, edge['parent_id'], original, fresh=first))
                 api = original_meta.get('api')
                 usage = original_meta.get('version_usage') or (api.get('usage') if isinstance(api, dict) else None) or original_meta.get('usage')
                 if isinstance(usage, dict):
