@@ -88,9 +88,11 @@ def snapshot(conn, provider, sid, mid, source, *, details=None):
 
 
 def add_live_facts(conn, provider, sid, generation):
-    """Attach only the visible active turn's facts to its existing status poll."""
+    """A turn stopped before its first word has no answer to carry its facts."""
     mid = generation.get("canonical_message_id")
-    if generation.get("terminal") is not False or not counter(mid):
+    no_reply = (generation.get("terminal") is True and generation.get("assistant_message_id") is None
+                and generation.get("status") in ("interrupted", "failed"))
+    if not counter(mid) or (generation.get("terminal") is not False and not no_reply):
         return
     try:
         row = conn.execute("SELECT meta FROM messages WHERE id=? AND direction='in' AND kind='user'",

@@ -724,7 +724,15 @@ async def broadcast(subs: set, payload: dict) -> None:
 
 
 def _summary_meta(meta: dict) -> dict:
-    return {k: meta[k] for k in ("api_session", "stream_id", "public_summary", "channel") if k in meta}
+    # A skipped legacy row needs only the session for the history cursor.
+    public = {"api_session": meta["api_session"]} if isinstance(meta.get("api_session"), str) else {}
+    if meta.get("public_summary") is True:
+        public["public_summary"] = True
+        if isinstance(meta.get("stream_id"), str):
+            public["stream_id"] = meta["stream_id"]
+        if meta.get("channel") in ("web", "telegram"):
+            public["channel"] = meta["channel"]
+    return public
 
 
 def app_payload(msg: dict) -> dict:
@@ -733,8 +741,9 @@ def app_payload(msg: dict) -> dict:
     if msg["kind"] == "thinking":
         # Preserve the pagination cursor even for legacy, unclassified rows.
         meta = meta if isinstance(meta, dict) else {}
-        if meta.get("public_summary") is not True:
+        if msg["direction"] != "out" or meta.get("public_summary") is not True or not isinstance(text, str):
             text = ""
+            meta = {"api_session": meta.get("api_session")}
         meta = _summary_meta(meta)
     return {
         "id": msg["id"], "ts": msg["ts"],
@@ -912,7 +921,8 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     key = (stream_id, base_kind, str(meta.get("api_session") or "") if base_kind == "thinking" else "")
     prune_stream_drafts()
     if base_kind == "thinking":
-        if meta.get("public_summary") is not True:
+        if (meta.get("public_summary") is not True or not isinstance(body.get("text", ""), str)
+                or not isinstance(body.get("api_session", ""), str) or not isinstance(body.get("stream_id"), str)):
             stream_drafts.pop(key, None)
             return {"ok": True, "stream_id": stream_id, "saved": False}
         meta = _summary_meta(meta)
@@ -956,7 +966,8 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
         if final_meta.get("channel") == "telegram":
             raise HTTPException(status_code=409, detail="telegram correlation rejected")
         msg = save_message("out", base_kind, text, final_meta)
-    await broadcast(app_subs, {"type": "typing", "active": False})
+    if base_kind == "reply":
+        await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
     if base_kind == "reply" and not app_subs:
         try:
@@ -2621,7 +2632,8 @@ async def channel_out(request: Request):
     if kind in ("thinking_delta", "reply_delta"):
         return await handle_stream_delta(kind, body)
     if kind == "thinking":
-        if body.get("public_summary") is not True:
+        if (body.get("public_summary") is not True or not isinstance(body.get("text"), str)
+                or not isinstance(body.get("api_session", ""), str)):
             return {"ok": True, "saved": False}
         body = {**_summary_meta(body), "text": body.get("text", "")}
     if kind == "react":
@@ -2651,8 +2663,9 @@ async def channel_out(request: Request):
         if meta.get("channel") == "telegram":
             raise HTTPException(status_code=409, detail="telegram correlation rejected")
         msg = save_message("out", kind, text, meta)
-    # the AI replied — clear the typing state
-    await broadcast(app_subs, {"type": "typing", "active": False})
+    # A completed summary can precede the actual answer by several seconds.
+    if kind != "thinking":
+        await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
     # Unread push: only when no PWA tab is holding the stream (app_subs empty);
     # only push real replies, not 'thinking' chatter.
