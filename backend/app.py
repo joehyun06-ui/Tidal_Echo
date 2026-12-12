@@ -712,7 +712,7 @@ def notification_from_message(msg: dict) -> dict:
 
 plugin_subs: set[asyncio.Queue] = set()  # AI side    (GET /channel/in)
 app_subs: set[asyncio.Queue] = set()     # human side (GET /app/stream)
-stream_drafts: dict[tuple[str, str], dict] = {}
+stream_drafts: dict[tuple[str, str, str], dict] = {}
 
 
 async def broadcast(subs: set, payload: dict) -> None:
@@ -723,12 +723,23 @@ async def broadcast(subs: set, payload: dict) -> None:
             subs.discard(q)  # slow/dead consumer — drop it
 
 
+def _summary_meta(meta: dict) -> dict:
+    return {k: meta[k] for k in ("api_session", "stream_id", "public_summary", "channel") if k in meta}
+
+
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
+    text, meta = msg["text"], msg["meta"]
+    if msg["kind"] == "thinking":
+        # Preserve the pagination cursor even for legacy, unclassified rows.
+        meta = meta if isinstance(meta, dict) else {}
+        if meta.get("public_summary") is not True:
+            text = ""
+        meta = _summary_meta(meta)
     return {
         "id": msg["id"], "ts": msg["ts"],
         "from": "human" if msg["direction"] == "in" else "ai",
-        "kind": msg["kind"], "text": msg["text"], "meta": msg["meta"],
+        "kind": msg["kind"], "text": text, "meta": meta,
     }
 
 
@@ -898,8 +909,13 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     chunk = str(body.get("text") or "")
     meta = {k: v for k, v in body.items() if k not in ("type", "text", "done", "final_text")}
     meta["stream_id"] = stream_id
-    key = (stream_id, base_kind)
+    key = (stream_id, base_kind, str(meta.get("api_session") or "") if base_kind == "thinking" else "")
     prune_stream_drafts()
+    if base_kind == "thinking":
+        if meta.get("public_summary") is not True:
+            stream_drafts.pop(key, None)
+            return {"ok": True, "stream_id": stream_id, "saved": False}
+        meta = _summary_meta(meta)
 
     now_ts = datetime.now(timezone.utc).timestamp()
     draft = stream_drafts.get(key)
@@ -920,6 +936,7 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
             "done": False,
             "ts": draft["ts"],
             "api_session": draft["meta"].get("api_session") or "",
+            **({"public_summary": True} if base_kind == "thinking" else {}),
         })
         return {"ok": True, "stream_id": stream_id, "draft": True}
 
@@ -2603,6 +2620,10 @@ async def channel_out(request: Request):
     kind = body.get("type", "reply")
     if kind in ("thinking_delta", "reply_delta"):
         return await handle_stream_delta(kind, body)
+    if kind == "thinking":
+        if body.get("public_summary") is not True:
+            return {"ok": True, "saved": False}
+        body = {**_summary_meta(body), "text": body.get("text", "")}
     if kind == "react":
         # An emoji reaction attached to an existing message's meta.reactions; no new
         # message is created. An empty emoji clears that reaction.

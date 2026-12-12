@@ -65,6 +65,9 @@ class GenerationControls:
                 and (job["status"] == "queued" or (job["status"] == "in_progress" and bool(job.get("turn_id")))),
             "updated_at": job["updated_at"],
         }
+        from .web_public_process import timing
+        session = store.get_session(self.path, api_session)
+        generation.update(timing((session or {}).get("model"), job["created_at"], job["updated_at"] if terminal else None))
         return {
             "ok": True, "contract_version": 1, "api_session": api_session,
             "generation": generation,

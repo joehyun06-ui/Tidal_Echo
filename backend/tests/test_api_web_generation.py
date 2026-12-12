@@ -64,9 +64,11 @@ class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
                 "API_LOOP_INTERNAL_TOKEN":"test-internal-loop-token-1234567890","RENDER_TELEGRAM_MVP":"false"}):
             loop = importlib.import_module("examples.api_loop")
             with patch.multiple(loop, RELAY_DB=self.path, TRANSIENT_CONTINUITY_ENABLED=False, history_n=lambda:20):
+                evidence = {}
                 def history():
-                    return [m["content"] for m in input_messages(loop, "a", mid, "follow up")[1:]]
+                    return [m["content"] for m in input_messages(loop, "a", mid, "follow up", evidence=evidence)[1:]]
                 older, pure, caption, current = history()
+                self.assertEqual(evidence, dict(history_messages=3, history_images=3, omitted_groups=1))
                 self.assertIn("超出", older)
                 expected = {"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(image).decode()}}
                 self.assertEqual(pure, [expected])
@@ -112,6 +114,8 @@ class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
         status = self.runtime.status('a')['generation']; self.assertEqual(status['status'],'completed')
         reply = self.runtime.store.notification('a',first['id'])['message']
         self.assertEqual(reply['meta']['api']['usage']['total_tokens'],16)
+        facts = reply['meta']['public_process']
+        self.assertEqual((facts['question_id'], facts['provider'], facts['history_messages']), (first['id'], 'api', 0))
         self.assertGreaterEqual(reply['meta']['generation']['elapsed_ms'],0)
         second = self.accept(text='next')
         await self.runtime.stop('a',status['id'])

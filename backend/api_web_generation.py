@@ -29,7 +29,7 @@ def stamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
 
 
-def _web_history_content(sid, upload_dir):
+def _web_history_content(sid, upload_dir, evidence):
     """Only read images referenced by the selected, non-deleted local history.
 
     Reserve a separate four-image budget for history. Never split one question's
@@ -55,26 +55,38 @@ def _web_history_content(sid, upload_dir):
             return text
         if len(attachments) > remaining:
             remaining = 0
+            evidence["omitted_groups"] += 1
             return (text + "\n[此条历史消息的图片超出上下文图片上限，未附上]").lstrip()
         remaining -= len(attachments)
         try:
             images = load_history_images(attachments, upload_dir)
         except CodexCanaryIngressError:
+            evidence["omitted_groups"] += 1
             return (text + "\n[此条历史消息的图片无法读取，未附上]").lstrip()
         parts = [{"type": "text", "text": text}] if text else []
         return parts + [{"type": "image_url", "image_url": {"url": img["image_url"]}} for img in images]
 
-    return render
+    def counted(row, text):
+        content = render(row, text)
+        if content:
+            evidence["history_messages"] += 1
+            if isinstance(content, list):
+                evidence["history_images"] += sum(part["type"] == "image_url" for part in content)
+        return content
+
+    return counted
 
 
-def input_messages(legacy, sid, mid, text):
+def input_messages(legacy, sid, mid, text, *, evidence=None):
     """Build the Web request using the same scoped context window as text."""
     from .codex_generation_images import load_image_web_message, ImageMessageInput, MAX_IMAGE_BYTES
     upload_dir = Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads')
     value = load_image_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid,
         upload_dir=upload_dir, expected_text=text)
+    evidence = evidence if evidence is not None else {}
+    evidence.update(history_messages=0, history_images=0, omitted_groups=0)
     messages = legacy.build_ingest_messages(text, msg_id=mid, session_id=sid,
-        history_content=_web_history_content(sid, upload_dir))
+        history_content=_web_history_content(sid, upload_dir, evidence))
     if isinstance(value, ImageMessageInput):
         parts = [{'type':'text','text':text}] if text else []
         for image in value.images:
@@ -226,7 +238,7 @@ class Store:
                 return True
             return False
 
-    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False):
+    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None):
         if status not in TERMINAL or not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiGenerationError("generation_response_invalid", 502)
         with self.db() as conn:
@@ -245,6 +257,12 @@ class Store:
                         "api": api or {"model": row["model"], "usage": {}},
                         "generation": {"started_at": stamp(row["started_at"]), "ended_at": stamp(now),
                                        "elapsed_ms": round(max(0, now - (row["started_at"] or now)) * 1000)}}
+                from .web_public_process import snapshot
+                facts = snapshot(conn, "api", sid, mid, json.loads(source["meta"]), details=evidence)
+                if facts:
+                    meta["public_process"] = facts
+                    if unknown:
+                        facts["upstream_unknown"] = True
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
 
@@ -408,7 +426,8 @@ class ApiWebRuntime:
             if not job or job["status"] != "running" or self.closing:
                 self.store.finish(sid, mid, status="interrupted" if not self.closing else "failed", error="api_process_restarted" if self.closing else None)
                 return
-            messages = input_messages(self.legacy, sid, mid, text)
+            evidence = {}
+            messages = input_messages(self.legacy, sid, mid, text, evidence=evidence)
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope
             while True:
@@ -432,6 +451,7 @@ class ApiWebRuntime:
                             correction.pending = False
                             continue
                     self.store.finish(sid, mid, status="failed" if self.closing else "interrupted", text=partial,
+                                      evidence={**evidence, "corrections": len(correction.directions)},
                                       error="api_process_restarted" if self.closing else None, unknown=True)
                 else:
                     success = out.get("outcome") == "success"
@@ -440,6 +460,7 @@ class ApiWebRuntime:
                            "usage_complete": not correction.directions and out.get("usage_complete", True)}
                     self.store.finish(sid, mid, status="completed" if success else "failed",
                         text=(out.get("text") or '') if success else partial, api=api,
+                        evidence={**evidence, "corrections": len(correction.directions)},
                         error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
                         unknown=out.get("outcome") == "dispatch_uncertain")
                 break

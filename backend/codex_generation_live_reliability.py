@@ -117,7 +117,7 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
     ) -> None:
         try:
             assistant_message_id = await _maybe_await(
-                self.completion_callback(job, answer, usage)
+                self.completion_callback({**job, "model": session.get("model")}, answer, usage)
             )
         except Exception:
             # ``callback_pending`` remains recoverable and idempotent.
