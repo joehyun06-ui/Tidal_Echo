@@ -195,7 +195,11 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             return await generate(self.runtime, sid, "trace-" + str(mid), instruction,
                                   material, owned_session=session)
 
-        hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer)
+        async def score(instruction, material, limit):
+            return await generate(self.runtime, sid, "mood-" + str(mid), instruction,
+                                  material, owned_session=session)
+
+        hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, scorer=score)
         if hint:
             body = text.text if isinstance(text, ImageMessageInput) else text
             augmented = hint + "\n\n【当前用户消息】\n" + body

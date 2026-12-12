@@ -135,11 +135,15 @@ def public_piece(result, limit):
     return prose, mode
 
 
-async def prepare(path, sid, mid, provider, persona, write):
+async def prepare(path, sid, mid, provider, persona, write, *, scorer=None):
     """The disposable writer can select a bounded style, never mutate state."""
     if os.getenv("GUITING_INNER_TRACE", "1") == "0":
         return ""
     try:
+        from .trace_journal import enabled
+        if enabled():
+            from .trace_engine import prepare as full
+            return await full(path,sid,mid,provider,persona,write,scorer)
         decision = await asyncio.to_thread(plan, path, sid, mid)
         if decision is None:
             return ""

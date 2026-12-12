@@ -301,6 +301,12 @@ def _build_model_messages(
                 + "\n".join(rendered),
             })
 
+    if os.getenv("GUITING_TRACE_ENGINE")=="full" and context.get("role_outlet"):
+        from backend.trace_state import AXES
+        allowed={"独处时的一点感受。"+axis.outlet+"。是否联系和何时联系仍服从已有规则，不催促回复。" for axis in AXES.values()}
+        outlet=context.get("role_outlet")
+        if isinstance(outlet,str) and outlet in allowed:
+            messages.append({"role":"developer","content":outlet})
     activity_lines = _local_activity_lines(context.get("phone_activity"), config.timezone)
     activity_text = (
         "\n".join(f"- {line}" for line in activity_lines)

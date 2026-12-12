@@ -32,11 +32,16 @@ def initialize(conn):
             {when} BEGIN DELETE FROM thoughts WHERE message_id=OLD.id OR prompt_id=OLD.id; END""")
 
 
-def stage(path, sid, mid, provider, prose, *, source_language=None):
+def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None):
     # Cross-process handoff. Only seal() can attach a completed, canonical reply.
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         initialize(conn)
+        if expected_text is not None:
+            if not conn.execute("""SELECT 1 FROM messages m JOIN trace_observations j ON j.mid=m.id
+                    WHERE m.id=? AND j.sid=? AND substr(m.text,1,4000)=? AND j.writing='valid'""",
+                    (mid,sid,expected_text)).fetchone():
+                return
         conn.execute("DELETE FROM thoughts WHERE message_id IS NULL AND created_at < unixepoch()-86400")
         conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language)
             SELECT ?,?,?,id,?,? FROM messages WHERE id=? AND direction='in' AND kind='user'
