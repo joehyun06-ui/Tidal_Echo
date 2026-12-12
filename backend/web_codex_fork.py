@@ -23,7 +23,7 @@ from .web_session_fork import ForkError, validate_resend_images
 
 def _request(body):
     fields = {"request_id", "message_id", "mode"}
-    if not isinstance(body, dict) or set(body) not in (fields, fields | {"image_draft"}):
+    if not isinstance(body, dict) or set(body) not in (fields, fields | {"image_draft"}, fields | {"voice_draft"}):
         raise ForkError("invalid_fork_request", 400)
     try:
         request_id = str(uuid.UUID(body["request_id"]))
@@ -32,11 +32,16 @@ def _request(body):
     if (type(body["message_id"]) is not int or body["message_id"] <= 0
             or body["mode"] not in {"branch", "edit", "regenerate"}):
         raise ForkError("invalid_fork_request", 400)
-    if "image_draft" in body:
-        draft = body["image_draft"]
+    if "image_draft" in body or "voice_draft" in body:
+        draft = body.get("voice_draft", body.get("image_draft"))
         if (body["mode"] != "branch" or not isinstance(draft, dict) or set(draft) != {"text_sha256", "attachments"}
                 or not isinstance(draft["text_sha256"], str) or len(draft["text_sha256"]) != 64
                 or not isinstance(draft["attachments"], list) or not 1 <= len(draft["attachments"]) <= MAX_IMAGES):
+            raise ForkError("invalid_fork_request", 400)
+        audio = "voice_draft" in body
+        if audio and len(draft["attachments"]) != 1:
+            raise ForkError("invalid_fork_request", 400)
+        if audio != any(isinstance(a, dict) and a.get("kind") == "audio" for a in draft["attachments"]):
             raise ForkError("invalid_fork_request", 400)
     return "codex-fork-" + request_id.replace("-", "")
 
@@ -76,7 +81,8 @@ def _pin(store_path, session_id):
     return pin
 
 
-def _branch_draft(question, expected):
+def _branch_draft(question, body):
+    expected = body.get("voice_draft", body.get("image_draft"))
     if question is None or question["direction"] != "in":
         if expected is not None:
             raise ForkError("fork_draft_changed")
@@ -124,7 +130,7 @@ def _prefix(conn, store_path, session_id, body):
         kept = rows
     bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows)
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
-    draft = _branch_draft(selected, body.get("image_draft")) if mode == "branch" else {}
+    draft = _branch_draft(selected, body) if mode == "branch" else {}
     return kept, bindings, voice_metadata, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
 
 
@@ -291,6 +297,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
     identity = [session_id, body["message_id"], body["mode"]]
     if "image_draft" in body:
         identity.append(json.dumps(body["image_draft"], sort_keys=True))
+    if "voice_draft" in body:
+        identity.append(json.dumps(body["voice_draft"], sort_keys=True))
     if rewritten is not None:
         identity.append(rewritten)
     fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -316,7 +324,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         result = {"ok": True, "created": existing, "duplicate": True}
                         if body["mode"] == "branch":
                             question = conn.execute("SELECT direction,text,meta FROM messages WHERE id=? AND direction='in' AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL", (body["message_id"], session_id)).fetchone()
-                            result.update(_branch_draft(question, body.get("image_draft")))
+                            result.update(_branch_draft(question, body))
                         return result
                     if receipt and receipt["phase"] == "dispatching":
                         raise ForkError("codex_fork_result_unknown")
@@ -325,8 +333,16 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         if body["mode"] != "branch" or len(rows) < 2 or rows[-1]["text"] != rewritten["source"]:
                             raise ForkError("rewrite_source_changed")
                     native = json.loads(receipt["native"]) if receipt else None
-            if resend_prompt is not None and (not receipt or draft.get("draft_attachments")):
-                await asyncio.to_thread(validate_resend_images, resend_prompt, getattr(runtime, "upload_dir", None))
+            recording = None
+            if resend_prompt is not None:
+                upload_dir = getattr(runtime, "upload_dir", None)
+                if voice.is_voice(resend_prompt, json.loads(resend_prompt["meta"])):
+                    recording = await asyncio.to_thread(voice.recording_for_resend, resend_prompt,
+                        voice_metadata.get(resend_prompt["id"], {}), upload_dir, body["mode"])
+                    if receipt and native.get("recording") != recording:
+                        raise ForkError("fork_draft_changed")
+                elif not receipt or draft.get("draft_attachments"):
+                    await asyncio.to_thread(validate_resend_images, resend_prompt, upload_dir)
             plan = _native_plan(rows, bindings, target, rewritten)
             voice_texts = await prepare_voice_history(runtime, plan, voice_metadata)
             if not receipt:
@@ -339,6 +355,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("INSERT INTO web_codex_forks VALUES (?,?,?,?)", (target, fingerprint, "dispatching", "{}"))
                 native = {"contract": {key: pin[key] for key in ("model", "model_provider", "reasoning_effort", "persona_hash")}}
+                if recording:
+                    native["recording"] = recording
                 native.update(await _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts,
                                                         rewritten_images=rewritten_images))
                 with sqlite3.connect(relay_db, timeout=20) as conn:

@@ -179,6 +179,7 @@ def _install_capability_route() -> None:
                 codex["message_rewrite"] = codex["create"] and relay_app.brain_target() == "loop"
                 codex["message_image_versions"] = codex["create"] and relay_app.brain_target() == "loop"
                 codex["recorded_questions"] = codex["message_image_versions"]
+                codex["message_voice_versions"] = codex["recorded_questions"]
                 if codex["recorded_questions"]:
                     codex["recording_max_bytes"] = min(relay_app.VOICE_MAX_BYTES, relay_app.MAX_UPLOAD_BYTES)
                 codex["image_branch_draft"] = codex["message_image_versions"]

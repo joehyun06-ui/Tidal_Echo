@@ -21,9 +21,9 @@ from . import codex_generation_store as store
 from . import web_session_context as context
 from .codex_canary_controller import CodexCanaryControllerError
 from .codex_generation_progress import safe_id
-from .web_codex_fork import _pin
+from .web_codex_fork import _pin, _tables
 from .web_session_fork import ForkError
-from .web_codex_voice import recording_digest
+from .web_codex_voice import attachment_hash, recording_digest
 
 
 def _identity(sid, rid):
@@ -47,7 +47,34 @@ def _check_target(authority, runtime, sid):
         raise HTTPException(409, 'voice_session_unavailable')
 
 
-def _receive(legacy, integration, runtime, sid, body, checking):
+def _retained_recording(db, sid, attachment, text, directory):
+    _tables(db)
+    receipt = db.execute("SELECT native FROM web_codex_forks WHERE target=? AND phase='copied'", (sid,)).fetchone()
+    recording = json.loads(receipt['native']).get('recording') if receipt else None
+    if not recording or recording['attachment_hash'] != attachment_hash(attachment):
+        raise ForkError('voice_draft_changed')
+    if 'transcript_hash' in recording and recording['transcript_hash'] != hashlib.sha256(text.encode()).hexdigest():
+        raise ForkError('voice_draft_changed')
+    if recording_digest([attachment], directory) != recording['sha256']:
+        raise ForkError('rewrite_voice_recording_unavailable')
+    return recording['sha256']
+
+
+def _stage_recording(directory, body):
+    stage = body.get('stage')
+    if not isinstance(stage, str) or not re.fullmatch(r'recording-[a-z0-9_]+\.(webm|m4a|ogg|wav)', stage):
+        raise HTTPException(400, 'voice_request_invalid')
+    final = directory / _filename(body['request_id'], body['fingerprint'], Path(stage).suffix[1:])
+    if Path(body['attachment']['url']).name != final.name:
+        raise HTTPException(400, 'voice_request_invalid')
+    try:
+        os.link(directory / stage, final)
+        return final
+    except FileExistsError:
+        return None
+
+
+def _receive(legacy, integration, runtime, sid, body, operation):
     rid, fingerprint = body['request_id'], body['fingerprint']
     _identity(sid, rid)
     _check_target(integration.session_authority, runtime, sid)
@@ -69,39 +96,39 @@ def _receive(legacy, integration, runtime, sid, body, checking):
             if job:
                 return dict(ok=True, id=mid, api_session=sid, generation_id=job['generation_id'], duplicate=True)
         _pin(runtime.config.store_path, sid)
-        if not prior and checking:
+        if not prior and operation == 'check':
             return {'ready': True}
+        created_file = None
         if not prior:
             text = body['text']
             if not isinstance(text, str) or not text.strip() or len(text) > 12000:
                 raise HTTPException(422, 'voice_transcript_required')
+            directory = Path(runtime.upload_dir)
+            reuse = operation == 'reuse'
+            digest = _retained_recording(db, sid, body['attachment'], text, directory) if reuse else body['sha256']
             meta = dict(api_session=sid, channel='web', source='relay', provider='codex', user='human',
-                        voice=True, codex_recording=True, transcribed=True, transcript_source=body['source'],
-                        recording_sha256=body['sha256'], attachments=[body['attachment']], client_request_id=rid,
+                        voice=True, codex_recording=True, transcribed=True, transcript_source='retained' if reuse else body['source'],
+                        recording_sha256=digest, attachments=[body['attachment']], client_request_id=rid,
                         voice_request_id=rid, voice_fingerprint=fingerprint)
             meta[context.META_KEY] = context.snapshot(legacy.RELAY_DB, sid, body.get('timezone'))
-            stage = body.get('stage')
-            if not isinstance(stage, str) or not re.fullmatch(r'recording-[a-z0-9_]+\.(webm|m4a|ogg|wav)', stage):
-                raise HTTPException(400, 'voice_request_invalid')
-            directory = Path(runtime.upload_dir)
-            final = directory / _filename(rid, fingerprint, Path(stage).suffix[1:])
-            if Path(body['attachment']['url']).name != final.name:
-                raise HTTPException(400, 'voice_request_invalid')
-            created_file = False
             try:
-                os.link(directory / stage, final)
-                created_file = True
-            except FileExistsError:
-                pass
-            try:
-                if recording_digest(meta['attachments'], directory) != body['sha256']:
-                    raise HTTPException(409, 'voice_recording_changed')
+                if not reuse:
+                    created_file = _stage_recording(directory, body)
+                    if recording_digest(meta['attachments'], directory) != digest:
+                        raise HTTPException(409, 'voice_recording_changed')
                 with db:
+                    if reuse:
+                        # Check and insert in the same transaction, including across loop restarts.
+                        db.execute("BEGIN IMMEDIATE")
+                        if db.execute("""SELECT 1 FROM messages WHERE direction='in' AND kind IN ('user','voice')
+                                AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.branch_origin') IS NULL
+                                LIMIT 1""", (sid,)).fetchone():
+                            raise ForkError('voice_draft_used')
                     mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)",
                         (store.now_iso(), text, json.dumps(meta, ensure_ascii=False))).lastrowid
             except (HTTPException, ForkError, sqlite3.Error):
                 if created_file:
-                    final.unlink(missing_ok=True)
+                    created_file.unlink(missing_ok=True)
                 raise
         # The canonical message and its generation live in separate databases.
         # A replay after a process exit reuses this same message and deterministic job.
@@ -119,24 +146,25 @@ def _receive(legacy, integration, runtime, sid, body, checking):
                 if not exists:
                     with db:
                         db.execute("DELETE FROM messages WHERE id=?", (mid,))
-                    final.unlink(missing_ok=True)
+                    if created_file:
+                        created_file.unlink(missing_ok=True)
             raise
         return dict(ok=True, id=mid, api_session=sid, generation_id=accepted['generation_id'], duplicate=bool(prior))
 
 
 def install_loop(app, legacy, integration, runtime):
-    def receive(session_id, body, checking):
+    def receive(session_id, body, operation):
         with integration._session_lock:
-            return _receive(legacy, integration, runtime, session_id, body, checking)
+            return _receive(legacy, integration, runtime, session_id, body, operation)
 
     @app.post('/loop/sessions/{session_id}/voice/{operation}')
     async def recorded_question(session_id: str, operation: str, request: Request):
         legacy.check_internal_auth(request)
-        if operation not in ('check','send'):
+        if operation not in ('check','send','reuse'):
             raise HTTPException(404)
         body = await legacy.read_internal_json(request)
         try:
-            return await asyncio.to_thread(receive, session_id, body, operation == 'check')
+            return await asyncio.to_thread(receive, session_id, body, operation)
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, 'voice_request_invalid') from None
         except (ForkError, CodexCanaryControllerError, store.CodexGenerationStoreError) as exc:
@@ -157,6 +185,39 @@ def _format(data, mime):
 
 
 def install_relay(relay):
+    async def publish(result):
+        if result.get('ok') and not result.get('duplicate'):
+            with relay.db() as db:
+                rows = relay.rows_to_messages(db.execute('SELECT * FROM messages WHERE id=?',(result['id'],)).fetchall())
+            if rows:
+                await relay.broadcast(relay.app_subs, relay.app_payload(rows[0]))
+        return result
+
+    @relay.app.post('/app/sessions/{session_id}/voice/reuse')
+    async def reuse_recording(session_id: str, request: Request):
+        relay.check_auth(request)
+        if relay.brain_target() != 'loop':
+            raise HTTPException(409, 'voice_session_unavailable')
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 98304:
+                raise HTTPException(413, 'voice_request_invalid')
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise HTTPException(400, 'voice_request_invalid') from None
+        if (not isinstance(body, dict) or set(body) != {'request_id', 'attachment', 'text', 'timezone'}
+                or not isinstance(body['attachment'], dict) or not isinstance(body['timezone'], str) or len(body['timezone']) > 80
+                or not isinstance(body['text'], str) or not body['text'].strip() or len(body['text']) > 12000):
+            raise HTTPException(400, 'voice_request_invalid')
+        _identity(session_id, body['request_id'])
+        identity = ['reuse', session_id, attachment_hash(body['attachment']), body['text']]
+        body['fingerprint'] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        path = f'/loop/sessions/{quote(session_id, safe="")}/voice/reuse'
+        result = await asyncio.to_thread(relay.loop_json, path, method='POST', body=body)
+        return await publish({**result, 'queued': True})
+
     @relay.app.post('/app/sessions/{session_id}/voice')
     async def recorded_question(session_id: str, request: Request):
         relay.check_auth(request)
@@ -210,11 +271,6 @@ def install_relay(relay):
                 result = await asyncio.to_thread(relay.loop_json, base+'send', method='POST',
                     body={**command, 'text':text, 'source':'user' if supplied else 'local_asr', 'attachment':attachment,
                           'sha256':digest, 'timezone':form.get('timezone'), 'stage':Path(tmp.name).name})
-            if result.get('ok') and not result.get('duplicate'):
-                with relay.db() as db:
-                    rows = relay.rows_to_messages(db.execute('SELECT * FROM messages WHERE id=?',(result['id'],)).fetchall())
-                if rows:
-                    await relay.broadcast(relay.app_subs, relay.app_payload(rows[0]))
-            return result
+            return await publish(result)
         finally:
             await form.close()
