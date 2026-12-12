@@ -78,3 +78,23 @@ class WebSessionForkTests(unittest.TestCase):
         result=self.fork(request_id=str(uuid.uuid4()))
         self.assertEqual(json.loads(self.rows(result['created']['id'])[2][1])['attachments'],[attachment])
         with self.assertRaisesRegex(ForkError,'fork_attachment_resend_unavailable'):self.fork(request_id=str(uuid.uuid4()),mode='regenerate')
+
+    def test_image_version_checks_original_upload_before_publishing(self):
+        directory = Path(self.temp.name)
+        filename = 'att-abcdefghijklmn.png'
+        raw = b'\x89PNG\r\n\x1a\n' + bytes(16)
+        attachments = [{'kind':'image','url':f'/uploads/{filename}','mime':'image/png','size':len(raw)}]
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE messages SET meta=json_set(meta,'$.attachments',json(?)) WHERE id=3",
+                         (json.dumps(attachments),))
+        edit = {**self.body, 'mode':'edit', 'message_id':3}
+        with self.assertRaisesRegex(ForkError, 'fork_history_attachment_unavailable'):
+            fork_conversation(self.authority, 'a', edit, relay_db=self.path, upload_dir=directory)
+        self.assertEqual(len(self.authority.session_rows()), 1)
+        (directory / filename).write_bytes(raw)
+        regenerate = {**self.body, 'mode':'regenerate', 'request_id':str(uuid.uuid4())}
+        for body in (edit, regenerate):
+            result = fork_conversation(self.authority, 'a', body, relay_db=self.path, upload_dir=directory)
+            self.assertEqual([r[0] for r in self.rows(result['created']['id'])], ['before','old answer'])
+        self.assertEqual(len(self.rows('a')), 5)
+        self.assertEqual(json.loads(self.rows('a')[2][1])['attachments'], attachments)

@@ -39,7 +39,7 @@ class CodexWebCompletionTest(unittest.TestCase):
                 ),
             )
 
-    def complete(self, *, text="answer", callback="codex-callback-1"):
+    def complete(self, *, text="answer", callback="codex-callback-1", **fields):
         return codex_web_completion.complete_codex_web_generation(
             self.path,
             callback_identity=callback,
@@ -49,7 +49,7 @@ class CodexWebCompletionTest(unittest.TestCase):
             reply_to=41,
             text=text,
             ts="2026-08-27T12:00:00+00:00",
-            usage={"input_tokens": 4, "output_tokens": 2},
+            usage={"input_tokens": 4, "output_tokens": 2}, **fields,
         )
 
     def test_first_completion_inserts_canonical_reply(self):
@@ -60,6 +60,23 @@ class CodexWebCompletionTest(unittest.TestCase):
         self.assertEqual(msg["meta"]["provider"], "codex")
         self.assertEqual(msg["meta"]["codex_callback_identity"], "codex-callback-1")
         self.assertEqual(msg["meta"]["reply_to"], "41")
+
+    def test_process_is_frozen_on_first_completion(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("CREATE TABLE web_context_observations(session_id,payload)")
+            conn.execute("INSERT INTO web_context_observations VALUES('api-canary',?)",
+                         (json.dumps(dict(canonical_message_id=41, context_tokens=0, context_window=1024)),))
+            conn.execute("CREATE TABLE web_mcp_codex_actions(session_id,message_id,status,created_at)")
+            conn.execute("INSERT INTO web_mcp_codex_actions VALUES('api-canary',41,'completed',1)")
+        result = self.complete(turn_timing=dict(model="fixture", created_at="2026-01-01T01:00:01Z",
+                                                updated_at="2026-01-01T01:00:03Z", raw="secret"))
+        facts = result["message"]["meta"]["public_process"]
+        self.assertEqual(facts, dict(version=1, question_id=41, images=0, provider="codex",
+                                     model="fixture", elapsed_ms=2000, tools=["completed"],
+                                     tools_truncated=False, context_tokens=0, context_window=1024))
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DELETE FROM web_context_observations")
+        self.assertEqual(self.complete()["message"]["meta"]["public_process"], facts)
 
     def test_same_callback_identity_is_idempotent_and_returns_original_message(self):
         first = self.complete()
