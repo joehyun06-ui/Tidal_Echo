@@ -546,7 +546,7 @@ def set_reaction(message_id, who, emoji):
     # Set/clear one party's reaction on an existing message.
     # Returns the message's reactions dict, or None if the target doesn't exist.
     with db() as conn:
-        row = conn.execute("SELECT meta FROM messages WHERE id = ?", (message_id,)).fetchone()
+        row = conn.execute("SELECT meta FROM messages WHERE id = ? AND json_extract(meta,'$.web_deleted') IS NULL", (message_id,)).fetchone()
         if not row:
             return None
         meta = json.loads(row["meta"] or "{}")
@@ -570,7 +570,7 @@ def set_reaction(message_id, who, emoji):
 def history(since: int, limit: int) -> list:
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM messages WHERE id > ? AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id ASC LIMIT ?",
             (since, limit),
         ).fetchall()
     return rows_to_messages(rows)
@@ -591,7 +591,7 @@ def history_for_session(session_id: str, since: int, limit: int) -> list:
         else:
             rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE id > ? AND json_extract(meta, '$.api_session') = ? "
+                "WHERE id > ? AND json_extract(meta, '$.api_session') = ? AND json_extract(meta,'$.web_deleted') IS NULL "
                 "ORDER BY id ASC LIMIT ?",
                 (since, session_id, limit),
             ).fetchall()
@@ -601,7 +601,7 @@ def history_for_session(session_id: str, since: int, limit: int) -> list:
 def inbound_history(since: int, limit: int) -> list:
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM messages WHERE id > ? AND direction = 'in' ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM messages WHERE id > ? AND direction = 'in' AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id ASC LIMIT ?",
             (since, limit),
         ).fetchall()
     return rows_to_messages(rows)
@@ -712,7 +712,7 @@ def notification_from_message(msg: dict) -> dict:
 
 plugin_subs: set[asyncio.Queue] = set()  # AI side    (GET /channel/in)
 app_subs: set[asyncio.Queue] = set()     # human side (GET /app/stream)
-stream_drafts: dict[tuple[str, str], dict] = {}
+stream_drafts: dict[tuple[str, str, str], dict] = {}
 
 
 async def broadcast(subs: set, payload: dict) -> None:
@@ -723,12 +723,32 @@ async def broadcast(subs: set, payload: dict) -> None:
             subs.discard(q)  # slow/dead consumer — drop it
 
 
+def _summary_meta(meta: dict) -> dict:
+    # A skipped legacy row needs only the session for the history cursor.
+    public = {"api_session": meta["api_session"]} if isinstance(meta.get("api_session"), str) else {}
+    if meta.get("public_summary") is True:
+        public["public_summary"] = True
+        if isinstance(meta.get("stream_id"), str):
+            public["stream_id"] = meta["stream_id"]
+        if meta.get("channel") in ("web", "telegram"):
+            public["channel"] = meta["channel"]
+    return public
+
+
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
+    text, meta = msg["text"], msg["meta"]
+    if msg["kind"] == "thinking":
+        # Preserve the pagination cursor even for legacy, unclassified rows.
+        meta = meta if isinstance(meta, dict) else {}
+        if msg["direction"] != "out" or meta.get("public_summary") is not True or not isinstance(text, str):
+            text = ""
+            meta = {"api_session": meta.get("api_session")}
+        meta = _summary_meta(meta)
     return {
         "id": msg["id"], "ts": msg["ts"],
         "from": "human" if msg["direction"] == "in" else "ai",
-        "kind": msg["kind"], "text": msg["text"], "meta": msg["meta"],
+        "kind": msg["kind"], "text": text, "meta": meta,
     }
 
 
@@ -898,8 +918,14 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     chunk = str(body.get("text") or "")
     meta = {k: v for k, v in body.items() if k not in ("type", "text", "done", "final_text")}
     meta["stream_id"] = stream_id
-    key = (stream_id, base_kind)
+    key = (stream_id, base_kind, str(meta.get("api_session") or "") if base_kind == "thinking" else "")
     prune_stream_drafts()
+    if base_kind == "thinking":
+        if (meta.get("public_summary") is not True or not isinstance(body.get("text", ""), str)
+                or not isinstance(body.get("api_session", ""), str) or not isinstance(body.get("stream_id"), str)):
+            stream_drafts.pop(key, None)
+            return {"ok": True, "stream_id": stream_id, "saved": False}
+        meta = _summary_meta(meta)
 
     now_ts = datetime.now(timezone.utc).timestamp()
     draft = stream_drafts.get(key)
@@ -920,6 +946,7 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
             "done": False,
             "ts": draft["ts"],
             "api_session": draft["meta"].get("api_session") or "",
+            **({"public_summary": True} if base_kind == "thinking" else {}),
         })
         return {"ok": True, "stream_id": stream_id, "draft": True}
 
@@ -939,7 +966,8 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
         if final_meta.get("channel") == "telegram":
             raise HTTPException(status_code=409, detail="telegram correlation rejected")
         msg = save_message("out", base_kind, text, final_meta)
-    await broadcast(app_subs, {"type": "typing", "active": False})
+    if base_kind == "reply":
+        await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
     if base_kind == "reply" and not app_subs:
         try:
@@ -2603,6 +2631,11 @@ async def channel_out(request: Request):
     kind = body.get("type", "reply")
     if kind in ("thinking_delta", "reply_delta"):
         return await handle_stream_delta(kind, body)
+    if kind == "thinking":
+        if (body.get("public_summary") is not True or not isinstance(body.get("text"), str)
+                or not isinstance(body.get("api_session", ""), str)):
+            return {"ok": True, "saved": False}
+        body = {**_summary_meta(body), "text": body.get("text", "")}
     if kind == "react":
         # An emoji reaction attached to an existing message's meta.reactions; no new
         # message is created. An empty emoji clears that reaction.
@@ -2630,8 +2663,9 @@ async def channel_out(request: Request):
         if meta.get("channel") == "telegram":
             raise HTTPException(status_code=409, detail="telegram correlation rejected")
         msg = save_message("out", kind, text, meta)
-    # the AI replied — clear the typing state
-    await broadcast(app_subs, {"type": "typing", "active": False})
+    # A completed summary can precede the actual answer by several seconds.
+    if kind != "thinking":
+        await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
     # Unread push: only when no PWA tab is holding the stream (app_subs empty);
     # only push real replies, not 'thinking' chatter.
@@ -2879,7 +2913,7 @@ def latest_message():
     """Newest real conversational message (excludes 'thinking' stream)."""
     with db() as conn:
         row = conn.execute(
-            "SELECT * FROM messages WHERE kind != 'thinking' ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM messages WHERE kind != 'thinking' AND json_extract(meta,'$.web_deleted') IS NULL ORDER BY id DESC LIMIT 1"
         ).fetchone()
     if not row:
         return None
@@ -2928,8 +2962,20 @@ async def app_status(request: Request):
 @app.get("/app/history")
 async def app_history(request: Request, since: int = 0, limit: int = 200, session_id: str = ""):
     check_auth(request)
-    rows = history_for_session(session_id, since, min(limit, 500)) if session_id else history(since, min(limit, 500))
-    return {"messages": [app_payload(m) for m in rows]}
+    if not session_id.strip() or session_id.strip() == "__legacy__":
+        rows = history_for_session(session_id, since, min(limit, 500))
+        return {"messages": [app_payload(m) for m in rows]}
+    from .web_message_deletion import state, VISIBLE
+    sid = session_id.strip()
+    # The history page and deletion revision must describe the same snapshot.
+    with db() as conn:
+        conn.execute("BEGIN")
+        rows = rows_to_messages(conn.execute(
+            f"""SELECT * FROM messages WHERE id>? AND json_extract(meta,'$.api_session')=?
+                AND {VISIBLE} ORDER BY id ASC LIMIT ?""", (since, sid, min(limit, 500))
+        ).fetchall())
+        deletion = state(conn, sid)
+    return {"messages": [app_payload(m) for m in rows], **({"message_deletion": deletion} if deletion else {})}
 
 
 @app.get("/app/stream")

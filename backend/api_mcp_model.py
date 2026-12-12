@@ -223,7 +223,7 @@ async def run(legacy, route, messages, context, sink):
                 'usage': usage, 'usage_complete': False, 'tried': [], 'error': 'api_mcp_incomplete'}
 
 
-async def generate(legacy, sid, mid, messages, sink, on_route):
+async def generate(legacy, sid, mid, messages, sink, on_route, *, on_plain_route=None):
     try:
         context = await asyncio.to_thread(prepare, legacy.RELAY_DB, sid, mid)
     except asyncio.CancelledError:
@@ -232,7 +232,7 @@ async def generate(legacy, sid, mid, messages, sink, on_route):
         return {'outcome': 'explicit_failed', 'error': 'api_mcp_unavailable', 'usage_complete': False}
     if context is None:
         return await legacy.run_model(messages, stream_id=f'api-gen-{mid}', session_id=sid,
-                                      emit_stream=True, progress_sink=sink, on_route=on_route)
+                                      emit_stream=True, progress_sink=sink, on_route=on_plain_route or on_route)
     routes = legacy.main_chain()
     if not routes:
         raise McpError('model_unavailable')

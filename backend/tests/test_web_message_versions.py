@@ -22,6 +22,30 @@ class MessageVersionTests(unittest.TestCase):
         versions.finish(self.authority, edge['version_id'], relay_db=self.path, select=True)
         return edge, result
 
+    def test_retry_empty_api_stop_requires_exact_terminal_job_and_latest_visible_prompt(self):
+        from backend.api_web_generation import Store
+        jobs = Store(self.path)
+        jobs.initialize()
+        with self.assertRaises(ForkError):
+            self.version("a", 5)  # No generation record.
+        mid = jobs.accept("a", "未收到回答", {"api_session":"a"})["id"]
+        with self.assertRaises(ForkError):
+            self.version("a", mid)  # Still queued.
+        jobs.stop("a", mid)
+        edge, _ = self.version("a", mid)
+        self.assertEqual((edge["mode"], edge["point_key"], edge["prompt_key"]), ("regenerate", mid, mid))
+        child = edge["version_id"]
+        self.assertEqual([r[0] for r in self.rows(child)], [r[0] for r in self.rows("a")][:-1])
+        second = jobs.accept(child, "未收到回答", {"api_session":child})["id"]
+        jobs.stop(child, second)
+        repeat, _ = self.version(child, second)
+        self.assertEqual((repeat["point_key"], repeat["prompt_key"]), (mid, mid))
+        later = jobs.accept("a", "next", {"api_session":"a"})["id"]
+        jobs.finish("a", later, status="interrupted", text="partial")
+        for message_id in (mid, later):
+            with self.assertRaises(ForkError):
+                self.version("a", message_id)
+
     def test_reserved_copy_recovers_and_selection_is_durable_and_provider_bound(self):
         body = {**self.body, 'mode':'regenerate'}
         edge = versions.prepare(self.authority, 'a', body, relay_db=self.path)

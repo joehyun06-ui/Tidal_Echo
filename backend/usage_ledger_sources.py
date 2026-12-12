@@ -80,6 +80,7 @@ class MessageCounts:
                            COALESCE(SUM(CASE WHEN json_extract(meta,'$.version_copy')=1 OR
                                json_extract(meta,'$.branch_origin.session_id') IS NOT NULL THEN 1 ELSE 0 END),0)
                     FROM messages WHERE json_valid(meta) AND json_extract(meta,'$.api_session')=?
+                    AND json_extract(meta,'$.web_deleted') IS NULL
                     AND (kind IN ('user','voice') AND direction='in' OR kind='reply' AND direction='out')
                 """, (selected,)).fetchone()
                 # Authority lives outside this database. A concurrent deletion
