@@ -169,6 +169,24 @@ class Mathematics(unittest.TestCase):
         self.assertEqual((p.level, p.action), ('deep', 'weigh'))
         self.assertTrue(set(p.hits) >= {'pride', 'reflection'})
 
+    def test_short_chinese_and_negative_controls_without_scorer(self):
+        for text in ('想你', '想你🥺', '好想你啊', '我想抱你', '不开心', '累', '好累', '好烦', '我心情不好',
+                     '有点孤单', '我怕', '睡不着', '想和你说话', '我回来了', '今天见到一只小猫'):
+            self.assertTrue(run(text)[1][0].call, text)
+        for text in ('我不想你', '没有不开心', '我不累', '我没有失望', '我想你帮我改个名字', '他说好累',
+                     '翻译“好想你啊”', '不想说了', '嗯', '今天几号', '好累是什么意思', '好烦，别追问'):
+            self.assertFalse(run(text)[1][0].call, text)
+        self.assertFalse(run('好想你啊', '好想你啊')[1][-1].call)
+
+    def test_json_envelope_isolated_from_response_permissions(self):
+        plan = run('好累')[1][0]
+        for raw in ('```json\n{"voice":"我想抱抱她。"}\n```', '{"voice":"我想抱抱她。","response_mode":"play"}'):
+            self.assertEqual(engine.validated(dict(outcome='success', text=raw), plan), ('我想抱抱她。', None))
+        for raw in ('分析\n```json\n{"voice":"中文"}\n```', '{"voice":"中文","analysis":"额外内容"}',
+                    '{"voice":"<think>秘密</think>"}', '普通文本'):
+            with self.assertRaises(ValueError):
+                engine.validated(dict(outcome='success', text=raw), plan)
+
     def test_display_only(self):
         p = run('我想吃草莓冰淇淋')[1][-1]
         for text in ('<thinking>秘密', '[[思考：错]]', '根据人设回答', '语' * 81, '# 分析'):
@@ -192,6 +210,57 @@ class Paths(unittest.IsolatedAsyncioTestCase):
             return db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
                 (str(time.time()), 'out' if out else 'in', 'reply' if out else 'user', text,
                  json.dumps(dict({'api_session': sid, 'channel': 'web', 'source': 'relay'}, **(meta or {}))))).lastrowid
+
+    async def test_failed_light_write_does_not_spend_cooldown(self):
+        for i, failure in enumerate((TimeoutError(), ValueError(), piece(''))):
+            sid = str(i)
+            for n, text in enumerate(('我想吃草莓冰淇淋', '我想吃草莓冰淇淋', '我想吃蛋糕')):
+                writer = AsyncMock(side_effect=[failure if n == 0 else piece()])
+                mid = self.add(text, sid)
+                await inner_trace.prepare(self.path, sid, mid, 'api', '', writer)
+                self.assertEqual(writer.await_count, int(n < 2), (failure, n))
+            with thought_store.connect(self.path) as db:
+                self.assertEqual(db.execute('SELECT writing FROM trace_observations WHERE sid=? ORDER BY mid',
+                                            (sid,)).fetchall()[-1][0], 'skip')
+
+    async def test_context_after_edit_uses_only_visible_prefix(self):
+        self.add('原问题', 'old')
+        copy = dict(channel=None, source='web_fork', version_copy=True)
+        self.add('面试结果还没出来', meta=copy)
+        self.add('不属于版本', meta=dict(copy, version_copy=False))
+        self.add('已删除', meta=dict(copy, web_deleted=True))
+        mid = self.add('我过了')
+        events = journal.load(self.path, 'a', mid)
+        self.assertEqual([e.text for e in events], ['面试结果还没出来', '我过了'])
+        self.assertIn('pride', replay(events)[1][-1].hits)
+
+    async def test_scorer_timeout_still_writes_on_both_routes(self):
+        for provider in ('api', 'codex'):
+            mid = self.add('好想你啊', provider)
+            writer = AsyncMock(return_value=piece())
+            await inner_trace.prepare(self.path, provider, mid, provider, '角色', writer,
+                                      scorer=AsyncMock(side_effect=TimeoutError()))
+            writer.assert_awaited_once()
+            with thought_store.connect(self.path) as db:
+                row = db.execute('SELECT sensing,writing FROM trace_observations WHERE mid=?', (mid,)).fetchone()
+                self.assertEqual(tuple(row), ('timeout', 'valid'))
+
+    async def test_single_anchored_supplement_can_earn_only_a_sparse_piece(self):
+        first = '那盏灯灭了，屋子一下就空了'
+        mid = self.add(first)
+        scorer = AsyncMock(return_value=mood(['miss'], {'miss': '屋子一下就空了'}))
+        writer = AsyncMock(return_value=piece('我想把那盏灯多留一会儿。'))
+        await inner_trace.prepare(self.path, 'a', mid, 'api', '', writer, scorer=scorer)
+        writer.assert_awaited_once()
+        self.assertEqual(writer.await_args.args[-1], inner_trace.LIMIT['quiet'])
+        next_mid = self.add('风也停了')
+        await inner_trace.prepare(self.path, 'a', next_mid, 'api', '', writer,
+                                  scorer=AsyncMock(return_value=mood(['miss'], {'miss': '风也停了'})))
+        writer.assert_awaited_once()
+        empty = self.add(first, 'b')
+        await inner_trace.prepare(self.path, 'b', empty, 'api', '', writer,
+                                  scorer=AsyncMock(return_value=mood(['miss'], {'miss':'不存在的片段'})))
+        writer.assert_awaited_once()
 
     async def test_weak_inference_permissions(self):
         for invalid in ({'outcome': 'failed'}, {'outcome': 'success', 'text': 'none'}, {}):

@@ -59,6 +59,7 @@ class Row:
     failed: bool = False
     extra: tuple = ()
     digest: str = ''
+    writing: str | None = None
 
 
 def load(path, sid, mid, *, at=None):
@@ -68,7 +69,9 @@ def load(path, sid, mid, *, at=None):
         rows = db.execute("""SELECT id,ts,direction,kind,substr(text,1,4000) AS text,
             json_extract(meta,'$.reply_to') AS parent, (json_extract(meta,'$.autonomous')=1 AND json_extract(meta,'$.source')='autonomous_wake') AS initiated
             FROM messages WHERE id<=? AND json_extract(meta,'$.api_session')=?
-            AND json_extract(meta,'$.web_deleted') IS NULL AND (json_extract(meta,'$.channel')='web' OR (direction='out' AND json_extract(meta,'$.source')='autonomous_wake' AND json_extract(meta,'$.autonomous')=1))
+            AND json_extract(meta,'$.web_deleted') IS NULL AND (json_extract(meta,'$.channel')='web'
+                OR (json_extract(meta,'$.source')='web_fork' AND json_extract(meta,'$.version_copy')=1)
+                OR (direction='out' AND json_extract(meta,'$.source')='autonomous_wake' AND json_extract(meta,'$.autonomous')=1))
             AND ((direction='in' AND kind IN ('user','voice')) OR
                  (direction='out' AND kind='reply' AND coalesce(json_extract(meta,'$.finish_reason'),'completed')='completed'))
             ORDER BY id DESC LIMIT 256""", (mid, sid)).fetchall()
@@ -77,7 +80,7 @@ def load(path, sid, mid, *, at=None):
         known = {r['id'] for r in rows}
         floor = rows[-1]['id']
         observations = {r['mid']: r for r in db.execute(
-            'SELECT mid,digest,extra FROM trace_observations WHERE sid=? AND mid BETWEEN ? AND ?', (sid, floor, mid))}
+            'SELECT mid,digest,extra,writing FROM trace_observations WHERE sid=? AND mid BETWEEN ? AND ?', (sid, floor, mid))}
         failed = set()
         for table in ('web_mcp_actions', 'web_mcp_codex_actions'):
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
@@ -92,7 +95,8 @@ def load(path, sid, mid, *, at=None):
             kind = 'input' if own else 'initiated' if r['initiated'] and not r['parent'] else 'reply'
             events.append(Row(r['id'], seconds(r['ts']), kind, r['text'] if own else public_history(r['text']),
                               not own and int(r['parent'] or 0) in failed,
-                              tuple(json.loads(item['extra'])) if item else (), item['digest'] if item else ''))
+                              tuple(json.loads(item['extra'])) if item else (), item['digest'] if item else '',
+                              item['writing'] if item else 'unrecorded'))
         for r in db.execute("""SELECT mid,stamp,kind FROM trace_activity WHERE sid=? AND mid>=? AND mid<?
                 AND stamp<=? ORDER BY stamp DESC LIMIT 512""", (sid, floor, mid + int(at is not None), at or events[-1].time)):
             if r['mid'] in known:
@@ -128,8 +132,10 @@ def replay(events, observed=None, thresholds=None):
             supplement = observed if item is events[-1] and observed is not None else (
                 item.extra if item.digest and item.digest == fingerprint(context) else ())
             p = step(state, item.mid, item.text, now, previous, supplement, last_light=distance, thresholds=thresholds, prior_input=prior_input)
-            prior_input = item.text
-            if p.call and p.level == 'quiet':
+            # A missed piece is not a displayed piece. A later user turn may
+            # qualify on its own, without ever retrying the original call.
+            prior_input = '' if item.writing in ('timeout', 'empty', 'invalid') else item.text
+            if p.call and p.level == 'quiet' and item.writing in (None, 'valid'):
                 distance = 0
             plans.append(p)
             scores.append(state.scores())
