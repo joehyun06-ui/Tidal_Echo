@@ -23,7 +23,7 @@ from backend import web_message_versions as versions
 from backend.codex_app_server_shared_transport import CodexSharedAppServerRuntime, CodexSharedTransportConfig
 from backend.codex_generation_images import MAX_IMAGE_BYTES, MAX_IMAGES, load_image_web_message
 from backend.web_session_fork import ForkError
-from backend.codex_generation_protocol import CodexGenerationConfig, ModelSelection
+from backend.codex_generation_protocol import CodexGenerationConfig, CodexGenerationError, ModelSelection
 from backend.codex_shared_provider_foundation import SharedCodexProviderFoundation
 from backend.tests import test_web_codex_fork as fixture
 from backend.web_codex_fork import fork_codex_conversation
@@ -42,12 +42,15 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def native_fixture(self):
         observed = []
+        self.request_models = []
+        self.catalog_reads = []
 
         async def provider(reader, writer):
             try:
                 headers = await reader.readuntil(b'\r\n\r\n')
                 fields = dict(line.split(b':', 1) for line in headers.lower().split(b'\r\n')[1:] if b':' in line)
                 request = json.loads(await reader.readexactly(int(fields[b'content-length'])))
+                self.request_models.append(request['model'])
                 observed.append([
                     (entry['role'], [(part['type'], part.get('text') if part['type'] != 'input_image' else
                                       hashlib.sha256(base64.b64decode(part['image_url'].split(',', 1)[1])).hexdigest())
@@ -90,14 +93,28 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         statuses = asyncio.Queue()
         selection = ModelSelection('fixture-model', 'high')
 
-        def start_foundation(event_handler=None):
+        def start_foundation(event_handler=None, *, listed=True):
             config = CodexSharedTransportConfig(True, home, workspace, 8)
             transport = CodexSharedAppServerRuntime(config, _process_launcher=launch)
+            request = transport._request
+
+            async def local_account(method, params):
+                # No credentials. The old catalog advertised the local model.
+                # After restart use the unmodified CLI catalog, which omits it.
+                if method == 'account/read':
+                    return {'account': {'type': 'chatgpt'}}
+                result = await request(method, params)
+                if method == 'model/list':
+                    self.catalog_reads.append(listed)
+                    if listed:
+                        result['data'].append({'model': selection.model, 'defaultReasoningEffort': 'high'})
+                return result
+
+            transport._request = local_account
             foundation = SharedCodexProviderFoundation(config, CodexGenerationConfig(True, workspace), _runtime=transport,
                 generation_event_handler=event_handler)
             self.addAsyncCleanup(foundation.close)
             self.runtime.foundation = foundation
-            foundation.generation.qualify = AsyncMock(return_value=selection)
             return foundation, transport.scope(methods=frozenset({'thread/turns/list'}),
                 notifications=frozenset() if event_handler else frozenset({'turn/completed'}),
                 handler=lambda _method, params: statuses.put_nowait(params))
@@ -119,6 +136,12 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         return observed, uploads, start_foundation, turn, resume, selection
 
     async def test_edit_stale_turn_restores_visible_prefix_and_sends_only_new_text(self):
+        await self.check_edit_after_catalog_change(3)
+
+    async def test_first_edit_uses_original_model_when_worker_starts_empty_version(self):
+        await self.check_edit_after_catalog_change(1)
+
+    async def check_edit_after_catalog_change(self, point):
         import httpx
         from fastapi import FastAPI
         from backend import codex_web_completion, web_session_fork_routes, web_codex_fork
@@ -142,15 +165,20 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
 
         # Simulate an unresolved older app-server fork. The target and edited
         # user message were never published. Reuse the same idempotency key.
-        body = dict(mode='edit', message_id=3, request_id=str(uuid.uuid4()))
+        body = dict(mode='edit', message_id=point, request_id=str(uuid.uuid4()))
         edge = versions.prepare(self.authority, 'source', body, relay_db=self.relay)
         sid = edge['version_id']
-        fingerprint = hashlib.sha256(json.dumps(['source', 3, 'edit']).encode()).hexdigest()
-        with sqlite3.connect(self.relay) as conn:
-            web_codex_fork._tables(conn)
-            conn.execute("INSERT INTO web_codex_forks VALUES (?,?,'dispatching','{}')", (sid, fingerprint))
+        if point == 3:
+            fingerprint = hashlib.sha256(json.dumps(['source', point, 'edit']).encode()).hexdigest()
+            with sqlite3.connect(self.relay) as conn:
+                web_codex_fork._tables(conn)
+                conn.execute("INSERT INTO web_codex_forks VALUES (?,?,'dispatching','{}')", (sid, fingerprint))
         inbox = CodexGenerationEventInbox()
-        foundation, _ = start(inbox.on_event)
+        foundation, _ = start(inbox.on_event, listed=False)
+        with self.assertRaisesRegex(CodexGenerationError, 'codex_generation_model_unavailable'):
+            await foundation.generation.qualify(selection.model, selection.reasoning_effort)
+        self.catalog_reads.clear()
+        source = store.get_session(self.db, 'source')
         self.legacy.RELAY_DB = self.relay
         self.legacy.check_internal_auth = lambda req: None
         self.legacy.read_internal_json = lambda req: req.json()
@@ -163,12 +191,16 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json()['version'], edge)
                 self.assertEqual(response.json()['created']['id'], sid)
         self.assertEqual(len(observed), 3)
+        self.assertIn(False, self.catalog_reads)
         pin = store.get_session(self.db, sid)
         self.assertNotEqual(pin['thread_id'], original.thread_id)
-        self.assertEqual(store.get_session(self.db, 'source')['thread_id'], original.thread_id)
+        self.assertEqual(pin['thread_id'] is None, point == 1)
+        for key in ('model', 'model_provider', 'reasoning_effort', 'persona_hash'):
+            self.assertEqual(pin[key], source[key])
+        prefix = ['first', 'answer1'] if point == 3 else []
         with closing(versions.connect(self.relay)) as conn, conn:
             copied = versions.messages(conn, sid)
-            self.assertEqual([r['text'] for r in copied], ['first', 'answer1'])
+            self.assertEqual([r['text'] for r in copied], prefix)
             self.assertTrue(all(json.loads(r['meta'])['version_copy'] for r in copied))
             meta = dict(api_session=sid, provider='codex', channel='web', source='relay',
                         client_request_id=body['request_id'])
@@ -192,11 +224,13 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await worker.run_once())
         self.assertFalse(await worker.run_once())
         self.assertEqual(len(observed), 4)
-        self.assertEqual(observed[-1][-3:], [('user', [('input_text', 'first')]),
-            ('assistant', [('output_text', 'answer1')]), ('user', [('input_text', '晚安')])])
-        self.assertEqual(observed[-1][:-3], observed[0][:-1])
+        self.assertEqual(self.request_models, [selection.model] * 4)
+        self.assertEqual(store.get_session(self.db, 'source'), source)
+        history = [('user', [('input_text', 'first')]), ('assistant', [('output_text', 'answer1')])]
+        self.assertEqual(observed[-1], [*observed[0][:-1], *(history if prefix else []),
+                                        ('user', [('input_text', '晚安')])])
         with closing(versions.connect(self.relay)) as conn:
-            self.assertEqual([r['text'] for r in versions.messages(conn, sid)], ['first', 'answer1', '晚安', 'answer4'])
+            self.assertEqual([r['text'] for r in versions.messages(conn, sid)], [*prefix, '晚安', 'answer4'])
             self.assertEqual([r['text'] for r in versions.messages(conn, 'source')],
                              ['first', 'answer1', 'typo', 'answer2', 'later', 'answer3'])
 

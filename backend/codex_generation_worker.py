@@ -241,12 +241,18 @@ class CodexGenerationWorker:
             thread_attempt_id=attempt_id,
             cwd=str(cwd),
         )
+        # An edit of the very first prompt has no history to restore. Its
+        # first explicit send must use the same binding as a restored edit.
+        provider = session.get("model_provider")
+        inherited = (str(job["api_session"]).startswith("codex-fork-")
+                     and provider != provider_binding.UNRESOLVED_MODEL_PROVIDER)
         try:
             result = await self.protocol.start_thread(
                 api_session=str(job["api_session"]),
                 attempt_id=attempt_id,
                 persona=persona,
-                selection=ModelSelection(str(session["model"]), session.get("reasoning_effort")),
+                selection=ModelSelection(str(session["model"]), session.get("reasoning_effort"),
+                                         pinned_provider=provider if inherited else None),
             )
         except CodexGenerationError as exc:
             if exc.category in _FATAL_PRE_TURN_CATEGORIES:

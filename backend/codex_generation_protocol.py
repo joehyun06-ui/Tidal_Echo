@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .codex_generation_images import ImageMessageInput
+from .codex_generation_provider_binding import UNRESOLVED_MODEL_PROVIDER
 
 
 MAX_USER_TEXT_CHARS = 1_048_576
@@ -129,6 +130,8 @@ class CodexGenerationConfig:
 class ModelSelection:
     model: str
     reasoning_effort: str | None
+    # Set only from an existing, provider-bound session. Never a client option.
+    pinned_provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -429,19 +432,30 @@ class CodexGenerationProtocol:
         except Exception:
             raise CodexGenerationError("codex_generation_unavailable") from None
 
-    async def qualify(self, model: str | None = None, reasoning_effort: str | None = None) -> ModelSelection:
+    async def qualify(self, model: str | None = None, reasoning_effort: str | None = None,
+                      *, pinned_provider: str | None = None) -> ModelSelection:
         require_chatgpt_account(await self._request("account/read", {"refreshToken": False}))
-        if model is None:
+        if model is None and pinned_provider is None:
             return resolve_model(await self._request("model/list", {}), self.config.model_policy)
-        from .codex_model_catalog import read_models
+        from .codex_model_catalog import read_models, valid_effort
         _safe_model(model)
+        if pinned_provider is not None and _safe_provider(pinned_provider) == UNRESOLVED_MODEL_PROVIDER:
+            raise CodexGenerationError("codex_generation_provider_unavailable")
         try:
-            catalog = await read_models(self._request)
+            catalog = await read_models(self._request, pinned_model=model if pinned_provider else None)
         except CodexGenerationError:
             raise
         except Exception:
             raise CodexGenerationError("codex_generation_model_unavailable") from None
         row = next((item for item in catalog if item["model"] == model), None)
+        if pinned_provider is not None:
+            # An existing conversation can outlive its entry in the picker.
+            # Keep its exact contract, including an unset effort. The native
+            # thread must confirm the binding before any history is injected.
+            if reasoning_effort is not None and (not valid_effort(reasoning_effort)
+                    or row is not None and reasoning_effort not in row["reasoning_efforts"]):
+                raise CodexGenerationError("codex_generation_effort_invalid")
+            return ModelSelection(model, reasoning_effort, pinned_provider)
         if row is None:
             raise CodexGenerationError("codex_generation_model_unavailable")
         effort = reasoning_effort if reasoning_effort is not None else row["default_reasoning_effort"]
@@ -461,7 +475,7 @@ class CodexGenerationProtocol:
         if not isinstance(persona, str) or not persona.strip() or len(persona) > 131_072:
             raise CodexGenerationError("codex_generation_persona_invalid")
         selection = await self.qualify() if selection is None else await self.qualify(
-            selection.model, selection.reasoning_effort
+            selection.model, selection.reasoning_effort, pinned_provider=selection.pinned_provider
         )
         cwd = deterministic_workspace(self.config.workspace_root, api_session, attempt_id)
         params: dict[str, object] = {
@@ -471,6 +485,8 @@ class CodexGenerationProtocol:
             "ephemeral": ephemeral,
             "historyMode": "paginated",
         }
+        if selection.pinned_provider is not None:
+            params["modelProvider"] = selection.pinned_provider
         if selection.reasoning_effort is not None:
             params["config"] = {"model_reasoning_effort": selection.reasoning_effort}
         raw = _mapping(
@@ -485,6 +501,10 @@ class CodexGenerationProtocol:
         if response_model != selection.model:
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         response_provider = _safe_provider(raw.get("modelProvider"))
+        if selection.pinned_provider is not None and (
+                response_provider != selection.pinned_provider or
+                selection.reasoning_effort is not None and raw.get("reasoningEffort") != selection.reasoning_effort):
+            raise CodexGenerationError("codex_generation_thread_contract_mismatch")
         response_cwd = raw.get("cwd")
         if not isinstance(response_cwd, str) or Path(response_cwd) != cwd:
             raise CodexGenerationError("codex_generation_thread_contract_mismatch")

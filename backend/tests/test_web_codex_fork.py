@@ -37,7 +37,8 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
             job = store.enqueue_job(self.db,api_session='source',canonical_message_id=message_id,input_digest='a'*64,generation_id=f'g-{message_id}',client_message_id=f'c-{message_id}',callback_identity=f'r-{message_id}')
             with closing(store.connect(self.db)) as conn:
                 conn.execute("UPDATE codex_generation_jobs SET status='completed',turn_id=?,assistant_message_id=? WHERE id=?", (f'turn-{message_id}',message_id+1,job['id']))
-        async def qualify(*args): self.calls.append(('qualify',args))
+        async def qualify(*args, pinned_provider=None):
+            self.calls.append(('qualify', (*args, pinned_provider)))
         async def native_fork(**kwargs):
             self.calls.append(('fork',kwargs))
             if self.fork_fails: raise CodexGenerationError('codex_generation_unavailable')
@@ -236,6 +237,32 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         result=await self.fork(mode='edit',message_id=1)
         self.assertEqual(self.rows(result['created']['id']),[]); self.assertEqual(self.native_calls(),[])
         self.assertIsNone(store.get_session(self.db,result['created']['id'])['thread_id'])
+
+    async def test_only_version_edit_inherits_a_bound_provider_and_rechecks_the_source(self):
+        from unittest.mock import AsyncMock
+        await self.fork(mode='branch', message_id=3)
+        self.assertEqual(self.calls[0], ('qualify', ('fixture-model', 'high', None)))
+        self.calls.clear()
+        generation = self.runtime.foundation.generation
+        generation.start_thread = AsyncMock(return_value=SimpleNamespace(
+            thread_id='independent', cwd=self.root / 'new', model_provider='openai'))
+
+        async def switch_during_copy(*args):
+            with closing(store.connect(self.db)) as conn:
+                conn.execute("UPDATE codex_sessions SET model='changed' WHERE api_session='source'")
+        generation.append_text_history = switch_during_copy
+        body = dict(request_id=str(uuid.uuid4()), mode='edit', message_id=3)
+        for _ in range(2):
+            with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+                await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+        self.assertEqual(self.calls, [('qualify', ('fixture-model', 'high', 'openai'))])
+        self.assertEqual(generation.start_thread.await_count, 1)
+        target = 'codex-fork-' + uuid.UUID(body['request_id']).hex
+        self.assertIsNone(store.get_session(self.db, target))
+        self.assertIsNone(self.authority.row_for_session(target))
+        self.assertEqual(self.rows(target), [])
+
     async def test_branch_of_branch_uses_native_turn_binding_without_extra_usage_jobs(self):
         first=await self.fork(); sid=first['created']['id']; copied=self.rows(sid)
         second=await self.fork(source=sid,message_id=copied[-1]['id'],mode='regenerate',request_id=str(uuid.uuid4()))
