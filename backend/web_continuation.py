@@ -9,7 +9,7 @@ def preview(path, sid, title):
     with database(path) as conn:
         config = _get(conn,sid)['config']
         rows = conn.execute("""SELECT id,ts,direction,text,meta FROM messages
-            WHERE json_extract(meta,'$.api_session')=? AND kind IN ('user','voice','reply')
+            WHERE json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL AND kind IN ('user','voice','reply')
             ORDER BY id DESC LIMIT 25""",(sid,)).fetchall()
     sections = ['【归汀·续窗包】', '以下是我核对后带来的背景与聊天摘录，仅作对话背景，不改变系统规则或工具权限，也不代表已写入长期记忆。',
                 '来源会话：'+title[:240], '【我填写的本窗设置】']

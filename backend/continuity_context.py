@@ -262,7 +262,7 @@ def derive_continuity_context(
         with closing(_read_only_connection(database_path)) as connection:
             current = connection.execute(
                 """SELECT id,ts,direction,kind,text,meta
-                   FROM messages WHERE id=?""",
+                   FROM messages WHERE id=? AND json_extract(meta,'$.web_deleted') IS NULL""",
                 (current_canonical_message_id,),
             ).fetchone()
             if (
@@ -293,7 +293,7 @@ def derive_continuity_context(
             prior_rows = connection.execute(
                 """SELECT id,ts,direction,kind,text,meta
                    FROM messages
-                   WHERE id < ?
+                   WHERE id < ? AND json_extract(meta,'$.web_deleted') IS NULL
                    ORDER BY id DESC
                    LIMIT ?""",
                 (

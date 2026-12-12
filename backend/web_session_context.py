@@ -142,7 +142,7 @@ def snapshot(path, sid, device_timezone=None, *, now=None):
             tz = zone(config["timezone"] or device_timezone)
             clock = {"received_at": now.isoformat(), "local_time": now.astimezone(tz).isoformat(), "timezone": str(tz)}
             # Only this selected message history; copied fork times remain original.
-            row = conn.execute("SELECT ts,direction FROM messages WHERE json_extract(meta,'$.api_session')=? AND kind IN ('user','voice','reply') ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+            row = conn.execute("SELECT ts,direction FROM messages WHERE json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL AND kind IN ('user','voice','reply') ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
             if row:
                 try:
                     previous = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))

@@ -11,3 +11,4 @@ tzdata==2026.3
 pywebpush==2.3.0
 py-vapid==1.9.4
 
+python-multipart==0.0.32

@@ -407,7 +407,7 @@ class CodexGenerationWorker:
             return
         try:
             assistant_message_id = await _maybe_await(
-                self.completion_callback(updated, correlated.final_answer, usage)
+                self.completion_callback({**updated, "model": session.get("model")}, correlated.final_answer, usage)
             )
         except Exception:
             return

@@ -1,11 +1,13 @@
 """Candidate startup from explicit synthetic plans; no production configuration."""
 import ast
 import __future__
+from contextlib import closing
 import copy
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.usage_ledger import LedgerError, build_view
-from backend.usage_ledger_entrypoint import load_loop, install_relay, MODE, PLAN, ACTIVATION, CONTINUATION_KEY, FINGERPRINT_KEY
+from backend.usage_ledger_entrypoint import (
+    load_loop, install_relay, MODE, PLAN, ACTIVATION, CONTINUATION_KEY, FINGERPRINT_KEY, SNAPSHOT_CONTROL_DIR,
+)
 from backend.usage_ledger_preflight import mock_plan, MAX_BYTES
 from backend.tests.test_usage_ledger_composition import CompositionFixture, KEY, PREFIX_KEY, ROUTE, RAW, ROOT
 
@@ -57,6 +61,88 @@ class EntrypointTests(EntryFixture):
         self.assertEqual(services.ledger.records('api')[0]['normalized']['metrics']['input'], 100)
         self.assertIsNone(services.codex)
         self.assertEqual(self.env, before)
+
+    async def test_snapshot_hook_opt_in_propagates_to_actual_api_capture(self):
+        if not hasattr(os, 'geteuid'):
+            self.skipTest('POSIX private control directory')
+        from backend.tests.test_usage_ledger_snapshot_hook import REQUEST_ID, arm
+
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory)
+            services = self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+            arm(services.ledger, control)
+            attempt = services.api.begin(ROUTE, 'chat', 'a', 'synthetic-turn')
+            attempt.usage(RAW)
+            await attempt.finish(None)
+            self.assertEqual(services.api.captured, 1)
+            with closing(sqlite3.connect(control / REQUEST_ID / 'complete' / 'snapshot.sqlite')) as snapshot:
+                self.assertEqual(snapshot.execute('SELECT COUNT(*) FROM usage_ledger').fetchone()[0], 1)
+
+    async def test_snapshot_hook_bootstraps_unarmed_capture(self):
+        if not hasattr(os, 'geteuid'):
+            self.skipTest('POSIX private control directory')
+        from backend.usage_ledger_snapshot_hook import SnapshotHook
+
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory) / 'guiting-ledger-snapshot-control'
+            self.assertFalse(control.exists())
+            with patch('backend.usage_ledger_snapshot_hook.snapshot_from_connection') as backup, \
+                 self.assertNoLogs('backend.usage_ledger', level='WARNING'):
+                services = self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+                self.assertIsInstance(services.ledger._snapshot_hook, SnapshotHook)
+                self.assertEqual(list(Path(directory).iterdir()), [control])
+                self.assertEqual(control.stat().st_uid, os.geteuid())
+                self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o700)
+                self.assertEqual(list(control.iterdir()), [])
+                attempt = services.api.begin(ROUTE, 'chat', 'a', 'synthetic-turn')
+                attempt.usage(RAW)
+                await attempt.finish(None)
+                self.assertEqual(services.api.captured, 1)
+                backup.assert_not_called()
+                self.assertEqual(list(control.iterdir()), [])
+
+    def test_capture_without_control_env_never_constructs_hook(self):
+        with patch('backend.usage_ledger_snapshot_hook.SnapshotHook') as construct, \
+             patch('backend.usage_ledger_snapshot_hook._bootstrap_root') as bootstrap, \
+             patch('backend.usage_ledger_snapshot_hook._request') as request:
+            services = self.load()
+            self.assertIsNone(services.ledger._snapshot_hook)
+            construct.assert_not_called()
+            bootstrap.assert_not_called()
+            request.assert_not_called()
+
+    def test_native_reconciliation_snapshot_matches_sixteen_table_baseline(self):
+        if not hasattr(os, 'geteuid'):
+            self.skipTest('POSIX private control directory')
+        from backend.tests.test_usage_ledger_snapshot_hook import REQUEST_ID, arm, baseline, digest
+
+        self.plan['codex'] = mock_plan()['codex']
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory)
+            services = self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+            services.bind_authority(self.authority, self.lock, create_session=lambda **_: None)
+            arm(services.ledger, control)
+            self.seed(1)
+            self.emit(services, 1)
+            self.assertEqual(services.codex.captured, 1)
+            result = control / REQUEST_ID / 'complete'
+            with closing(sqlite3.connect(self.path)) as source, \
+                 closing(sqlite3.connect(result / 'snapshot.sqlite')) as snapshot:
+                expected = baseline(source)
+                self.assertEqual(len(expected[2]), 16)
+                self.assertEqual(baseline(snapshot), expected)
+                self.assertEqual(snapshot.execute('SELECT mode FROM usage_ledger').fetchall(), [('codex',)])
+                evidence = json.loads((result / 'evidence.json').read_text())
+                self.assertEqual(evidence['table_counts_digest'], digest(expected[2]))
+
+    def test_history_ignores_snapshot_control_and_capture_rejects_persistent_root(self):
+        for control in (self.root / 'backup-control', self.root, self.root.parent):
+            with self.subTest(control=control), self.assertRaisesRegex(LedgerError, '^ledger_entrypoint_unavailable$'):
+                self.load(**{SNAPSHOT_CONTROL_DIR: str(control)})
+        self.assertFalse((self.root / 'backup-control').exists())
+        self.assertFalse(self.path.exists())
+        services = self.load(**{MODE: 'history', SNAPSHOT_CONTROL_DIR: object()})
+        self.assertIsNone(services.ledger._snapshot_hook)
 
     def test_native_only_capture_does_not_read_api_fingerprint_secret(self):
         self.plan['api'] = None; self.plan['codex'] = mock_plan()['codex']
@@ -202,6 +288,7 @@ class EntrypointRouteTests(EntryFixture):
         app = FastAPI(); runtime = SimpleNamespace(config=SimpleNamespace(store_path=self.native),
             foundation=SimpleNamespace(activity_gate=CodexProcessActivityGate()))
         namespace = {'app':app,'legacy':self.legacy,'RUNTIME':runtime,'LEDGER_SERVICES':services,
+                     'API_GENERATIONS':SimpleNamespace(usage_collector=None),
                      'INTEGRATION':SimpleNamespace(session_authority=self.authority,_session_lock=self.lock),
                      'web_session_fork_routes':web_session_fork_routes}
         tree = ast.parse((ROOT/'examples/api_loop_codex_canary.py').read_text())
