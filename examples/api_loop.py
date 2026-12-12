@@ -29,7 +29,7 @@ import sys
 import uuid
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import uvicorn
@@ -303,16 +303,22 @@ def relay_rows(before_id: int | None, session_id: str, limit: int) -> list[dict[
 
 
 def build_messages(text: str, *, before_id: int | None = None, session_id: str = "", use_context: bool = True,
-                   prefix_context: list[dict[str, str]] | None = None) -> list[dict[str, str]]:
+                   prefix_context: list[dict[str, str]] | None = None,
+                   history_content: Callable[[dict, str], Any] | None = None) -> list[dict[str, Any]]:
     messages = [{"role": "system", "content": PERSONA}]
     messages.extend(prefix_context or [])
     if use_context:
-        for row in relay_rows(before_id, session_id, history_n()):
+        # Allocate the Web image budget newest first, then restore dialog order.
+        history = []
+        for row in reversed(relay_rows(before_id, session_id, history_n())):
             content = str(row.get("text") or "").strip()
+            if history_content is not None:
+                content = history_content(row, content)
             if not content:
                 continue
             role = "assistant" if row.get("direction") == "out" else "user"
-            messages.append({"role": role, "content": content})
+            history.append({"role": role, "content": content})
+        messages.extend(reversed(history))
     messages.append({"role": "user", "content": text})
     return messages
 
@@ -362,12 +368,14 @@ def build_ingest_messages(
     *,
     msg_id: int | None,
     session_id: str,
-) -> list[dict[str, str]]:
+    history_content: Callable[[dict, str], Any] | None = None,
+) -> list[dict[str, Any]]:
     messages = build_messages(
         text,
         before_id=msg_id,
         session_id=session_id,
         use_context=True,
+        history_content=history_content,
     )
     if not TRANSIENT_CONTINUITY_ENABLED:
         return messages

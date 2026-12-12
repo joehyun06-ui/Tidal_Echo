@@ -11,7 +11,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 
-from .web_session_fork import ForkError
+from .web_session_fork import ForkError, interrupted_prompt
 
 
 def connect(path):
@@ -80,7 +80,9 @@ def prepare(authority, session_id, body, *, relay_db):
         if len(rows) > 5000:
             raise ForkError('fork_history_too_large', 413)
         chosen = next((r for r in rows if r['id'] == body['message_id']), None)
-        expected = 'in' if body['mode'] == 'edit' else 'out'
+        stopped = (body['mode'] == 'regenerate' and source['provider'] == 'api' and
+                   retained is None and interrupted_prompt(conn, session_id, body['message_id']))
+        expected = 'in' if body['mode'] == 'edit' or stopped else 'out'
         if retained is not None:
             chosen = conn.execute("SELECT * FROM messages WHERE id=? AND json_extract(meta,'$.api_session')=?",
                                   (body['message_id'], session_id)).fetchone()
@@ -89,14 +91,20 @@ def prepare(authority, session_id, body, *, relay_db):
         prompt = next((r for r in reversed(rows) if r['id'] <= chosen['id'] and r['direction'] == 'in'), None)
         if not prompt or retained is not None and retained != prompt['id']:
             raise ForkError('fork_prompt_missing')
-        parent = conn.execute('SELECT root_id FROM web_message_versions WHERE version_id=?', (session_id,)).fetchone()
+        parent = conn.execute('SELECT * FROM web_message_versions WHERE version_id=?', (session_id,)).fetchone()
         root_id = parent['root_id'] if parent else session_id
         root = authority.row_for_session(root_id)
         if not root or root['provider'] != source['provider']:
             raise ForkError('version_root_unavailable')
+        prompt_key = message_key(conn, session_id, prompt)
+        point = message_key(conn, session_id, chosen)
+        if stopped:
+            # Keep consecutive empty stops in the same answer family. A new
+            # question later in that branch starts a distinct family.
+            point = (parent['point_key'] if parent and parent['mode'] == 'regenerate'
+                     and parent['prompt_key'] == prompt_key else chosen['id'])
         edge = dict(version_id=target, root_id=root_id, parent_id=session_id, mode=body['mode'],
-                    message_id=chosen['id'], point_key=message_key(conn, session_id, chosen),
-                    prompt_key=message_key(conn, session_id, prompt))
+                    message_id=chosen['id'], point_key=point, prompt_key=prompt_key)
         with conn:
             conn.execute('INSERT INTO web_message_versions VALUES (?,?,?,?,?,?,?)', tuple(edge.values()))
         return edge

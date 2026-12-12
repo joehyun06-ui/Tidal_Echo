@@ -81,6 +81,11 @@ def _pin(store_path, session_id):
     return pin
 
 
+def branch_fingerprint(session_id, mid, manifest):
+    identity = [session_id, mid, "branch", json.dumps(manifest, sort_keys=True)]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def _branch_draft(question, body):
     expected = body.get("voice_draft", body.get("image_draft"))
     if question is None or question["direction"] != "in":
@@ -294,14 +299,14 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
     if not runtime.generation_enabled:
         raise ForkError("codex_generation_disabled", 503)
     target = _request(body)
-    identity = [session_id, body["message_id"], body["mode"]]
-    if "image_draft" in body:
-        identity.append(json.dumps(body["image_draft"], sort_keys=True))
-    if "voice_draft" in body:
-        identity.append(json.dumps(body["voice_draft"], sort_keys=True))
-    if rewritten is not None:
-        identity.append(rewritten)
-    fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    manifest = body.get("image_draft", body.get("voice_draft"))
+    if manifest is not None and rewritten is None:
+        fingerprint = branch_fingerprint(session_id, body["message_id"], manifest)
+    else:
+        identity = [session_id, body["message_id"], body["mode"]]
+        if rewritten is not None:
+            identity.append(rewritten)
+        fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     try:
         async with runtime.foundation.activity_gate.control():
             with lock:
@@ -382,6 +387,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         conn.row_factory = sqlite3.Row
                         from .web_session_context import copy_in_transaction
                         copy_in_transaction(conn, session_id, target)
+                        if draft.get("draft_attachments"):
+                            from .web_session_delete import retain_branch_uploads
+                            retain_branch_uploads(conn, target, draft["draft_attachments"])
                         for row in rows:
                             meta = {"api_session": target, "source": "web_fork", "provider": "codex",
                                     "branch_origin": {"session_id": session_id, "message_id": row["id"]}}

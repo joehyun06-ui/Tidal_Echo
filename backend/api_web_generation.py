@@ -29,12 +29,52 @@ def stamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
 
 
+def _web_history_content(sid, upload_dir):
+    """Only read images referenced by the selected, non-deleted local history.
+
+    Reserve a separate four-image budget for history. Never split one question's
+    gallery, substitute older images, or treat an unreadable turn as empty.
+    """
+    from .codex_canary_ingress import CodexCanaryIngressError
+    from .codex_generation_images import MAX_IMAGES, load_history_images
+    remaining = MAX_IMAGES
+
+    def render(row, text):
+        nonlocal remaining
+        if row["direction"] != "in" or row["kind"] != "user":
+            return text
+        meta = json.loads(row["meta"])
+        if (meta.get("api_session") != sid or meta.get("web_deleted") is not None
+                or meta.get("provider") == "codex"
+                or not (meta.get("source") == "web_fork" or
+                        (meta.get("source") == "relay" and meta.get("channel") == "web"))):
+            return text
+        attachments = meta.get("attachments")
+        if not isinstance(attachments, list) or not any(
+                isinstance(item, dict) and item.get("kind") == "image" for item in attachments):
+            return text
+        if len(attachments) > remaining:
+            remaining = 0
+            return (text + "\n[此条历史消息的图片超出上下文图片上限，未附上]").lstrip()
+        remaining -= len(attachments)
+        try:
+            images = load_history_images(attachments, upload_dir)
+        except CodexCanaryIngressError:
+            return (text + "\n[此条历史消息的图片无法读取，未附上]").lstrip()
+        parts = [{"type": "text", "text": text}] if text else []
+        return parts + [{"type": "image_url", "image_url": {"url": img["image_url"]}} for img in images]
+
+    return render
+
+
 def input_messages(legacy, sid, mid, text):
-    """Keep the original context builder; fill only the current Web image parts."""
+    """Build the Web request using the same scoped context window as text."""
     from .codex_generation_images import load_image_web_message, ImageMessageInput, MAX_IMAGE_BYTES
+    upload_dir = Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads')
     value = load_image_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid,
-        upload_dir=Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads'), expected_text=text)
-    messages = legacy.build_ingest_messages(text, msg_id=mid, session_id=sid)
+        upload_dir=upload_dir, expected_text=text)
+    messages = legacy.build_ingest_messages(text, msg_id=mid, session_id=sid,
+        history_content=_web_history_content(sid, upload_dir))
     if isinstance(value, ImageMessageInput):
         parts = [{'type':'text','text':text}] if text else []
         for image in value.images:
