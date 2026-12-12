@@ -1,7 +1,6 @@
 """Private single-user relay. Sever a card on removal of either linked message."""
 from contextlib import closing, contextmanager
 from hashlib import sha256
-import re
 import sqlite3
 import uuid
 
@@ -33,17 +32,16 @@ def initialize(conn):
             {when} BEGIN DELETE FROM thoughts WHERE message_id=OLD.id OR prompt_id=OLD.id; END""")
 
 
-def stage(path, sid, mid, provider, prose):
+def stage(path, sid, mid, provider, prose, *, source_language=None):
     # Cross-process handoff. Only seal() can attach a completed, canonical reply.
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         initialize(conn)
         conn.execute("DELETE FROM thoughts WHERE message_id IS NULL AND created_at < unixepoch()-86400")
-        lang = "zh" if re.search("[\u3400-\u9fff]", prose) else None
         conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language)
             SELECT ?,?,?,id,?,? FROM messages WHERE id=? AND direction='in' AND kind='user'
               AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL""",
-            (uuid.uuid4().hex, sid, provider, prose, lang, mid, sid))
+            (uuid.uuid4().hex, sid, provider, prose, source_language, mid, sid))
 
 
 def seal(conn, reply_id, meta):

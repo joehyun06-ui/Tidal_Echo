@@ -28,6 +28,8 @@ class TranslationService:
         with store.connect(path) as conn:
             conn.execute("BEGIN")
             row = original(conn, sid, tid)
+            if row["source_language"] == target:
+                return row, None, None
             key = store.cache_key(row, target, self.translator)
             hit = conn.execute("""SELECT translated_content FROM thought_translations
                 WHERE thought_id=? AND target_language=? AND provider=? AND model=? AND source_hash=?""", key).fetchone()
@@ -47,7 +49,10 @@ class TranslationService:
         async with lock:
             row, key, value = await asyncio.to_thread(self.lookup, path, sid, tid, target)
             cached = value is not None
-            if not cached:
+            if row["source_language"] == target:
+                # Older clients may still show a translation action for a Chinese original.
+                value = row["content"]
+            elif not cached:
                 value = await self.translator.translate_text(row["content"], row["source_language"], target)
                 await asyncio.to_thread(self.save, path, sid, tid, target, key, value)
             return {"thought_id": tid, "source_language": row["source_language"],

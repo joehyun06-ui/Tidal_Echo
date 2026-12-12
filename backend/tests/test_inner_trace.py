@@ -16,7 +16,8 @@ from backend.api_web_generation import ApiWebRuntime
 from backend.codex_web_completion import complete_codex_web_generation
 from backend.thought_translation import DeepSeekTranslator, TranslationError
 
-PROSE = "That little pause.\nI still hear it."
+PROSE = "那一小段停顿。\n我到现在还听得见。"
+LEGACY = "That little pause.\nI still hear it."
 RESULT = {"outcome": "success", "text": json.dumps(dict(voice=PROSE, response_mode="listen"))}
 TARGET = {"target_language": "zh-CN"}
 
@@ -58,12 +59,12 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("先倾听", await turn("再次意识到孤独"))
         hint = await turn("我想吃冰淇淋")
         self.assertIn("孤独", hint)
-        self.assertNotIn("pause", hint)
+        self.assertNotIn("那一小段停顿", hint)
         self.assertEqual(await turn("我想吃冰淇淋", "b"), "")
         self.assertEqual(write.await_count, 1)
         await turn("接着说吧")
         self.assertEqual(json.loads(write.await_args.args[1])["signals"]["resumed"], "孤独")
-        self.assertNotIn("pause", str(write.await_args))
+        self.assertNotIn("那一小段停顿", str(write.await_args))
         self.assertEqual(await turn("今天几号"), "")
         await turn("我们刚吵架")
         self.assertIn("unresolved_conflict", await turn("换个话题"))
@@ -71,7 +72,7 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await turn("换个话题"), "")
 
     async def test_no_private_fields_no_padding_or_overflow(self):
-        for value in ["<think>secret</think>", "x"*301, "  "]:
+        for value in ["<think>secret</think>中文", "句"*301, "  ", LEGACY]:
             self.assertEqual(trace.public_piece({"outcome":"success", "text":json.dumps(
                 {"voice":value,"response_mode":"listen"})}, 300), ("",""))
         self.assertEqual(trace.public_piece({**RESULT, "reasoning_content":"private"}, 300), (PROSE, "listen"))
@@ -101,15 +102,20 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*list(runtime.tasks.values()))
         self.assertEqual(len(calls), 4)
         self.assertTrue(calls[1][1]["rewrite"])
+        self.assertEqual(calls[1][0][0]["role"], "system")
+        self.assertIn("直接用自然的简体中文", calls[1][0][0]["content"])
+        self.assertNotIn("心迹写作规则", str(calls[2:]))
         self.assertNotIn("progress_sink", calls[1][1])
         self.assertIn("先倾听", str(calls[2]))
-        self.assertNotIn("little pause", str(calls)+str(legacy.relay_out.await_args_list))
+        self.assertNotIn("那一小段停顿", str(calls)+str(legacy.relay_out.await_args_list))
         with store.connect(self.path) as db:
             rows = db.execute("SELECT id,text,meta FROM messages WHERE kind='reply' ORDER BY id").fetchall()
             self.assertEqual([r["text"] for r in rows], ["正文"]*3)
             ids = [json.loads(r["meta"]).get("thought_id") for r in rows]
             self.assertFalse(ids[0] or ids[2])
-            self.assertEqual(store.read(db,"a",ids[1])["content"], PROSE)
+            stored = store.read(db, "a", ids[1])
+            self.assertEqual(stored["content"], PROSE)
+            self.assertEqual(stored["source_language"], "zh-CN")
 
     async def test_native_writer_keeps_disposable_text_out_of_durable_turn(self):
         from backend.codex_mcp_chat import McpCodexWorker, ResubscribingCodexGenerationWorker
@@ -122,11 +128,13 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
              patch.object(ResubscribingCodexGenerationWorker, "_dispatch_turn", new=AsyncMock()) as main:
             await worker._dispatch_turn(5,session,"我很难过","persona")
             self.assertIs(write.await_args.kwargs["owned_session"], session)
+            self.assertIn("直接用自然的简体中文", write.await_args.args[3])
+            self.assertNotIn("心迹写作规则", main.await_args.args[2])
             self.assertIn("先倾听", main.await_args.args[2])
-            self.assertNotIn("little pause", main.await_args.args[2])
+            self.assertNotIn("那一小段停顿", main.await_args.args[2])
         result = self.complete(mid)
         self.assertEqual(self.complete(mid)["message"], result["message"])
-        self.assertNotIn("little pause", str(result))
+        self.assertNotIn("那一小段停顿", str(result))
         self.assertIn("thought_id", result["message"]["meta"])
 
     def complete(self, mid, status="completed"):
@@ -139,9 +147,24 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         store.stage(self.path,"a",mid,"codex",PROSE)
         self.assertNotIn("thought_id", self.complete(mid,"interrupted")["message"]["meta"])
 
-    async def endpoints(self):
+    async def test_foreign_only_output_skips_without_retry_or_state_change(self):
+        mid = self.add("我很难过")
+        write = AsyncMock(return_value={"outcome":"success", "text":json.dumps(
+            {"voice":LEGACY, "response_mode":"weigh"})})
+        hint = await trace.prepare(self.path, "a", mid, "codex", "Speak English.", write)
+        write.assert_awaited_once()
+        self.assertNotIn("权衡", hint)
+        self.assertNotIn("little pause", hint)
+        self.assertNotIn("thought_id", self.complete(mid)["message"]["meta"])
+        with store.connect(self.path) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='thoughts'").fetchone())
+
+    async def endpoints(self, *, chinese=False):
         mid = self.add("我很委屈")
-        store.stage(self.path,"a",mid,"codex",PROSE)
+        if chinese:
+            await trace.prepare(self.path, "a", mid, "codex", "persona", AsyncMock(return_value=RESULT))
+        else:
+            store.stage(self.path,"a",mid,"codex",LEGACY)
         reply = self.complete(mid)["message"]
         tid = reply["meta"]["thought_id"]
         def check(request):
@@ -154,6 +177,17 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.aclose)
         return client, writer, "/api/thoughts/"+tid, reply["id"]
 
+    async def test_chinese_original_never_calls_translator_even_for_old_clients(self):
+        client, writer, base, _ = await self.endpoints(chinese=True)
+        client.headers["Authorization"] = "Bearer fixture"
+        source = (await client.get(base+"?session_id=a")).json()
+        self.assertEqual((source["content"], source["source_language"]), (PROSE, "zh-CN"))
+        response = await client.post(base+"/translate?session_id=a", json=TARGET)
+        self.assertEqual(response.json()["translation"], PROSE)
+        writer.translate_text.assert_not_awaited()
+        with store.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM thought_translations").fetchone()[0], 0)
+
     async def test_permission_id_only_cache_invalidation_and_erase(self):
         client, writer, base, rid = await self.endpoints()
         url = base+"/translate?session_id=a"
@@ -161,16 +195,16 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         client.headers["Authorization"]="Bearer fixture"
         self.assertEqual((await client.post(url[:-1]+"b",json=TARGET)).status_code,404)
         self.assertEqual((await client.get(base+"?session_id=b")).status_code,404)
-        self.assertEqual((await client.get(base+"?session_id=a")).json()["content"],PROSE)
+        self.assertEqual((await client.get(base+"?session_id=a")).json()["content"],LEGACY)
         for bad in [{**TARGET,"content":"arbitrary"}, {}, {"target_language":"en"}]:
             self.assertEqual((await client.post(url,json=bad)).status_code,400)
         writer.translate_text.assert_not_called()
         results = await asyncio.gather(*(client.post(url,json=TARGET) for _ in range(4)))
         self.assertEqual(sum(r.json()["cached"] for r in results),3)
-        writer.translate_text.assert_awaited_once_with(PROSE,None,"zh-CN")
+        writer.translate_text.assert_awaited_once_with(LEGACY,None,"zh-CN")
         with store.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0],2)
-            self.assertEqual(db.execute("SELECT content FROM thoughts").fetchone()[0],PROSE)
+            self.assertEqual(db.execute("SELECT content FROM thoughts").fetchone()[0],LEGACY)
             db.execute("UPDATE thoughts SET content='new source'")
         self.assertFalse((await client.post(url,json=TARGET)).json()["cached"])
         writer.model="v2"
@@ -202,12 +236,12 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200,json={"choices":[{"finish_reason":"stop",
                 "message":{"content":"译文","reasoning_content":"private"}}]})
         translator = DeepSeekTranslator(transport=httpx.MockTransport(handle))
-        self.assertEqual(await translator.translate_text(PROSE),"译文")
+        self.assertEqual(await translator.translate_text(LEGACY),"译文")
         self.assertEqual(len(calls),2)
-        self.assertEqual(calls[0]["messages"][1:], [dict(role="user",content=PROSE)])
+        self.assertEqual(calls[0]["messages"][1:], [dict(role="user",content=LEGACY)])
         self.assertEqual(calls[0]["thinking"],{"type":"disabled"})
         def fail(request):
             raise httpx.ReadTimeout("secret")
         with self.assertRaises(TranslationError) as error:
-            await DeepSeekTranslator(transport=httpx.MockTransport(fail)).translate_text(PROSE)
+            await DeepSeekTranslator(transport=httpx.MockTransport(fail)).translate_text(LEGACY)
         self.assertEqual(error.exception.status,504)
