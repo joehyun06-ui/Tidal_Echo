@@ -347,9 +347,10 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         from fastapi import FastAPI, HTTPException
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from backend import web_codex_recording as recording, codex_web_completion
+        from backend import web_codex_recording as recording, codex_web_completion, web_session_fork_routes
         from backend.codex_canary_controller import CodexCanaryController
-        from backend.codex_generation_worker import CodexGenerationWorker, CodexGenerationEventInbox
+        from backend.codex_generation_worker import CodexGenerationEventInbox
+        from backend.codex_generation_subscription_reliability import ResubscribingCodexGenerationWorker
         from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
         from backend.web_session_context import prompt
 
@@ -369,7 +370,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                 api_session=job['api_session'], generation_id=job['generation_id'], reply_to=job['canonical_message_id'],
                 client_message_id=job['client_message_id'], callback_identity=job['callback_identity'], text=text,
                 ts=store.now_iso(), usage=usage)['message']['id']
-        worker = CodexGenerationWorker(store_path=self.db, protocol=foundation.generation, activity_gate=foundation.activity_gate,
+        worker = ResubscribingCodexGenerationWorker(store_path=self.db, protocol=foundation.generation, activity_gate=foundation.activity_gate,
             persona_loader=self.runtime.persona_loader, event_inbox=inbox, completion_callback=complete, turn_timeout_seconds=15,
             canonical_message_loader=lambda job:StreamingCodexGenerationRuntime._load_canonical_message(self.runtime,job))
         self.legacy.RELAY_DB = self.relay
@@ -378,6 +379,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.legacy.read_internal_json = lambda req:req.json()
         integration = SimpleNamespace(session_authority=self.authority, _session_lock=RLock(), _continuity_status=lambda **kw:'empty')
         recording.install_loop(loop,self.legacy,integration,self.runtime)
+        web_session_fork_routes.install(loop, self.legacy, self.authority, integration._session_lock, runtime=self.runtime)
         event_loop = asyncio.get_running_loop()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=loop),base_url='http://loop') as internal:
             def loop_json(path, *, method, body):
@@ -447,13 +449,6 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                     runtime=self.runtime,lock=RLock(),rewritten=changed)
                 self.assertEqual(forked['created']['id'],edge['version_id'])
                 self.assertEqual(len(observed),1)
-                await foundation.close()
-                restarted,_=start()
-                pin=store.get_session(self.db,edge['version_id'])
-                await resume(restarted.generation,pin)
-                await turn(restarted.generation,pin['thread_id'],'继续')
-                self.assertEqual(observed[-1][-3:],[('user',[('input_text',actual)]),
-                    ('assistant',[('output_text','修改后1')]),('user',[('input_text','继续')])])
                 relay.transcribe_with_command.reset_mock()
                 manual = await send(transcript='手动核对的转写', request_id=str(uuid.uuid4()))
                 self.assertEqual(manual.status_code, 200, manual.text)
@@ -463,3 +458,88 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(question['id'], manual.json()['id'])
                     self.assertEqual(question['text'], '手动核对的转写')
                     self.assertEqual(json.loads(question['meta'])['transcript_source'], 'user')
+                self.assertTrue(await worker.run_once())
+                alternatives = await self.exercise_recording_versions(ui, internal, worker, sid, observed)
+                relay.transcribe_with_command.assert_not_called()
+                await foundation.close()
+                restarted, _ = start()
+                pin = store.get_session(self.db, edge['version_id'])
+                await resume(restarted.generation, pin)
+                await turn(restarted.generation, pin['thread_id'], '继续')
+                self.assertEqual(observed[-1][-3:], [('user', [('input_text', actual)]),
+                    ('assistant', [('output_text', '修改后1')]), ('user', [('input_text', '继续')])])
+                for target, history, reply in alternatives:
+                    pin = store.get_session(self.db, target)
+                    await resume(restarted.generation, pin)
+                    await turn(restarted.generation, pin['thread_id'], '继续')
+                    self.assertEqual(observed[-1], [*history, ('assistant', [('output_text', reply)]),
+                                                   ('user', [('input_text', '继续')])])
+
+    async def exercise_recording_versions(self, ui, internal, worker, source, observed):
+        from backend.web_session_context import prompt
+        with closing(versions.connect(self.relay)) as db:
+            original = versions.messages(db, source)
+            question, answer = original[-2:]
+        attachment = json.loads(question['meta'])['attachments'][0]
+        path = self.runtime.upload_dir / Path(attachment['url']).name
+        audio = path.read_bytes()
+        prefix = observed[-1][:-1]
+        alternatives = []
+        for mode, selected, text in [('edit', question, '校正后的转写\n第二行'),
+                                     ('regenerate', answer, question['text']),
+                                     ('branch', question, '分支里的提问')]:
+            command = dict(mode=mode, request_id=str(uuid.uuid4()), message_id=selected['id'])
+            route = '/loop/sessions/' + source + ('/fork' if mode == 'branch' else '/versions')
+            if mode == 'branch':
+                command['voice_draft'] = dict(attachments=[attachment],
+                    text_sha256=hashlib.sha256(question['text'].encode()).hexdigest())
+            before = len(observed)
+            path.rename(path.with_suffix('.missing'))
+            try:
+                failed = await internal.post(route, json=command)
+                self.assertEqual(failed.json()['error'], 'rewrite_voice_recording_unavailable')
+                self.assertIsNone(self.authority.row_for_session('codex-fork-' + command['request_id'].replace('-', '')))
+            finally:
+                path.with_suffix('.missing').rename(path)
+            created = await internal.post(route, json=command)
+            self.assertEqual(created.status_code, 200, created.text)
+            target = created.json()['created']['id']
+            if mode == 'branch':
+                self.assertEqual(created.json()['draft_attachments'], [attachment])
+            else:
+                self.assertEqual(created.json()['version']['root_id'], source)
+            self.assertTrue((await internal.post(route, json=command)).json()['duplicate'])
+            self.assertFalse(await worker.run_once())
+            self.assertEqual(len(observed), before)
+            route = '/app/sessions/' + target + '/voice/reuse'
+            body = dict(request_id=str(uuid.uuid4()), text=text, attachment=attachment, timezone='Asia/Singapore')
+            wrong = {**attachment, 'url': '/relay/uploads/voice-abcdefghijklmn.wav'}
+            self.assertEqual((await ui.post(route, json={**body, 'attachment': wrong})).status_code, 409)
+            self.assertEqual((await ui.post('/app/sessions/'+source+'/voice/reuse', json=body)).status_code, 409)
+            if mode == 'regenerate':
+                self.assertEqual((await ui.post(route, json={**body, 'text': '其他内容'})).status_code, 409)
+            path.write_bytes(audio[:-1] + b'X')
+            try:
+                self.assertEqual((await ui.post(route, json=body)).status_code, 409)
+            finally:
+                path.write_bytes(audio)
+            accepted, repeated = await asyncio.gather(ui.post(route, json=body), ui.post(route, json=body))
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            self.assertEqual(accepted.json()['id'], repeated.json()['id'])
+            self.assertTrue(await worker.run_once())
+            self.assertFalse(await worker.run_once())
+            self.assertEqual((await ui.post(route, json={**body, 'request_id':str(uuid.uuid4())})).status_code, 409)
+            with closing(versions.connect(self.relay)) as db:
+                copied = versions.messages(db, target)
+                self.assertEqual([r['text'] for r in copied[:-2]], [r['text'] for r in original[:-2]])
+                self.assertEqual([dict(r) for r in versions.messages(db,source)], [dict(r) for r in original])
+            meta = json.loads(copied[-2]['meta'])
+            self.assertEqual(meta['attachments'], [attachment])
+            self.assertEqual(copied[-2]['text'], text)
+            self.assertEqual(int(json.loads(copied[-1]['meta'])['reply_to']), copied[-2]['id'])
+            actual = prompt(meta) + '\n\n【当前用户消息】\n' + text
+            self.assertEqual(observed[-1], [*prefix, ('user', [('input_text', actual)])])
+            self.assertEqual(path.read_bytes(), audio)
+            self.assertEqual(len(list(self.runtime.upload_dir.iterdir())), 2)
+            alternatives.append((target, observed[-1], copied[-1]['text']))
+        return alternatives

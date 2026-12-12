@@ -110,6 +110,39 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ForkError, 'fork_request_conflict'):
             await self.fork(message_id=1)
 
+    async def test_retained_voice_checks_legacy_transcript_and_draft_on_a_copied_turn(self):
+        self.runtime.upload_dir = self.root
+        audio = self.root / 'voice-abcdefghijklmn.ogg'
+        audio.write_bytes(b'OggS-test')
+        attachment = dict(url='/uploads/'+audio.name, kind='audio', mime='audio/ogg', size=audio.stat().st_size)
+        transcript = '旧的转写\n第二行'
+        display = '🎤 ' + transcript
+        with sqlite3.connect(self.relay) as db:
+            db.execute("UPDATE messages SET kind='voice',text=?,meta=? WHERE id=3",
+                       (display, json.dumps(dict(api_session='source', transcribed=True, attachments=[attachment]))))
+        with self.assertRaisesRegex(ForkError, 'rewrite_voice_transcript_unavailable'):
+            await self.fork(message_id=3, mode='edit')
+        with closing(store.connect(self.db)) as db:
+            db.execute("UPDATE codex_generation_jobs SET input_digest=? WHERE canonical_message_id=3",
+                       (hashlib.sha256(transcript.encode()).hexdigest(),))
+        copied = (await self.fork(message_id=4))['created']['id']
+        prompt, reply = self.rows(copied)[-2:]
+        manifest = dict(text_sha256=hashlib.sha256(display.encode()).hexdigest(), attachments=[attachment])
+        request = dict(source=copied, message_id=prompt['id'], request_id=str(uuid.uuid4()))
+        with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+            await self.fork(**request, voice_draft={**manifest, 'text_sha256': 'f'*64})
+        with self.assertRaisesRegex(ForkError, 'fork_attachment_resend_unavailable'):
+            await self.fork(**request)
+        saved = await self.fork(**request, voice_draft=manifest)
+        self.assertEqual(saved['draft_attachments'], [attachment])
+        regenerated = await self.fork(source=copied, mode='regenerate', message_id=reply['id'], request_id=str(uuid.uuid4()))
+        with sqlite3.connect(self.relay) as db:
+            native = db.execute('SELECT native FROM web_codex_forks WHERE target=?',
+                                (regenerated['created']['id'],)).fetchone()[0]
+        self.assertEqual(json.loads(native)['recording']['transcript_hash'], hashlib.sha256(transcript.encode()).hexdigest())
+        self.assertNotIn(audio.name, native)
+        self.assertEqual([r['text'] for r in self.rows(saved['created']['id'])], ['first', 'answer1'])
+
     async def test_first_turn_edit_is_empty_and_never_copies_the_old_answer(self):
         result=await self.fork(mode='edit',message_id=1)
         self.assertEqual(self.rows(result['created']['id']),[]); self.assertEqual(self.native_calls(),[])
