@@ -1,6 +1,6 @@
 """Generate a replacement in a disposable, tool-free native thread."""
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 
 from .codex_generation_hardening_transport import CodexGenerationHardeningTransport
 from .codex_generation_protocol import CodexGenerationError, CodexGenerationProtocol, GENERATION_RPC_METHODS, final_answer_from_turn
@@ -8,7 +8,7 @@ from .web_codex_fork import _pin
 from .web_session_fork import ForkError
 
 
-async def generate(runtime, sid, request_id, instruction, passage):
+async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None):
     foundation = runtime.foundation
     if not runtime.generation_enabled:
         raise ForkError("rewrite_unavailable", 503)
@@ -28,8 +28,12 @@ async def generate(runtime, sid, request_id, instruction, passage):
         elif not done.done() and isinstance(params.get("turn"), dict):
             done.set_result(params["turn"])
 
-    async with foundation.activity_gate.generation():
-        pin = _pin(runtime.config.store_path, sid)
+    # The generation worker already owns this gate and the pinned session.
+    # Independent rewrite requests must still acquire it and verify idleness.
+    async with (nullcontext() if owned_session is not None else foundation.activity_gate.generation()):
+        pin = owned_session if owned_session is not None else _pin(runtime.config.store_path, sid)
+        if owned_session is not None and pin.get("api_session") != sid:
+            raise ForkError("rewrite_provider_unavailable")
         scope = foundation.runtime.scope(methods=GENERATION_RPC_METHODS,
             notifications=frozenset({"item/completed", "turn/completed"}), handler=receive)
         protocol = CodexGenerationProtocol(foundation.generation.config, CodexGenerationHardeningTransport(scope))
