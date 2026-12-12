@@ -10,6 +10,7 @@ from backend.codex_generation_protocol import (
     CodexGenerationError,
     CodexGenerationProtocol,
     CodexProcessActivityGate,
+    ModelSelection,
     correlated_turn_from_page,
     deterministic_workspace,
     final_answer_from_turn,
@@ -136,6 +137,65 @@ class GenerationProtocolTest(unittest.IsolatedAsyncioTestCase):
         protocol = CodexGenerationProtocol(self.config(), transport)
         with self.assertRaisesRegex(CodexGenerationError, "thread_contract_mismatch"):
             await protocol.start_thread(api_session="api-abc", attempt_id="attempt-1", persona="x")
+
+    async def test_hidden_pin_validates_effort_without_becoming_a_new_choice(self):
+        from backend.codex_model_catalog import read_models
+        transport = self.happy_transport()
+        transport.responses["model/list"] = lambda p: (
+            {"data": [{"model": "old", "hidden": True, "defaultReasoningEffort": "high"},
+                      {"model": "other", "hidden": True}]}
+            if "cursor" in p else {"data": [{"model": "new", "isDefault": True}], "nextCursor": "more"}
+        )
+        protocol = CodexGenerationProtocol(self.config(), transport)
+        self.assertEqual([m["model"] for m in await read_models(transport.request)], ["new"])
+        with self.assertRaisesRegex(CodexGenerationError, "model_unavailable"):
+            await protocol.qualify("old", "high")
+        self.assertFalse(transport.calls[-1][1]["includeHidden"])
+        self.assertEqual(await protocol.qualify("old", "high", pinned_provider="openai"),
+                         ModelSelection("old", "high", "openai"))
+        self.assertEqual(transport.calls[-1][1], {"limit": 100, "includeHidden": True, "cursor": "more"})
+        with self.assertRaisesRegex(CodexGenerationError, "effort_invalid"):
+            await protocol.qualify("old", "low", pinned_provider="openai")
+        self.assertIsNone((await protocol.qualify("old", None, pinned_provider="openai")).reasoning_effort)
+
+    async def test_pin_cannot_mask_invalid_account_catalog_provider_model_or_effort(self):
+        transport = self.happy_transport()
+        protocol = CodexGenerationProtocol(self.config(), transport)
+        for model, effort, provider, error in [
+            ("bad name", "high", "openai", "model_unavailable"),
+            ("old", "high", "unresolved", "provider_unavailable"),
+            ("old", "high", "bad name", "provider_unavailable"),
+            ("old", "bad value", "openai", "effort_invalid"),
+            ("gpt-5.4", "high", "openai", "effort_invalid"),
+        ]:
+            with self.subTest(error=error), self.assertRaisesRegex(CodexGenerationError, error):
+                await protocol.qualify(model, effort, pinned_provider=provider)
+        for malformed in ({}, {"data": [None]}, {"data": [], "nextCursor": "repeat"}):
+            transport.responses["model/list"] = malformed
+            with self.assertRaisesRegex(CodexGenerationError, "model_unavailable"):
+                await protocol.qualify("old", "high", pinned_provider="openai")
+        transport.responses["model/list"] = OSError("private")
+        with self.assertRaisesRegex(CodexGenerationError, "codex_generation_unavailable"):
+            await protocol.qualify("old", "high", pinned_provider="openai")
+        transport.responses["account/read"] = {"account": None}
+        with self.assertRaisesRegex(CodexGenerationError, "account_unavailable"):
+            await protocol.qualify("old", "high", pinned_provider="openai")
+        self.assertNotIn("thread/start", [m for m, _ in transport.calls])
+
+    async def test_edit_requires_native_confirmation_of_unlisted_binding(self):
+        transport = self.happy_transport()
+        protocol = CodexGenerationProtocol(self.config(), transport)
+        original = transport.responses["thread/start"]
+        for mismatch in ({"model": "gpt-5.6-sol"}, {"modelProvider": "other"},
+                         {"reasoningEffort": "low"}, {"reasoningEffort": None}):
+            transport.responses["thread/start"] = lambda p: {**original(p), "reasoningEffort": "high", **mismatch}
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(CodexGenerationError, "contract_mismatch"):
+                await protocol.start_thread(api_session="codex-fork-shadow", attempt_id="edit-test",
+                    persona="persona", selection=ModelSelection("old", "high", "openai"))
+            params = transport.calls[-1][1]
+            self.assertEqual((params["model"], params["modelProvider"], params["config"]["model_reasoning_effort"]),
+                             ("old", "openai", "high"))
+        self.assertFalse(any(m in {"turn/start", "thread/inject_items"} for m, _ in transport.calls))
 
     async def test_resume_requests_bounded_summary_page_and_pinned_provider(self):
         transport = self.happy_transport()

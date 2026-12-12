@@ -262,7 +262,7 @@ async def prepare_voice_history(runtime, plan, voice_metadata):
 
 
 async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts, *, attempt_id=None,
-                              rewritten_images=None):
+                              rewritten_images=None, selection=None):
     """Fork at the last retained native turn, then replay preserved injected items."""
     generation = runtime.foundation.generation
     attempt = attempt_id or target
@@ -277,7 +277,8 @@ async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, vo
             api_session=target, attempt_id=attempt, model=pin["model"], model_provider=pin["model_provider"],
             reasoning_effort=pin["reasoning_effort"], persona=persona)
     else:
-        selection = await generation.qualify(pin["model"], pin["reasoning_effort"])
+        if selection is None:
+            selection = await generation.qualify(pin["model"], pin["reasoning_effort"])
         thread = await generation.start_thread(api_session=target, attempt_id=attempt, persona=persona, selection=selection)
         if thread.model_provider != pin["model_provider"]:
             raise ForkError("fork_provider_mismatch")
@@ -413,7 +414,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 rewritten_images = None
                 if rewritten is not None and rows[-2]["id"] not in voice_texts:
                     rewritten_images = await _history_images(runtime, rows[-2])
-                selection = await runtime.foundation.generation.qualify(pin["model"], pin["reasoning_effort"])
+                selection = await runtime.foundation.generation.qualify(
+                    pin["model"], pin["reasoning_effort"],
+                    pinned_provider=pin["model_provider"] if edit_version and pin["thread_id"] else None)
                 # Persist before crossing the process boundary; no RPC retry on
                 # timeout/restart, even if the upstream created an orphan thread.
                 with sqlite3.connect(relay_db, timeout=20) as conn:
@@ -443,7 +446,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         raise
                 else:
                     native.update(await _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts,
-                                                            rewritten_images=rewritten_images))
+                                                            rewritten_images=rewritten_images, selection=selection))
                 with sqlite3.connect(relay_db, timeout=20) as conn:
                     conn.execute("UPDATE web_codex_forks SET phase='ready',native=? WHERE target=?", (json.dumps(native), target))
             with lock:
@@ -451,6 +454,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 current = store.get_session(runtime.config.store_path, session_id)
                 if not current or current["status"] != "active" or current["thread_id"] != pin["thread_id"]:
                     raise ForkError("codex_session_unavailable")
+                if edit_version and any(current[key] != value for key, value in native.get("contract", {}).items()):
+                    raise ForkError("fork_draft_changed")
                 if rewritten is not None:
                     with sqlite3.connect(relay_db) as db:
                         original = db.execute("SELECT text FROM messages WHERE id=? AND json_extract(meta,'$.api_session')=?",
