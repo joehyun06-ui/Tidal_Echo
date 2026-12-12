@@ -258,6 +258,15 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "no_canonical_user_context")
             return {"ok": True, "status": "silent", "reason": "no_canonical_user_context"}
         result["recent_messages"] = context["recent_messages"]
+        if os.environ.get("GUITING_TRACE_ENGINE")=="full":
+            from backend.trace_journal import wake_hint
+            import time
+            try:
+                hint=await asyncio.to_thread(wake_hint,_relay_database_path(),context["api_session"],time.time())
+                if hint:
+                    result["role_outlet"]=hint
+            except (RuntimeError,sqlite3.Error,ValueError,OSError):
+                pass
         result["idle_seconds"] = context["idle_seconds"]
         try:
             min_idle = int(result.get("min_contact_idle_seconds") or 0)

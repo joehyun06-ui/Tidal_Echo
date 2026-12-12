@@ -440,8 +440,15 @@ class ApiWebRuntime:
                         [{"role": "system", "content": instruction}, {"role": "user", "content": material}],
                         session_id=sid, allow_fallback=False, max_tokens=limit * 2 + 250, rewrite=True)
 
+            async def score(instruction, material, limit):
+                # Same authorized route. No fallback, no tools, separately metered.
+                with capture_scope(self.usage_collector, sid, f"mood-{mid}"):
+                    return await self.legacy.run_model(
+                        [{"role":"system","content":instruction},{"role":"user","content":material}],
+                        session_id=sid,allow_fallback=False,max_tokens=256,rewrite=True)
+
             self.providers[mid] = asyncio.create_task(prepare(self.legacy.RELAY_DB, sid, mid,
-                "api", getattr(self.legacy, "PERSONA", ""), writer))
+                "api", getattr(self.legacy, "PERSONA", ""), writer, scorer=score))
             try:
                 hint = await self.providers[mid]
             except asyncio.CancelledError:
