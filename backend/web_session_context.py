@@ -209,6 +209,8 @@ def copy_in_transaction(conn, source, target):
     # Versions resolve to the same root. Replayed forks never overwrite edits.
     if root_id(conn, target) != target:
         return
+    from .web_worlds import copy_room
+    copy_room(conn, source, target)
     value = _get(conn, source)
     inserted = conn.execute("INSERT OR IGNORE INTO web_session_context VALUES (?,?,?,?)",
                  (target, 1, json.dumps(compatible(value["config"]), ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
@@ -219,6 +221,8 @@ def copy_in_transaction(conn, source, target):
 def delete(conn, sid):
     from .web_context_budget import delete as delete_observation
     from .web_model_routing import delete as delete_routing
+    from .web_worlds import remove_room
+    remove_room(conn, sid)
     delete_observation(conn, sid)
     delete_routing(conn, sid)
     _set_sleep(conn, sid, True)
@@ -232,6 +236,10 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
         state = _get(conn, sid)
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
+        from .web_worlds import freeze
+        world = freeze(conn, sid)
+        if world:
+            value["world"] = world
         value["state"], value["relationship"] = active_fields(config, now)
         if enabled(config, "time"):
             value["time"] = web_turn_time.capture(
@@ -308,6 +316,14 @@ def prompt_parts(meta):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "world" in value:
+        from .web_worlds import prompt as world_prompt
+        if value.get("version") != CURRENT_VERSION:
+            raise ContextError("context_snapshot_invalid", 409)
+        original = dict(value)
+        world = original.pop("world")
+        fixed, tail = prompt_parts({META_KEY: original})
+        return fixed + "\n" + world_prompt(world), tail
     # Canonical relay metadata only. Bounded and fail-closed on corrupt storage.
     if (not isinstance(value, dict) or type(value.get("version")) is not int
             or value["version"] not in (1, CURRENT_VERSION)
