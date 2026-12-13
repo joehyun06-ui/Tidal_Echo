@@ -237,6 +237,8 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
         from .web_worlds import freeze
+        from . import web_relationship
+        value[web_relationship.META] = web_relationship.freeze(conn)
         world = freeze(conn, sid)
         if world:
             value["world"] = world
@@ -318,6 +320,16 @@ def prompt_parts(meta):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "remarks" in value:
+        from . import web_relationship
+        if value.get("version") != CURRENT_VERSION:
+            raise ContextError("context_snapshot_invalid", 409)
+        original = dict(value)
+        remarks = original.pop("remarks")
+        fixed, tail = prompt_parts({META_KEY: original})
+        # The native resume optimizer can shorten the fixed prefix. The tail
+        # must still supply this turn's exact current names after compaction.
+        return fixed, tail + "\n" + web_relationship.prompt(remarks)
     if isinstance(value, dict) and "world" in value:
         from .web_worlds import prompt as world_prompt
         if value.get("version") != CURRENT_VERSION:

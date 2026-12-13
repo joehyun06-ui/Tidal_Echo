@@ -35,6 +35,13 @@ def add_usage(total, value):
             add_usage(total[key], number)
 
 
+def _arguments(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise McpError('invalid_model_tools')
+    return value
+
+
 def parse_calls(values, responses=False):
     if not isinstance(values, list) or len(values) > 4:
         raise McpError('invalid_model_tools')
@@ -46,7 +53,10 @@ def parse_calls(values, responses=False):
         name, cid, raw = fn.get('name'), item.get('call_id' if responses else 'id'), fn.get('arguments')
         if not isinstance(cid, str) or not SAFE_ID.fullmatch(cid) or not isinstance(name, str) or not isinstance(raw, str) or len(raw.encode()) > 16000:
             raise McpError('invalid_model_tools')
-        args = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        if responses and item.get('status', 'completed') != 'completed':
+            raise McpError('incomplete_model_response')
+        args = json.loads(raw, object_pairs_hook=_arguments,
+                          parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if not isinstance(args, dict):
             raise McpError('invalid_model_tools')
         calls.append((cid, name, args))
@@ -94,8 +104,8 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                         output = data.get('output', [])
                         await emit(legacy._responses_text(data))
                     else:
-                        choice = data['choices'][0]
-                        if choice.get('finish_reason') not in ('stop', 'tool_calls'):
+                        choice, = data['choices']
+                        if choice.get('finish_reason') != ('tool_calls' if choice['message'].get('tool_calls') else 'stop'):
                             raise McpError('incomplete_model_response')
                         msg = choice['message']
                         output = {'role': 'assistant', 'content': msg.get('content') or None}
@@ -148,7 +158,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 raise McpError('invalid_model_response')
                             if not choices:
                                 continue
-                            if len(choices) != 1:
+                            if finished or len(choices) != 1:
                                 raise McpError('invalid_model_response')
                             choice = choices[0]; delta = choice.get('delta') or {}
                             if delta.get('content'):
@@ -166,7 +176,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                     if key in part.get('function', {}):
                                         target['function'][key] += part['function'][key]
                             if choice.get('finish_reason') is not None:
-                                if choice['finish_reason'] not in ('stop', 'tool_calls'):
+                                if choice['finish_reason'] != ('tool_calls' if calls else 'stop'):
                                     raise McpError('incomplete_model_response')
                                 finished = True
                     if not responses:
@@ -186,7 +196,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
     return text, usage, output, requested
 
 
-async def run(legacy, route, messages, context, sink):
+async def run(legacy, route, messages, context, sink, *, before_call=None):
     from .web_context_budget import usage_fields
     responses = legacy._uses_responses_api(route)
     history, all_text, usage, seen, reports, requests = list(messages), '', {}, set(), 0, 0
@@ -213,6 +223,8 @@ async def run(legacy, route, messages, context, sink):
                         'usage_complete': reports == requests, 'cache_complete': cache_complete, 'tried': []}
             if iteration == 4 or len(seen) + len(calls) > 8 or any(c[0] in seen for c in calls):
                 raise McpError('tool_limit')
+            if before_call:
+                before_call()
             history.extend(output if responses else [output])
             for cid, name, arguments in calls:
                 seen.add(cid)
@@ -221,7 +233,17 @@ async def run(legacy, route, messages, context, sink):
                                else {'role': 'tool', 'tool_call_id': cid, 'content': result})
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
+        # A route may explicitly reject function support before a first dispatch.
+        # Only a definite first-round rejection can use the legacy plain path.
+        if before_call and requests == 1 and not seen and not all_text:
+            if getattr(exc, 'outcome', None) == 'safe_to_fallback':
+                return {'outcome': 'route_unsupported'}
+            if (getattr(exc, 'outcome', None) == 'explicit_failed'
+                    and getattr(exc, 'provider_http_status', None) in (400, 422)
+                    and getattr(exc, 'provider_error_code', None) in (
+                        'tools_not_supported', 'unsupported_parameter', 'unsupported_value', 'unsupported_tools')):
+                return {'outcome': 'tools_unsupported'}
         # Never retry/fallback inference after tools may have run.
         return {'outcome': 'dispatch_uncertain', 'text': all_text, 'model': route['model'],
                 'usage': usage, 'usage_complete': False, 'tried': [], 'error': 'api_mcp_incomplete'}
@@ -241,6 +263,20 @@ async def generate(legacy, sid, mid, messages, sink, on_route, *, on_plain_route
     routes = [selected_route] if selected_route else legacy.main_chain()
     if not routes:
         raise McpError('model_unavailable')
-    route = routes[0]
-    on_route(route)
-    return await run(legacy, route, messages, context, sink)
+    if context.catalog:
+        route = routes[0]
+        on_route(route)
+        return await run(legacy, route, messages, context, sink)
+    # Internal-only Web turns keep route fallback and steering available until
+    # the first structured action. A stopped/corrected job cannot write later.
+    for route in routes:
+        (on_plain_route or on_route)(route)
+        result = await run(legacy, route, messages, context, sink, before_call=lambda: on_route(route))
+        if result['outcome'] == 'route_unsupported':
+            continue
+        if result['outcome'] == 'tools_unsupported':
+            return await legacy.run_model(messages, stream_id=f'api-gen-{mid}', session_id=sid,
+                emit_stream=True, progress_sink=sink, selected_route=route, allow_fallback=False,
+                on_route=on_plain_route or on_route)
+        return result
+    return {'outcome': 'explicit_failed', 'error': 'no_supported_model', 'usage_complete': False}
