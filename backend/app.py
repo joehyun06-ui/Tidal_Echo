@@ -2987,6 +2987,8 @@ async def app_history(request: Request, since: int = 0, limit: int = 200, sessio
                 AND {VISIBLE} ORDER BY id ASC LIMIT ?""", (since, sid, min(limit, 500))
         ).fetchall())
         deletion = state(conn, sid)
+        from .web_public_process import trace_outcomes
+        trace_outcomes(conn, sid, rows)
     return {"messages": [app_payload(m) for m in rows], **({"message_deletion": deletion} if deletion else {})}
 
 

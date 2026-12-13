@@ -294,6 +294,8 @@ class Store:
                 raise ApiGenerationError("generation_not_found", 404)
             conn.execute("UPDATE api_web_generations SET notified=1 WHERE message_id=?", (mid,))
             msg = dict(row); msg["meta"] = json.loads(msg["meta"])
+            from .web_public_process import trace_outcomes
+            trace_outcomes(conn, sid, [msg])
             return {"message": msg, "duplicate": bool(job["notified"])}
 
 

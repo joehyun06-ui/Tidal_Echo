@@ -40,7 +40,7 @@ def padded_png(label, size):
 class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixture.WebCodexForkTests.setUp
 
-    async def native_fixture(self):
+    async def native_fixture(self, *, respond=None):
         observed = []
         self.request_models = []
         self.catalog_reads = []
@@ -60,6 +60,8 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
                 n = len(observed)
                 reply = {'type':'message','id':f'item-{n}','role':'assistant','status':'completed',
                          'content':[{'type':'output_text','text':f'answer{n}','annotations':[]}]}
+                if respond is not None:
+                    reply = respond(request, n, reply)
                 response = {'id':f'response-{n}','status':'completed','output':[reply],
                             'usage':{'input_tokens':5,'output_tokens':2,'total_tokens':7}}
                 events = [{'type':'response.output_item.done','item':reply,'output_index':0},
@@ -138,18 +140,15 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_edit_stale_turn_restores_visible_prefix_and_sends_only_new_text(self):
         await self.check_edit_after_catalog_change(3)
 
-    async def test_resumed_web_context_reuses_only_recent_matching_settings(self):
+    async def start_web_chat(self, sid, respond=None):
         from types import SimpleNamespace
         from backend import codex_mcp_chat, codex_web_completion, web_session_context as ctx
         from backend.codex_canary_controller import CodexCanaryController
         from backend.codex_generation_worker import CodexGenerationEventInbox
         from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
-        from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
-
-        observed, uploads, start, _, _, selection = await self.native_fixture()
+        observed, uploads, start, _, _, selection = await self.native_fixture(respond=respond)
         inbox = CodexGenerationEventInbox()
         foundation, _ = start(inbox.on_event)
-        sid = "context-fixture"
         store.pin_session(self.db, api_session=sid, model=selection.model, model_provider="fixture",
                           reasoning_effort="high", persona_hash=hashlib.sha256(b"persona").hexdigest())
         self.runtime.relay_db = self.relay
@@ -168,12 +167,8 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             completion_callback=complete, turn_timeout_seconds=10,
             canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
         codex_mcp_chat.install(self.runtime)
-        budget = CodexBudgetObserver(self.relay, self.db)
-        foundation.runtime.scope(methods=frozenset(), notifications=NOTIFICATIONS, handler=budget.receive)
-        ctx.save(self.relay, sid, {"revision": 0, "config": {**ctx.defaults(), "tone": "合成偏好"}})
 
-        async def send(n):
-            text = "样例消息" + str(n)
+        async def dispatch(text):
             snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore")
             meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
             with sqlite3.connect(self.relay) as db:
@@ -182,6 +177,21 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             controller.admit_if_pinned(canonical_message_id=mid, api_session=sid,
                 ingress_text=text, continuity_status="empty")
             self.assertTrue(await self.runtime.worker.run_once())
+            return mid
+        return foundation, selection, observed, dispatch
+
+    async def test_resumed_web_context_reuses_only_recent_matching_settings(self):
+        from backend import web_session_context as ctx
+        from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
+        sid = "context-fixture"
+        foundation, selection, observed, dispatch = await self.start_web_chat(sid)
+        budget = CodexBudgetObserver(self.relay, self.db)
+        foundation.runtime.scope(methods=frozenset(), notifications=NOTIFICATIONS, handler=budget.receive)
+        ctx.save(self.relay, sid, {"revision": 0, "config": {**ctx.defaults(), "tone": "合成偏好"}})
+
+        async def send(n):
+            text = "样例消息" + str(n)
+            await dispatch(text)
             self.assertEqual(len(observed), n)
             self.assertEqual(observed[-1][-1][0], "user")
             actual = observed[-1][-1][1][0][1]

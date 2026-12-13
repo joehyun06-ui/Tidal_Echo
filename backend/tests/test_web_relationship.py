@@ -422,6 +422,30 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rel.get(self.path)[rel.FOR_USER],"海棠")
         self.assertEqual(self.calls,[])
 
+    async def test_direct_and_bridge_share_the_same_scope_and_one_write_limit(self):
+        bridge = await self.prepare(True)
+        args = bridge["arguments"]["arguments"]
+        direct = self.params(tool=tool.NAME, arguments=args, callId="direct")
+        for i, patch_fields in enumerate(({"threadId": "other"}, {"turnId": "other"},
+                {"arguments": {**args, "relationship_id": "0"*32}}, {"arguments": {**args, "remark": "x"*33}},
+                {"arguments": {**args, "allow_ai_change_user_remark": True}})):
+            self.assertFalse((await self.manager.handle({**direct, **patch_fields, "callId": str(i)}))["success"])
+        self.assertEqual(rel.history(self.path)["items"], [])
+        self.assertTrue((await self.manager.handle(direct))["success"])
+        self.assertFalse((await self.manager.handle(direct))["success"])
+        bridge["arguments"]["arguments"] = {**args, "remark": "再次修改"}
+        self.assertFalse((await self.manager.handle(bridge))["success"])
+        self.assertEqual(rel.get(self.path)[rel.FOR_USER], "海棠")
+        self.assertEqual(len(rel.history(self.path)["items"]), 1)
+        self.assertEqual(self.calls, [])
+
+    async def test_direct_call_cannot_overwrite_a_permission_change(self):
+        args = (await self.prepare(True))["arguments"]["arguments"]
+        rel.patch(self.path, {**token(rel.get(self.path)), rel.ALLOW: False})
+        self.assertFalse((await self.manager.handle(self.params(tool=tool.NAME, arguments=args)))["success"])
+        self.assertIsNone(rel.get(self.path)["pending"])
+        self.assertEqual(rel.history(self.path)["items"], [])
+
     async def test_native_approval_required(self):
         args=await self.prepare(False)
         result=await self.manager.handle(args)
@@ -429,6 +453,171 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("approval_required",result["contentItems"][0]["text"])
         self.assertEqual(rel.get(self.path)[rel.FOR_USER],"")
         self.assertEqual(rel.decide(self.path,proposal(rel.get(self.path)))[rel.FOR_USER],"海棠")
+
+
+class NativeRemarkWireTests(unittest.IsolatedAsyncioTestCase):
+    # Real pinned App Server, temporary home, local fake Responses endpoint.
+    from backend.tests.test_codex_image_deletion_native import NativeImageDeletionTests as _Native
+    setUp = _Native.setUp
+    native_fixture = _Native.native_fixture
+    start_web_chat = _Native.start_web_chat
+
+    @patch.dict(os.environ, GUITING_INNER_TRACE="0")
+    async def test_direct_tool_on_wire_approval_then_autonomous_and_plain_text(self):
+        await self.check_wire(False)
+
+    @patch.dict(os.environ, GUITING_INNER_TRACE="0")
+    async def test_existing_two_tool_thread_after_restart_uses_bridge_without_plugins(self):
+        await self.check_wire(True)
+
+    @patch.dict(os.environ, GUITING_INNER_TRACE="0")
+    async def test_pre_bridge_opt_in_preserves_visible_chat_without_inference(self):
+        await self.check_wire(False, legacy=True)
+
+    async def enable_legacy(self, sid, manager, requests, tid):
+        import asyncio
+        import threading
+        from backend import codex_generation_store as jobs, web_mcp_chat_routes as api_routes
+        def auth(request):
+            if request.headers.get("authorization") != "synthetic":
+                raise HTTPException(401)
+        def contents():
+            with sqlite3.connect(self.relay) as db, sqlite3.connect(self.db) as native:
+                return (db.execute("SELECT * FROM messages ORDER BY id").fetchall(),
+                        native.execute("SELECT api_session FROM codex_sessions ORDER BY api_session").fetchall(),
+                        native.execute("SELECT * FROM codex_generation_jobs ORDER BY id").fetchall())
+        original = contents()
+        authz = {"authorization": "synthetic"}
+        app = FastAPI()
+        sessions = SimpleNamespace(row_for_session=lambda s: {"provider": "codex"} if s == sid else None)
+        integration = SimpleNamespace(_session_lock=threading.RLock(), session_authority=sessions)
+        api_routes.install_loop(app, SimpleNamespace(RELAY_DB=self.relay, check_internal_auth=auth), integration, self.runtime)
+        loop = asyncio.get_running_loop()
+        relay = FastAPI()
+        def proxy(path, method, body):
+            pending = inner.request(method, path, json=body, headers=authz)
+            response = asyncio.run_coroutine_threadsafe(pending, loop).result(timeout=15)
+            if not response.is_success:
+                raise HTTPException(response.status_code)
+            return response.json()
+        api_routes.install_relay(SimpleNamespace(app=relay, check_auth=auth, loop_json=proxy))
+        async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loop") as inner,
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=relay), base_url="http://relay") as client):
+            path = "/app/sessions/" + sid + "/mcp"
+            enable = path + "/enable-tools"
+            self.assertFalse(manager.supported(sid))
+            self.assertEqual((await client.post(enable,json={})).status_code, 401)
+            self.assertEqual((await inner.post(enable.replace("/app/", "/loop/"), json={})).status_code, 401)
+            body = {"enable_tools": (await client.get(path,headers=authz)).json()["tool_upgrade_revision"]}
+            self.assertEqual((await client.post(enable.replace(sid,"other"), headers=authz, json=body)).status_code,409)
+            async def post(data):
+                return await client.post(enable,headers=authz,json=data)
+            self.assertEqual((await post({})).status_code,409)
+            self.assertEqual((await post(dict(body,allow_ai_change_user_remark=True))).status_code,409)
+            manager.active = {"id": 42}
+            self.assertEqual((await post(body)).status_code,409)
+            manager.active = None
+            with patch.object(self.runtime.foundation.generation, "append_text_history", side_effect=OSError()):
+                self.assertFalse((await post(body)).is_success)
+            self.assertEqual(jobs.get_session(self.db,sid)["thread_id"], tid)
+            self.assertEqual(original, contents())
+            append = self.runtime.foundation.generation.append_text_history
+            async def raced(*args):
+                await append(*args)
+                with sqlite3.connect(self.relay) as db:
+                    db.execute("UPDATE messages SET text='revised' WHERE id=?", (original[0][-1][0],))
+            with patch.object(self.runtime.foundation.generation, "append_text_history", side_effect=raced):
+                self.assertEqual((await post(body)).status_code, 409)
+            self.assertEqual(jobs.get_session(self.db,sid)["thread_id"], tid)
+            with sqlite3.connect(self.relay) as db:
+                db.execute("UPDATE messages SET text=? WHERE id=?", (original[0][-1][4], original[0][-1][0]))
+            response = await post(body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["supported"])
+            self.assertTrue(manager.supported(sid))
+            self.assertEqual((await post(body)).status_code, 409)
+            self.assertEqual(original, contents())
+            self.assertEqual(len(requests), 1)
+            self.assertFalse(rel.get(self.relay)[rel.ALLOW])
+            self.assertNotEqual(jobs.get_session(self.db,sid)["thread_id"], tid)
+            jobs.initialize(self.db)
+
+    async def check_wire(self, bridge, *, legacy=False):
+        from backend import codex_generation_store as jobs
+        sid = "remark-wire"
+        v = rel.get(self.relay)
+        rid = v["relationship_id"]
+        self.addCleanup(rel._PENDING.pop, rid, None)
+        requests = []
+        calls = []
+
+        def respond(request, n, reply):
+            requests.append(request)
+            if not calls:
+                reply["content"][0]["text"] = "我已经把备注改成别的了。"
+                return reply
+            name, args = calls.pop(0)
+            return dict(type="function_call", id=f"fc_{n}", call_id=f"call_{n}", name=name,
+                        arguments=json.dumps(args), status="completed")
+
+        foundation, _, _, send = await self.start_web_chat(sid, respond)
+        manager = self.runtime.chat_mcp
+        if legacy:
+            foundation.generation.install_chat_mcp(None)
+            await send("原窗的第一条消息")
+            foundation.generation.install_chat_mcp(manager)
+            self.assertEqual(requests[-1]["tools"], [])
+            await self.enable_legacy(sid, manager, requests, jobs.get_session(self.db, sid)["thread_id"])
+        elif bridge:
+            old = [x for x in manager.definitions() if x["name"] != tool.NAME]
+            with patch.object(manager, "definitions", return_value=old), patch.object(manager, "turn_guide", return_value=None):
+                await send("升级前的消息")
+        else:
+            await send("普通聊天")
+        self.assertEqual(rel.history(self.relay)["items"], [])
+        tid = jobs.get_session(self.db, sid)["thread_id"]
+        self.assertTrue(tid)
+        await foundation.runtime._fail_process("codex_app_server_unavailable", owner=foundation.runtime._process)
+
+        async def change(remark, status):
+            start = len(requests)
+            args = dict(relationship_id=rid, remark=remark)
+            if bridge:
+                calls.extend([("guiting_plugin_list", {}),
+                              ("guiting_plugin_call", {"name": tool.NAME, "arguments": args})])
+            else:
+                calls.append((tool.NAME, args))
+            await send("修改我的备注")
+            self.assertFalse(calls)
+            sent = requests[start]
+            if legacy:
+                self.assertIn("原窗的第一条消息", str(sent["input"]))
+            names = {x.get("name") for x in sent["tools"]}
+            self.assertEqual(names, {"guiting_plugin_list", "guiting_plugin_call"} | (set() if bridge else {tool.NAME}))
+            self.assertNotIn(rid, str(sent["tools"]))
+            guide = [m for m in sent["input"] if m.get("role") == "developer" and "guiting_remarks" in str(m)]
+            self.assertTrue(guide)
+            self.assertIn("guiting_plugin_call", str(guide))
+            self.assertNotIn(rid, str(guide))
+            self.assertIn(rid, str(sent["input"]))
+            self.assertEqual(len(requests)-start, 3 if bridge else 2)
+            if bridge:
+                self.assertIn(tool.NAME, requests[start+1]["input"][-1]["output"])
+            result = json.loads(requests[-1]["input"][-1]["output"])
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["executed"], status == "success")
+            self.assertEqual(jobs.get_session(self.db, sid)["thread_id"], tid)
+
+        await change("星光", "approval_required")
+        self.assertEqual(rel.get(self.relay)[rel.FOR_USER], "")
+        self.assertEqual(rel.history(self.relay)["items"], [])
+        rel.decide(self.relay, proposal(rel.get(self.relay)))
+        rel.patch(self.relay, {**token(rel.get(self.relay)), rel.ALLOW: True})
+        await change("晚风", "success")
+        self.assertEqual(rel.get(self.relay)[rel.FOR_USER], "晚风")
+        self.assertEqual([(x["new_value"], x["approved_by_user"]) for x in rel.history(self.relay)["items"]],
+                         [("晚风", False), ("星光", True)])
+        self.assertEqual(manager.store.actions(sid)["actions"], [])
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):

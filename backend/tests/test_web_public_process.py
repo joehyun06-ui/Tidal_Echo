@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from backend.tests._support import NoNetworkMixin, load_app, request
-from backend.web_public_process import add_live_facts, snapshot, timing
+from backend.web_public_process import add_live_facts, snapshot, timing, trace_outcomes
 
 
 class ProcessFactsTests(unittest.TestCase):
@@ -16,6 +16,32 @@ class ProcessFactsTests(unittest.TestCase):
         self.source = dict(channel="web", source="relay", api_session="a", transcribed=True,
                            attachments=[dict(kind="image", url="secret")],
                            web_context_v1=dict(version=1, state="secret", time="secret", relationship=None))
+
+    def test_only_matching_completed_replies_receive_a_closed_trace_status(self):
+        self.db.execute('CREATE TABLE messages(id INTEGER PRIMARY KEY, direction, kind, meta)')
+        self.db.execute("INSERT INTO messages VALUES(42,'in','user',?)", (json.dumps(self.source),))
+        def outcome(**patch):
+            meta = dict(api_session="a", provider="api", source="api_generation", channel="web",
+                        generation_id="api-gen-42", reply_to="42", finish_reason="completed",
+                        public_process=dict(version=1, provider="api", question_id=42, trace_writing="forged"))
+            meta.update(patch)
+            trace_outcomes(self.db, "a", [dict(direction="out", kind="reply", meta=meta)])
+            return meta["public_process"].get("trace_writing")
+        self.assertIsNone(outcome())  # no journal
+        self.db.execute("CREATE TABLE trace_observations(mid INTEGER PRIMARY KEY, sid, writing, snapshot)")
+        self.db.execute("INSERT INTO trace_observations VALUES(42,'b','timeout','secret')")
+        self.assertIsNone(outcome())
+        for writing in ("skip", "empty", "invalid", "timeout", "valid", "secret", None):
+            self.db.execute("UPDATE trace_observations SET sid='a',writing=?", (writing,))
+            self.assertEqual(outcome(), writing if writing != "secret" else None)
+        self.db.execute("UPDATE trace_observations SET writing='valid'")
+        for patch in (dict(version_copy=True), dict(branch_origin="x"), dict(web_deleted=True),
+                      dict(generation_id="api-gen-43"), dict(reply_to="41"),
+                      dict(finish_reason="failed"), dict(finish_reason="interrupted"),
+                      dict(api_session="b"), dict(source="web_rewrite"), dict(thought_id="a"*32)):
+            self.assertIsNone(outcome(**patch), patch)
+        self.db.execute("UPDATE messages SET meta=json_set(meta,'$.web_deleted',1)")
+        self.assertIsNone(outcome())
 
     def test_scope_order_and_closed_fields(self):
         def facts():
@@ -69,6 +95,49 @@ class ProcessFactsTests(unittest.TestCase):
 
 
 class ProcessStreamTests(NoNetworkMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_api_and_codex_trace_outcomes_match_history_without_writing_back(self):
+        from backend.api_web_generation import Store
+        from backend.codex_web_completion import complete_codex_web_generation
+        from backend.trace_journal import install_tables
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        relay = load_app(temp.name, telegram=False)
+        store = Store(relay.DB_PATH)
+        store.initialize()
+        sid = "fixture"
+        source = dict(api_session=sid, channel="web", source="relay")
+        def record(mid, writing):
+            with relay.db() as conn:
+                install_tables(conn)
+                conn.execute("INSERT INTO trace_observations VALUES(?,?,0,'digest','[]','ok',?,'active',0,'secret')",
+                             (mid, sid, writing))
+        mid = store.accept(sid, "hello", source)["id"]
+        self.assertTrue(store.claim(sid, mid, "hello"))
+        record(mid, "timeout")
+        store.finish(sid, mid, status="completed", text="reply")
+        api = store.notification(sid, mid)["message"]
+        mid = relay.save_message("in", "user", "again", {**source, "provider": "codex"})["id"]
+        record(mid, "skip")
+        def callback():
+            return complete_codex_web_generation(relay.DB_PATH, callback_identity="cb",
+                generation_id=f"codex-gen-{mid}", client_message_id="client", api_session=sid,
+                reply_to=mid, text="reply", ts="2026-12-13T00:00:00Z")["message"]
+        codex = callback()
+        self.assertEqual(callback(), codex)
+        def status(m):
+            return m["meta"]["public_process"].get("trace_writing")
+        self.assertEqual([status(api), status(codex)], ["timeout", "skip"])
+        url = "/app/history?session_id=fixture"
+        self.assertEqual((await request(relay, "GET", url)).status_code, 401)
+        auth = {"Authorization": "Bearer test-relay-secret"}
+        history = await request(relay, "GET", url, headers=auth)
+        self.assertNotIn("secret", history.text)
+        self.assertEqual([status(m) for m in history.json()["messages"] if m["kind"] == "reply"], ["timeout", "skip"])
+        with relay.db() as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM messages WHERE meta LIKE '%trace_writing%'").fetchone())
+            conn.execute("DELETE FROM trace_observations")
+        self.assertNotIn("trace_writing", (await request(relay, "GET", url, headers=auth)).text)
+
     async def test_only_explicit_summaries_reach_stream_or_history(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

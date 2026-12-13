@@ -43,8 +43,12 @@ def install_loop(app, legacy, integration, runtime=None):
                 if not runtime.chat_mcp.supported(sid):
                     if method != 'GET':
                         raise SettingsError('mcp_provider_not_supported', 409)
+                    upgrade = {}
+                    if kind == 'settings' and hasattr(runtime, 'foundation'):
+                        from .web_codex_tool_upgrade import offer
+                        upgrade['tool_upgrade_revision'] = offer(runtime, sid)
                     return {'ok': True, 'contract_version': 1, 'api_session': sid, 'supported': False,
-                            'reason': 'codex_new_session_required', 'actions': []}
+                            'reason': 'codex_new_session_required', 'actions': [], **upgrade}
             elif row['provider'] != 'api':
                 if method != 'GET':
                     raise SettingsError('mcp_provider_not_supported', 409)
@@ -59,7 +63,14 @@ def install_loop(app, legacy, integration, runtime=None):
         legacy.check_internal_auth(request)
         try:
             body = None if request.method == 'GET' else await body_of(request)
-            value = await asyncio.to_thread(operation, sid, kind, request.method, body, aid)
+            if kind == 'upgrade':
+                from .web_codex_tool_upgrade import enable
+                if not ID.fullmatch(sid) or runtime is None or not runtime.generation_enabled:
+                    raise SettingsError('mcp_provider_not_supported', 409)
+                async with asyncio.timeout(25):
+                    value = await enable(integration, runtime, sid, body)
+            else:
+                value = await asyncio.to_thread(operation, sid, kind, request.method, body, aid)
             return JSONResponse(value, headers=HEADERS)
         except SettingsError as exc:
             return response_error(exc)
@@ -69,6 +80,9 @@ def install_loop(app, legacy, integration, runtime=None):
     @app.api_route('/loop/sessions/{session_id}/mcp', methods=['GET', 'PUT'])
     async def config(session_id: str, request: Request):
         return await handle(session_id, request)
+    @app.post('/loop/sessions/{session_id}/mcp/enable-tools')
+    async def enable_tools(session_id: str, request: Request):
+        return await handle(session_id, request, 'upgrade')
     @app.get('/loop/sessions/{session_id}/mcp/actions')
     async def actions(session_id: str, request: Request):
         return await handle(session_id, request, 'actions')
@@ -101,6 +115,9 @@ def install_relay(relay):
     @relay.app.api_route('/app/sessions/{session_id}/mcp', methods=['GET', 'PUT'])
     async def config(session_id: str, request: Request):
         return await handle(session_id, request)
+    @relay.app.post('/app/sessions/{session_id}/mcp/enable-tools')
+    async def enable_tools(session_id: str, request: Request):
+        return await handle(session_id, request, '/enable-tools')
     @relay.app.get('/app/sessions/{session_id}/mcp/actions')
     async def actions(session_id: str, request: Request):
         return await handle(session_id, request, '/actions')
