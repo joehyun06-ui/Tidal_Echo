@@ -177,6 +177,10 @@ def complete_codex_web_generation(
                 conn.execute("COMMIT")
                 return {"message": existing, "duplicate": True}
             from .web_public_process import snapshot
+            from .web_model_routing import receipt
+            route_receipt = receipt(source_meta)
+            if route_receipt:
+                meta["model_route"] = route_receipt
             facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing)
             if facts:
                 meta["public_process"] = facts

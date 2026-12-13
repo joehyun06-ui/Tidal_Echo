@@ -193,6 +193,9 @@ class CodexGenerationWorker:
             raise CodexGenerationError("codex_generation_input_contract_changed")
         return text
 
+    async def _turn_selection(self, job, session, *, recovery=False):
+        return {}
+
     async def _process(self, job: Mapping[str, object]) -> None:
         job_id = int(job["id"])
         session = store.get_session(self.store_path, str(job["api_session"]))
@@ -208,8 +211,13 @@ class CodexGenerationWorker:
 
         async with self.activity_gate.generation():
             session = store.get_session(self.store_path, str(job["api_session"])) or session
+            try:
+                selection = await self._turn_selection(job, session)
+            except CodexGenerationError as exc:
+                store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+                return
             if not session.get("thread_id"):
-                ok = await self._create_thread(job, session, persona)
+                ok = await self._create_thread(job, {**session, **selection}, persona)
                 if not ok:
                     return
                 session = store.get_session(self.store_path, str(job["api_session"])) or session
@@ -220,7 +228,7 @@ class CodexGenerationWorker:
                     category="codex_generation_provider_contract_changed",
                 )
                 return
-            await self._dispatch_turn(job_id, session, text, persona)
+            await self._dispatch_turn(job_id, {**session, **selection}, text, persona)
 
     async def _create_thread(
         self,
@@ -355,7 +363,12 @@ class CodexGenerationWorker:
             store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
             return
         async with self.activity_gate.generation():
-            await self._reconcile_and_maybe_deliver(job_id, session, persona, None)
+            try:
+                selection = await self._turn_selection(job, session, recovery=True)
+            except CodexGenerationError as exc:
+                store.mark_failed(self.store_path, job_id=job_id, category=exc.category)
+                return
+            await self._reconcile_and_maybe_deliver(job_id, {**session, **selection}, persona, None)
 
     async def _reconcile_and_maybe_deliver(
         self,

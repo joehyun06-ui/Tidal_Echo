@@ -67,6 +67,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
             # durable thread.  Resume is the pinned App Server contract for rejoining it and makes
             # subsequent turn notifications observable again.
             try:
+                session = {**session, **await self._turn_selection(job, session)}
                 page = await self.protocol.resume_thread(
                     thread_id=str(session["thread_id"]),
                     model=str(session["model"]),
