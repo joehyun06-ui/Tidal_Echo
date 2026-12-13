@@ -164,9 +164,16 @@ def save(path, sid, body):
                         not before["state_enabled"] and config["state_enabled"])):
                 raise ContextError("context_revision_conflict", 409)
             config.update({key: before[key] for key in EXTENSION})
-        conn.execute("INSERT OR REPLACE INTO web_session_context VALUES (?,?,?,?)",
-                     (previous["root_id"], previous["revision"] + 1, json.dumps(compatible(config), ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
-        return _get(conn, sid)
+        return write_in_transaction(conn, previous, config)
+
+
+def write_in_transaction(conn, previous, config):
+    """The caller holds the SQLite write lock and checked the reviewed revision."""
+    root = previous["root_id"]
+    conn.execute("INSERT OR REPLACE INTO web_session_context VALUES (?,?,?,?)",
+                 (root, previous["revision"] + 1, json.dumps(compatible(config), ensure_ascii=False),
+                  datetime.now(timezone.utc).isoformat()))
+    return _get(conn, root)
 
 
 def copy_branch(path, source, target):

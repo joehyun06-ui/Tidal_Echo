@@ -322,6 +322,8 @@ def purge_messages(
             _raise(DELETE_JOB_ACTIVE)
         from .web_session_context import delete as delete_context
         delete_context(conn, session_id)
+        from .web_branch_map import forget
+        forget(conn, session_id)
         rows = _target_messages(conn, session_id)
         ids = [int(row["id"]) for row in rows]
         candidates, draft_uploads = _branch_uploads(conn, session_id, rows, live_targets)

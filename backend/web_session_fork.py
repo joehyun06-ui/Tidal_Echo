@@ -136,6 +136,9 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             conn.execute("INSERT INTO web_session_forks VALUES (?,?)", (target, fingerprint))
             from .web_session_context import copy_in_transaction
             copy_in_transaction(conn, session_id, target)
+            if mode == "branch" and rewritten_reply is None:
+                from .web_branch_map import record
+                record(conn, target, session_id, message_id, fingerprint)
             for row in rows:
                 original = json.loads(row["meta"])
                 meta = {"api_session": target, "source": "web_fork", "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
@@ -156,5 +159,7 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
                 conn.execute("DELETE FROM messages WHERE json_extract(meta,'$.api_session')=?", (target,))
                 conn.execute("DELETE FROM web_session_forks WHERE target=?", (target,))
                 conn.execute("DELETE FROM web_session_context WHERE root_id=?", (target,))
+                from .web_branch_map import forget
+                forget(conn, target)
             raise
     return {"ok": True, "created": new, "duplicate": False}

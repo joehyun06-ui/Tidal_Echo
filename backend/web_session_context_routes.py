@@ -5,15 +5,20 @@ from urllib.parse import quote
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
 from . import web_session_context as context
+from . import web_branch_map as branches
 from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
 def install_loop(app, legacy, integration):
-    def operation(sid, body=None, *, write=False, identity_only=False):
+    def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None):
         try:
             with integration._session_lock:
                 if not integration.session_authority.row_for_session(sid):
                     raise context.ContextError("context_session_unavailable", 404)
+                if branch_map:
+                    if write:
+                        return branches.merge(legacy.RELAY_DB, integration.session_authority, sid, source, body)
+                    return branches.read(legacy.RELAY_DB, integration.session_authority, sid, source)
                 if identity_only:
                     return context.review_identity(legacy.RELAY_DB, sid)
                 value = context.save(legacy.RELAY_DB, sid, body) if write else context.get(legacy.RELAY_DB, sid)
@@ -40,6 +45,22 @@ def install_loop(app, legacy, integration):
         legacy.check_internal_auth(request)
         return operation(session_id, identity_only=True)
 
+    @app.get("/loop/sessions/{session_id}/branch-map")
+    async def branch_map(session_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        return operation(session_id, branch_map=True)
+
+    @app.get("/loop/sessions/{session_id}/branch-merge/{source_id}")
+    async def review_merge(session_id: str, source_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        return operation(session_id, branch_map=True, source=source_id)
+
+    @app.post("/loop/sessions/{session_id}/branch-merge/{source_id}")
+    async def merge(session_id: str, source_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        return operation(session_id, await legacy.read_internal_json(request),
+                         write=True, branch_map=True, source=source_id)
+
 
 def install_relay(relay):
     if getattr(relay, "_WEB_SESSION_CONTEXT_INSTALLED", False):
@@ -62,6 +83,22 @@ def install_relay(relay):
     async def identity(session_id: str, request: Request):
         relay.check_auth(request)
         payload = await asyncio.to_thread(relay.loop_json, f"/loop/sessions/{quote(session_id, safe='')}/context/identity")
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
+
+    @relay.app.get("/app/sessions/{session_id}/branch-map")
+    async def branch_map(session_id: str, request: Request):
+        relay.check_auth(request)
+        path = f"/loop/sessions/{quote(session_id, safe='')}/branch-map"
+        payload = await asyncio.to_thread(relay.loop_json, path)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
+
+    @relay.app.get("/app/sessions/{session_id}/branch-merge/{source_id}")
+    @relay.app.post("/app/sessions/{session_id}/branch-merge/{source_id}")
+    async def branch_merge(session_id: str, source_id: str, request: Request):
+        relay.check_auth(request)
+        path = f"/loop/sessions/{quote(session_id, safe='')}/branch-merge/{quote(source_id, safe='')}"
+        body = await request.json() if request.method == "POST" else None
+        payload = await asyncio.to_thread(relay.loop_json, path, method=request.method, body=body)
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     original = relay.dispatch_human_message
