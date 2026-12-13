@@ -101,11 +101,22 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
             parts.append({'type':'image_url','image_url':{'url':f'data:{image.mime};base64,'+base64.b64encode(data).decode('ascii')}})
         messages[-1] = {'role':'user','content':parts}
     from .codex_canary_ingress import read_web_message
-    from .web_session_context import prompt
+    from .web_history_budget import roll_history
+    from .web_session_context import prompt_parts
     _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
-    background = prompt(meta)
-    if background:
-        messages.insert(len(messages) - 1, {"role": "user", "content": background})
+    fixed, tail = prompt_parts(meta)
+    if fixed:
+        # Only new Web snapshots opt into the compact layout. History is
+        # already filtered by session, deletion, before_id and history_n.
+        count = roll_history(messages, evidence["history_messages"], text)
+        if count:
+            evidence["history_excerpted"] = count
+        if len(messages) > 2 and messages[0]["role"] == "system":
+            messages.insert(1, {"role": "user", "content": fixed})
+        else:
+            tail = fixed + "\n" + tail
+    if tail:
+        messages.insert(len(messages) - 1, {"role": "user", "content": tail})
     return messages
 
 
@@ -487,6 +498,8 @@ class ApiWebRuntime:
                     api = {"runtime": "api_loop", "model": out.get("model"), "usage": out.get("usage") or {},
                            "fallback_from": out.get("tried") or [], "session": sid,
                            "usage_complete": not correction.directions and out.get("usage_complete", True)}
+                    if out.get("cache_complete") is False:
+                        api["cache_complete"] = False
                     self.store.finish(sid, mid, status="completed" if success else "failed",
                         text=(out.get("text") or '') if success else partial, api=api,
                         evidence={**evidence, "corrections": len(correction.directions)},

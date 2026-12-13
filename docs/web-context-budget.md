@@ -20,3 +20,10 @@ References checked 2026-10-12:
 - https://github.com/openai/codex/blob/rust-v0.160.0/codex-rs/protocol/src/protocol.rs (`tokens_in_context_window`, `percent_of_context_window_remaining`)
 
 Next checklist slice: user-triggered compaction with durable asynchronous operation state and continuation packs. This release does not claim those controls are implemented.
+
+Optional usage.cached_input_tokens represents a reported subset of input.
+The budget reader checks the native last.cachedInputTokens or the API
+input/prompt details and explicit cache-hit fields. It omits unknown,
+inconsistent, out-of-range or incomplete values. Multi-request API tool
+rounds require a cache counter on every request. Cached tokens are never
+added to the input, subtracted from occupancy, or mapped to a quota.

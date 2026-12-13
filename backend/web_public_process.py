@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from .web_context_budget import counter
+from .web_session_context import META_KEY, CURRENT_VERSION
 
 _TOOL_STATES = frozenset(("pending", "approved", "executing", "completed", "failed",
                           "denied", "cancelled", "expired", "unknown"))
@@ -59,13 +60,13 @@ def snapshot(conn, provider, sid, mid, source, *, details=None):
         info["images"] = sum(isinstance(a, dict) and a.get("kind") == "image" for a in attachments)
     if source.get("transcribed") is True:
         info["transcript"] = True
-    context = source.get("web_context_v1")
-    if isinstance(context, dict) and context.get("version") == 1:
+    context = source.get(META_KEY)
+    if isinstance(context, dict) and context.get("version") in (1, CURRENT_VERSION):
         info["context"] = [k for k in ("state", "relationship", "time") if context.get(k)]
     info.update(_tools(conn, provider, sid, mid))
     details = details if isinstance(details, dict) else {}
     if provider == "api":
-        for key in ("history_messages", "history_images", "omitted_groups", "corrections"):
+        for key in ("history_messages", "history_images", "omitted_groups", "history_excerpted", "corrections"):
             if counter(details.get(key)) is not None:
                 info[key] = details[key]
     else:

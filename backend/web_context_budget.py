@@ -35,6 +35,22 @@ def usage_fields(value, *, codex=False):
         number = counter(next((value[n] for n in names if n in value), None))
         if number is not None:
             result[key] = number
+    # A cache read is a subset of input. Do not assume that an omitted or
+    # inconsistent counter means zero (or anything about subscription quota).
+    if "input_tokens" in result:
+        fields = ("cachedInputTokens",) if codex else ("prompt_cache_hit_tokens",)
+        hits = [counter(value[key]) for key in fields if key in value]
+        if not codex:
+            for key in ("input_tokens_details", "prompt_tokens_details"):
+                details = value.get(key)
+                if isinstance(details, dict) and "cached_tokens" in details:
+                    hits.append(counter(details["cached_tokens"]))
+            if hits and "prompt_cache_miss_tokens" in value:
+                miss = counter(value["prompt_cache_miss_tokens"])
+                if miss is None or hits[0] != result["input_tokens"] - miss:
+                    hits.clear()
+        if hits and len(set(hits)) == 1 and hits[0] is not None and hits[0] <= result["input_tokens"]:
+            result["cached_input_tokens"] = hits[0]
     return result
 
 
@@ -148,6 +164,8 @@ def read(path, sid, provider, *, epoch=None):
             message_id = None
             if meta.get("source") == "api_generation" and isinstance(api, dict):
                 result["usage"] = usage_fields(api.get("usage"))
+                if api.get("usage_complete", True) is not True or api.get("cache_complete", True) is not True:
+                    result["usage"].pop("cached_input_tokens", None)
                 result["observed_at"] = row["ts"] if result["usage"] else None
                 model = api.get("model")
                 result["model"] = model[:160] if isinstance(model, str) else None

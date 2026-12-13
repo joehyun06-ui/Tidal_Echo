@@ -23,6 +23,9 @@ from .codex_generation_protocol import CodexGenerationError
 class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
     """Rejoin an already-bound durable thread before dispatching its next turn."""
 
+    async def _resumed_input(self, job, session, text, page):
+        return text
+
     async def _process(self, job: Mapping[str, object]) -> None:
         job_id = int(job["id"])
         session = store.get_session(self.store_path, str(job["api_session"]))
@@ -64,7 +67,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
             # durable thread.  Resume is the pinned App Server contract for rejoining it and makes
             # subsequent turn notifications observable again.
             try:
-                await self.protocol.resume_thread(
+                page = await self.protocol.resume_thread(
                     thread_id=str(session["thread_id"]),
                     model=str(session["model"]),
                     model_provider=str(session["model_provider"]),
@@ -83,6 +86,7 @@ class ResubscribingCodexGenerationWorker(ReliableCodexGenerationWorker):
                 )
                 return
 
+            text = await self._resumed_input(job, session, text, page)
             await self._dispatch_turn(job_id, session, text, persona)
 
 
