@@ -80,6 +80,8 @@ def install_relay(relay):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_relay(relay)
     web_world_routes.install_relay(relay)
+    from . import web_nest
+    web_nest.install_relay(relay)
 
     @relay.app.get("/app/sessions/{session_id}/context")
     async def read(session_id: str, request: Request):
