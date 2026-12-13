@@ -10,11 +10,13 @@ from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
 def install_loop(app, legacy, integration):
-    def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None):
+    def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None, clock=False, tz=None):
         try:
             with integration._session_lock:
                 if not integration.session_authority.row_for_session(sid):
                     raise context.ContextError("context_session_unavailable", 404)
+                if clock:
+                    return context.clock_preview(legacy.RELAY_DB, sid, tz)
                 if branch_map:
                     if write:
                         return branches.merge(legacy.RELAY_DB, integration.session_authority, sid, source, body)
@@ -39,6 +41,11 @@ def install_loop(app, legacy, integration):
     async def update(session_id: str, request: Request):
         legacy.check_internal_auth(request)
         return operation(session_id, await legacy.read_internal_json(request), write=True)
+
+    @app.get("/loop/sessions/{session_id}/context/clock")
+    async def clock(session_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        return operation(session_id, clock=True, tz=request.query_params.get("timezone"))
 
     @app.get("/loop/sessions/{session_id}/context/identity")
     async def identity(session_id: str, request: Request):
@@ -79,6 +86,16 @@ def install_relay(relay):
         payload = await asyncio.to_thread(relay.loop_json, f"/loop/sessions/{quote(session_id, safe='')}/context", method="PATCH", body=body)
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
+    @relay.app.get("/app/sessions/{session_id}/context/clock")
+    async def clock(session_id: str, request: Request):
+        relay.check_auth(request)
+        path = f"/loop/sessions/{quote(session_id, safe='')}/context/clock"
+        tz = request.query_params.get("timezone", "")
+        if tz and len(tz) <= 80:
+            path += "?timezone=" + quote(tz, safe="")
+        payload = await asyncio.to_thread(relay.loop_json, path)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
+
     @relay.app.get("/app/sessions/{session_id}/context/identity")
     async def identity(session_id: str, request: Request):
         relay.check_auth(request)
@@ -105,7 +122,9 @@ def install_relay(relay):
     async def dispatch(text, *, attachments=None, api_session='', existing_message=None, route=True, extra_meta=None):
         if route and existing_message is None and api_session and relay.brain_target() == 'loop' and extra_meta and extra_meta.get('channel') == 'web' and extra_meta.get('source') == 'relay':
             try:
-                snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'))
+                private = extra_meta.get('private') or extra_meta.get('whisper')
+                snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'),
+                                            text=None if private else text)
                 extra_meta = {**extra_meta, context.META_KEY: snapshot}
                 extra_meta.pop('client_timezone', None)
             except (context.ContextError, sqlite3.Error, OSError):
