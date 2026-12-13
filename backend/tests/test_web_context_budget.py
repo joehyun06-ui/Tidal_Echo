@@ -49,6 +49,24 @@ class ContextBudgetTests(unittest.TestCase):
         for invalid in (True,-1,1.5,'12',2**53):
             self.assertIsNone(counter(invalid))
 
+    def test_cache_read_is_scoped_to_the_latest_report_and_requires_complete_usage(self):
+        self.event(tokenUsage={"last":{"inputTokens":100,"cachedInputTokens":60,"totalTokens":110},
+                               "total":{"cachedInputTokens":9999},"modelContextWindow":1000})
+        self.assertEqual(self.value()["usage"]["cached_input_tokens"], 60)
+        self.assertEqual(self.value()["used_percent_estimate"], 11)
+        self.event()
+        self.assertNotIn("cached_input_tokens", self.value()["usage"])
+        for complete, cached in [(True, True), (True, False), (False, True)]:
+            meta = dict(api_session="a", source="api_generation", reply_to="1",
+                        api=dict(usage_complete=complete, cache_complete=cached,
+                                 usage={"input_tokens":120,"input_tokens_details":{"cached_tokens":61}}))
+            with sqlite3.connect(self.db) as conn:
+                conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES('now','out','reply','a',?)",
+                             (json.dumps(meta),))
+            value = read(self.db, "a", "api")
+            self.assertEqual(value["usage"].get("cached_input_tokens"), 61 if complete and cached else None)
+            self.assertEqual(value["usage"]["input_tokens"], 120)
+
     def test_no_cross_thread_turn_branch_or_deleted_source(self):
         for changed in ({'threadId':'other'}, {'turnId':'other'}, {'threadId':False}):
             self.event(**changed)

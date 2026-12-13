@@ -181,6 +181,13 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
+    async def _resumed_input(self, job, session, text, page):
+        # Reuse only material confirmed on the already required resume page.
+        # Admission, recovery and the canonical digest retain the full input.
+        from .web_codex_context import resumed_input
+        return await asyncio.to_thread(resumed_input, self.runtime.relay_db, self.store_path,
+                                       job, session, text, page)
+
     async def _dispatch_turn(self, job_id, session, text, persona):
         # Both new and resumed threads arrive here after canonical digest checks.
         from dataclasses import replace

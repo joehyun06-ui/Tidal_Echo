@@ -138,6 +138,67 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_edit_stale_turn_restores_visible_prefix_and_sends_only_new_text(self):
         await self.check_edit_after_catalog_change(3)
 
+    async def test_resumed_web_context_reuses_only_recent_matching_settings(self):
+        from types import SimpleNamespace
+        from backend import codex_mcp_chat, codex_web_completion, web_session_context as ctx
+        from backend.codex_canary_controller import CodexCanaryController
+        from backend.codex_generation_worker import CodexGenerationEventInbox
+        from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
+        from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
+
+        observed, uploads, start, _, _, selection = await self.native_fixture()
+        inbox = CodexGenerationEventInbox()
+        foundation, _ = start(inbox.on_event)
+        sid = "context-fixture"
+        store.pin_session(self.db, api_session=sid, model=selection.model, model_provider="fixture",
+                          reasoning_effort="high", persona_hash=hashlib.sha256(b"persona").hexdigest())
+        self.runtime.relay_db = self.relay
+        controller = CodexCanaryController(store_path=self.db, relay_db=self.relay,
+            protocol=foundation.generation, persona_loader=self.runtime.persona_loader, upload_dir=uploads)
+
+        def complete(job, text, usage):
+            return codex_web_completion.complete_codex_web_generation(self.relay,
+                api_session=sid, generation_id=job["generation_id"], reply_to=job["canonical_message_id"],
+                client_message_id=job["client_message_id"], callback_identity=job["callback_identity"],
+                text=text, ts=store.now_iso(), usage=usage)["message"]["id"]
+
+        self.runtime.event_inbox = inbox
+        self.runtime.worker = SimpleNamespace(store_path=self.db, protocol=foundation.generation,
+            activity_gate=foundation.activity_gate, persona_loader=self.runtime.persona_loader,
+            completion_callback=complete, turn_timeout_seconds=10,
+            canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
+        codex_mcp_chat.install(self.runtime)
+        budget = CodexBudgetObserver(self.relay, self.db)
+        foundation.runtime.scope(methods=frozenset(), notifications=NOTIFICATIONS, handler=budget.receive)
+        ctx.save(self.relay, sid, {"revision": 0, "config": {**ctx.defaults(), "tone": "合成偏好"}})
+
+        async def send(n):
+            text = "样例消息" + str(n)
+            snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore")
+            meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
+            with sqlite3.connect(self.relay) as db:
+                mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
+                                 (store.now_iso(), text, json.dumps(meta))).lastrowid
+            controller.admit_if_pinned(canonical_message_id=mid, api_session=sid,
+                ingress_text=text, continuity_status="empty")
+            self.assertTrue(await self.runtime.worker.run_once())
+            self.assertEqual(len(observed), n)
+            self.assertEqual(observed[-1][-1][0], "user")
+            actual = observed[-1][-1][1][0][1]
+            self.assertTrue(actual.endswith("【当前用户消息】\n" + text))
+            return actual
+
+        self.assertIn("合成偏好", await send(1))
+        for n in range(2, 5):
+            self.assertIn("沿用上方设置#1", await send(n))
+            self.assertEqual(str(observed[-1]).count("合成偏好"), 1)
+        self.assertIn("合成偏好", await send(5))
+        ctx.save(self.relay, sid, {"revision": 1, "config": {**ctx.defaults(), "tone": "新偏好"}})
+        self.assertIn("新偏好", await send(6))
+        ctx.save(self.relay, sid, {"revision": 2, "config": ctx.defaults()})
+        self.assertIn("旧设置停用", await send(7))
+        self.assertEqual(self.request_models, [selection.model] * 7)
+
     async def test_first_edit_uses_original_model_when_worker_starts_empty_version(self):
         await self.check_edit_after_catalog_change(1)
 

@@ -187,8 +187,10 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
 
 
 async def run(legacy, route, messages, context, sink):
+    from .web_context_budget import usage_fields
     responses = legacy._uses_responses_api(route)
     history, all_text, usage, seen, reports, requests = list(messages), '', {}, set(), 0, 0
+    cache_complete = True
     async def emit(chunk):
         nonlocal all_text
         if len(all_text) + len(chunk) > legacy.LOOP_ASSISTANT_MAX_CHARS:
@@ -203,10 +205,12 @@ async def run(legacy, route, messages, context, sink):
             text, round_usage, output, calls = await round_trip(legacy, route, history, context.definitions(), emit, responses=responses)
             if round_usage:
                 reports += 1
+            if "cached_input_tokens" not in usage_fields(round_usage):
+                cache_complete = False
             add_usage(usage, round_usage)
             if not calls:
                 return {'outcome': 'success', 'text': all_text, 'model': route['model'], 'usage': usage,
-                        'usage_complete': reports == requests, 'tried': []}
+                        'usage_complete': reports == requests, 'cache_complete': cache_complete, 'tried': []}
             if iteration == 4 or len(seen) + len(calls) > 8 or any(c[0] in seen for c in calls):
                 raise McpError('tool_limit')
             history.extend(output if responses else [output])

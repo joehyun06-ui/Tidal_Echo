@@ -205,6 +205,7 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
             result=await asyncio.wait_for(task,4)
         self.assertEqual(result['outcome'],'success');self.assertEqual(result['usage']['total_tokens'],35)
         self.assertTrue(result['usage_complete']);self.assertEqual(''.join(chunks),'完成回复')
+        self.assertFalse(result['cache_complete'])
         self.assertEqual(len(invoked),1);self.assertEqual(len(requests),2)
         self.assertEqual(self.store.actions('chat')['actions'][0]['status'],'completed')
         self.assertNotIn('synthetic-api-key',json.dumps(self.store.actions('chat')))
