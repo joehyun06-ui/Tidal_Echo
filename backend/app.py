@@ -745,6 +745,11 @@ def _summary_meta(meta: dict) -> dict:
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
     text, meta = msg["text"], msg["meta"]
+    # Relationship snapshots belong to the generation receipt. Never copy them
+    # into chat history or SSE. The owner reads current names via /app/relationship.
+    frozen = meta.get("web_context_v1") if isinstance(meta, dict) else None
+    if isinstance(frozen, dict) and "remarks" in frozen:
+        meta = {**meta, "web_context_v1": {k: v for k, v in frozen.items() if k != "remarks"}}
     if msg["kind"] == "thinking":
         # Preserve the pagination cursor even for legacy, unclassified rows.
         meta = meta if isinstance(meta, dict) else {}

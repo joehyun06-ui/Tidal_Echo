@@ -13,6 +13,8 @@ def install_loop(app, legacy, integration):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_loop(app, legacy, integration)
     web_world_routes.install_loop(app, legacy, integration)
+    from . import web_relationship_routes
+    web_relationship_routes.install_loop(app, legacy, integration)
 
     def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None, clock=False, tz=None, mode=False):
         try:
@@ -91,6 +93,8 @@ def install_relay(relay):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_relay(relay)
     web_world_routes.install_relay(relay)
+    from . import web_relationship_routes
+    web_relationship_routes.install_relay(relay)
     from . import web_nest
     web_nest.install_relay(relay)
 

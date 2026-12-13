@@ -252,7 +252,19 @@ class Store:
 
 
 def prepare(path, sid, mid, *, store=None):
-    store = store or Store(path); selection = store.read(sid)
+    from .web_remark_tool import bind
+    store = store or Store(path)
+    plugins = _plugins(path, sid, mid, store)
+    internal = bind(store, sid, mid)
+    if internal is None:
+        return plugins
+    result = plugins or Context(store, sid, mid, {})
+    result.remarks = internal
+    return result
+
+
+def _plugins(path, sid, mid, store):
+    selection = store.read(sid)
     if not selection['plugin_ids']:
         return None
     if selection['stale']:
@@ -295,13 +307,18 @@ def prepare(path, sid, mid, *, store=None):
 
 class Context:
     def __init__(self, store, sid, mid, catalog):
+        self.remarks = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
 
     def definitions(self):
         return [{'name': name, 'description': value['plugin']['name'] + ': ' + value['tool']['description'],
-                 'parameters': value['tool']['inputSchema'], 'strict': False} for name, value in self.catalog.items()]
+                 'parameters': value['tool']['inputSchema'], 'strict': False} for name, value in self.catalog.items()] + (
+                     [self.remarks.definition()] if self.remarks else [])
 
-    async def invoke(self, name, arguments):
+    async def invoke(self, name, arguments, *, native_job=None):
+        from .web_remark_tool import NAME
+        if self.remarks and name == NAME:
+            return packed(await asyncio.to_thread(self.remarks.invoke, arguments, native_job))
         if name not in self.catalog or not isinstance(arguments, dict) or len(packed(arguments).encode()) > 16000:
             raise McpError('tool_arguments_invalid')
         value = {**self.catalog[name], 'arguments': arguments}

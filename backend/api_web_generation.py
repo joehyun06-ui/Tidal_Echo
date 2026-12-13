@@ -436,6 +436,10 @@ class ApiWebRuntime:
             partial = (partial + chunk)[:MAX_TEXT]
             await publish(chunk)
 
+        def on_tool_route(route):
+            correction.route = None
+            self.store.route(mid, route.get("model"))
+
         def on_plain_route(route):
             correction.route = dict(route)
             self.store.route(mid, route.get("model"))
@@ -493,7 +497,7 @@ class ApiWebRuntime:
                             selected_route=correction.route)
                     else:
                         provider = generate(self.legacy, sid, mid, messages, sink,
-                            lambda route: self.store.route(mid, route.get("model")), on_plain_route=on_plain_route, **options)
+                            on_tool_route, on_plain_route=on_plain_route, **options)
                     task = asyncio.create_task(provider)
                 self.providers[mid] = task
                 try:
