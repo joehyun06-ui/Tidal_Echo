@@ -87,6 +87,13 @@ class CodexGenerationHardeningTransport:
         self.chat_mcp = None
 
     async def request(self, method: str, params: Mapping[str, object]) -> object:
+        if method == "turn/start" and self.chat_mcp:
+            # Application-owned routing only. No names or user content enter
+            # this channel, and the original message digest stays unchanged.
+            guide = self.chat_mcp.turn_guide(params)
+            if guide:
+                params = {**params, "additionalContext": {
+                    "guiting_remarks": {"kind": "application", "value": guide}}}
         if method not in {"thread/start", "thread/resume", "thread/fork"}:
             return await self._transport.request(method, params)
         rewritten = dict(params)

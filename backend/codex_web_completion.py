@@ -154,6 +154,7 @@ def complete_codex_web_generation(
             if len(rows) > 1:
                 conn.execute("ROLLBACK")
                 raise CodexWebCompletionError("codex_web_completion_corrupt")
+            from .web_public_process import snapshot, trace_outcomes
             if rows:
                 existing = _message_dict(rows[0])
                 existing_meta = existing["meta"]
@@ -174,9 +175,9 @@ def complete_codex_web_generation(
                 ):
                     conn.execute("ROLLBACK")
                     raise CodexWebCompletionError("codex_web_completion_conflict")
+                trace_outcomes(conn, api_session, [existing])
                 conn.execute("COMMIT")
                 return {"message": existing, "duplicate": True}
-            from .web_public_process import snapshot
             from .web_model_routing import receipt
             route_receipt = receipt(source_meta)
             if route_receipt:
@@ -195,9 +196,11 @@ def complete_codex_web_generation(
                 "SELECT id,ts,direction,kind,text,meta FROM messages WHERE id=?",
                 (cur.lastrowid,),
             ).fetchone()
+            message = _message_dict(row)
+            trace_outcomes(conn, api_session, [message])
             conn.execute("COMMIT")
     except CodexWebCompletionError:
         raise
     except sqlite3.Error:
         raise CodexWebCompletionError("codex_web_completion_unavailable") from None
-    return {"message": _message_dict(row), "duplicate": False}
+    return {"message": message, "duplicate": False}

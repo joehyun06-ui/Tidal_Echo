@@ -12,6 +12,18 @@ from .web_session_context import ContextError
 NAME = "relationship_set_user_remark"
 
 
+def parameters(relationship_id=None):
+    # Codex registers definitions for the lifetime of a thread. Never persist
+    # a per-turn identifier in that schema. invoke() verifies the exact scope.
+    scope = {"type": "string"}
+    if relationship_id is not None:
+        scope["enum"] = [relationship_id]
+    return {"type": "object", "additionalProperties": False,
+            "properties": {"relationship_id": scope,
+                           "remark": {"type": "string", "minLength": 1, "maxLength": rel.MAX_NAME}},
+            "required": ["relationship_id", "remark"]}
+
+
 def bind(store, sid, mid):
     # Existing queued messages, non-Web jobs and external plugins do not
     # acquire the capability just because there is now a relationship table.
@@ -32,10 +44,7 @@ class Tool:
                 "description": "Internal relationship action. Set your private remark for the user. "
                     "Not a required form of address. Only success means saved. approval_required "
                     "means wait for the user. Never claim a change from ordinary text.",
-                "parameters": {"type": "object", "additionalProperties": False,
-                    "properties": {"relationship_id": {"type": "string", "enum": [self.frozen["relationship_id"]]},
-                                   "remark": {"type": "string", "minLength": 1, "maxLength": rel.MAX_NAME}},
-                    "required": ["relationship_id", "remark"]}}
+                "parameters": parameters(self.frozen["relationship_id"])}
 
     def invoke(self, args, native_job=None):
         try:
