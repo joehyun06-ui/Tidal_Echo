@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import web_turn_time
+
 TEXT_LIMITS = {"user_name": 80, "assistant_name": 80, "relationship": 500,
                "tone": 500, "avoid": 500, "mode": 80, "recent": 1000,
                "project": 1000, "agreements": 1000, "timezone": 80,
@@ -127,10 +129,26 @@ def database(path):
         conn.close()
 
 
+def _has_opt_outs(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_sleep_disabled'").fetchone()
+
+
+def _set_sleep(conn, root, active):
+    # Store the preference, never the user's actual rest status. Keep the existing
+    # settings JSON readable by earlier clients and deployment rollbacks.
+    if not active:
+        conn.execute("CREATE TABLE IF NOT EXISTS web_sleep_disabled (root_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT OR IGNORE INTO web_sleep_disabled VALUES (?)", (root,))
+    elif _has_opt_outs(conn):
+        conn.execute("DELETE FROM web_sleep_disabled WHERE root_id=?", (root,))
+
+
 def _get(conn, sid):
     root = root_id(conn, sid)
     row = conn.execute("SELECT * FROM web_session_context WHERE root_id=?", (root,)).fetchone()
-    return {"ok": True, "contract_version": 1, "root_id": root,
+    disabled = _has_opt_outs(conn) and conn.execute(
+        "SELECT 1 FROM web_sleep_disabled WHERE root_id=?", (root,)).fetchone()
+    return {"ok": True, "contract_version": 1, "root_id": root, "sleep_enabled": not disabled,
             "revision": row["revision"] if row else 0,
             "updated_at": row["updated_at"] if row else None,
             "config": validate(json.loads(row["config"])) if row else defaults()}
@@ -149,7 +167,9 @@ def review_identity(path, sid):
 
 
 def save(path, sid, body):
-    if not isinstance(body, dict) or set(body) != {"revision", "config"} or type(body["revision"]) is not int or body["revision"] < 0:
+    if (not isinstance(body, dict) or set(body) not in ({"revision", "config"}, {"revision", "config", "sleep_enabled"})
+            or type(body.get("sleep_enabled", True)) is not bool
+            or type(body["revision"]) is not int or body["revision"] < 0):
         raise ContextError("context_invalid")
     config = validate(body["config"])
     with database(path) as conn:
@@ -164,6 +184,8 @@ def save(path, sid, body):
                         not before["state_enabled"] and config["state_enabled"])):
                 raise ContextError("context_revision_conflict", 409)
             config.update({key: before[key] for key in EXTENSION})
+        if "sleep_enabled" in body:
+            _set_sleep(conn, previous["root_id"], body["sleep_enabled"])
         return write_in_transaction(conn, previous, config)
 
 
@@ -188,18 +210,21 @@ def copy_in_transaction(conn, source, target):
     if root_id(conn, target) != target:
         return
     value = _get(conn, source)
-    conn.execute("INSERT OR IGNORE INTO web_session_context VALUES (?,?,?,?)",
+    inserted = conn.execute("INSERT OR IGNORE INTO web_session_context VALUES (?,?,?,?)",
                  (target, 1, json.dumps(compatible(value["config"]), ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+    if inserted.rowcount:
+        _set_sleep(conn, target, value["sleep_enabled"])
 
 
 def delete(conn, sid):
     from .web_context_budget import delete as delete_observation
     delete_observation(conn, sid)
+    _set_sleep(conn, sid, True)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='web_session_context'").fetchone():
         conn.execute("DELETE FROM web_session_context WHERE root_id=?", (sid,))
 
 
-def snapshot(path, sid, device_timezone=None, *, now=None):
+def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
     now = now or datetime.now(timezone.utc)
     with database(path) as conn:
         state = _get(conn, sid)
@@ -207,22 +232,32 @@ def snapshot(path, sid, device_timezone=None, *, now=None):
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
         value["state"], value["relationship"] = active_fields(config, now)
         if enabled(config, "time"):
-            tz = zone(config["timezone"] or device_timezone)
-            # One offset-aware clock plus elapsed seconds. The exact timestamps
-            # already live on their original messages.
-            clock = {"local_time": now.astimezone(tz).isoformat(timespec="seconds"), "timezone": str(tz)}
-            # Only this selected message history; copied fork times remain original.
-            row = conn.execute("SELECT ts,direction FROM messages WHERE json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL AND kind IN ('user','voice','reply') ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
-            if row:
-                try:
-                    previous = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
-                    if previous.tzinfo is not None and previous <= now:
-                        clock.update(previous_role="user" if row["direction"] == "in" else "assistant",
-                                     gap_seconds=int((now - previous).total_seconds()))
-                except (TypeError, ValueError):
-                    pass
-            value["time"] = clock
+            value["time"] = web_turn_time.capture(
+                conn, sid, now, zone(config["timezone"] or device_timezone), revision=state["revision"],
+                sleep_enabled=state["sleep_enabled"], text=text)
         return value
+
+
+def clock_preview(path, sid, device_timezone=None, *, now=None):
+    # Same calculation as a send, scoped to the displayed version. Do not
+    # create settings tables on read or return the rest of the capsule.
+    from contextlib import closing
+    with closing(sqlite3.connect(path, timeout=5)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='web_session_context'").fetchone():
+            state = _get(conn, sid)
+        else:
+            state = dict(config=defaults(), root_id=root_id(conn, sid), revision=0, sleep_enabled=True)
+        config = state["config"]
+        clock = None
+        if enabled(config, "time"):
+            clock = web_turn_time.capture(conn, sid, now or datetime.now(timezone.utc),
+                                          zone(config["timezone"] or device_timezone),
+                                          revision=state["revision"], sleep_enabled=state["sleep_enabled"])
+        return dict(ok=True, contract_version=1, api_session=sid, root_id=state["root_id"],
+                    revision=state["revision"], time=clock)
 
 
 def _json(value):
@@ -252,6 +287,11 @@ def _compact_parts(value):
     clock = value["time"]
     if clock is None:
         return fixed, "时间关闭。"
+    if isinstance(clock, dict) and "weekday" in clock:
+        if not web_turn_time.valid(clock):
+            raise ContextError("context_snapshot_invalid", 409)
+        return fixed, web_turn_time.guidance(clock) + _json(clock)
+    # Preserve exact prompt bytes for queued or replayed compact snapshots.
     base = {"local_time", "timezone"}
     if (not isinstance(clock, dict) or set(clock) not in (base, base | {"previous_role", "gap_seconds"})
             or not all(isinstance(clock[k], str) and 0 < len(clock[k]) <= 80 for k in base)

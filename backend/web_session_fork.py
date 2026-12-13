@@ -158,7 +158,8 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             with conn:
                 conn.execute("DELETE FROM messages WHERE json_extract(meta,'$.api_session')=?", (target,))
                 conn.execute("DELETE FROM web_session_forks WHERE target=?", (target,))
-                conn.execute("DELETE FROM web_session_context WHERE root_id=?", (target,))
+                from .web_session_context import delete as delete_context
+                delete_context(conn, target)
                 from .web_branch_map import forget
                 forget(conn, target)
             raise
