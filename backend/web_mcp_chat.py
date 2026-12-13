@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
-from . import web_mcp_settings as settings
+from . import web_mcp_settings as settings, web_moment_tool as moment
 from . import web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
 from . import web_mcp_permissions as permissions
@@ -260,6 +260,7 @@ def prepare(path, sid, mid, *, store=None):
         return plugins
     result = plugins or Context(store, sid, mid, {})
     result.remarks = internal
+    result.moment = moment.Tool(internal)
     return result
 
 
@@ -307,16 +308,19 @@ def _plugins(path, sid, mid, store):
 
 class Context:
     def __init__(self, store, sid, mid, catalog):
-        self.remarks = None
+        self.remarks = self.moment = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
 
     def definitions(self):
         return [{'name': name, 'description': value['plugin']['name'] + ': ' + value['tool']['description'],
                  'parameters': value['tool']['inputSchema'], 'strict': False} for name, value in self.catalog.items()] + (
-                     [self.remarks.definition()] if self.remarks else [])
+                     [self.remarks.definition()] if self.remarks else []) + (
+                     moment.definitions(self.remarks.frozen["relationship_id"]) if self.moment else [])
 
     async def invoke(self, name, arguments, *, native_job=None):
         from .web_remark_tool import NAME
+        if self.moment and name in moment.NAMES:
+            return packed(await asyncio.to_thread(self.moment.invoke, name, arguments, native_job))
         if self.remarks and name == NAME:
             return packed(await asyncio.to_thread(self.remarks.invoke, arguments, native_job))
         if name not in self.catalog or not isinstance(arguments, dict) or len(packed(arguments).encode()) > 16000:
