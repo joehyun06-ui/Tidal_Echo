@@ -218,7 +218,9 @@ def copy_in_transaction(conn, source, target):
 
 def delete(conn, sid):
     from .web_context_budget import delete as delete_observation
+    from .web_model_routing import delete as delete_routing
     delete_observation(conn, sid)
+    delete_routing(conn, sid)
     _set_sleep(conn, sid, True)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='web_session_context'").fetchone():
         conn.execute("DELETE FROM web_session_context WHERE root_id=?", (sid,))

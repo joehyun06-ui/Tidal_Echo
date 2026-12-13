@@ -22,6 +22,7 @@ from .usage_ledger_journal import CollectionJournal
 
 _binding = contextvars.ContextVar('ledger_binding', default=None)
 _attempt = contextvars.ContextVar('ledger_attempt', default=None)
+_receipts = contextvars.ContextVar('ledger_reply_receipts', default=None)
 _deadline = contextvars.ContextVar('ledger_deadline', default=None)
 
 
@@ -205,12 +206,15 @@ class Attempt:
 
 
 @contextmanager
-def capture_scope(collector, sid, turn):
+def capture_scope(collector, sid, turn, *, receipts=None):
     if collector is not None:
         identifier(sid); identifier(turn)
     token = _binding.set((collector, sid, turn) if collector is not None else None)
+    context = _receipts.set(receipts)
     try: yield
-    finally: _binding.reset(token)
+    finally:
+        _receipts.reset(context)
+        _binding.reset(token)
 
 
 @contextmanager
@@ -234,6 +238,9 @@ def observe_api(*, protocol=None, route_index=0):
                 attempt = collector.begin(route, kind, sid, turn)
             except Exception:
                 collector.dropped += 1;collector.note('collector_failure',session_id=sid)
+            receipts = _receipts.get()
+            if receipts is not None:
+                receipts.append((attempt.record["provider_id"], attempt.record["request_id"]) if attempt else None)
             token = _attempt.set(attempt)
             error = None
             try:
@@ -271,3 +278,47 @@ def transport_error(exc):
 def reported_model(value):
     attempt = _attempt.get()
     if attempt: attempt.model(value)
+
+
+def reply_accounting(collector, sid, turn, receipts):
+    """Project only costs already recorded for this exact reply. No repricing or currency conversion."""
+    from contextlib import closing
+    from decimal import Decimal, localcontext
+    if not receipts or len(receipts) > 128:
+        return {}
+    try:
+        totals = {}
+        priced = 0
+        seen = set()
+        result = {}
+        with closing(collector.ledger.connect()) as db, localcontext() as decimal:
+            decimal.prec = 60
+            db.execute("BEGIN")
+            for identity in receipts:
+                if not identity or identity in seen:
+                    continue
+                seen.add(identity)
+                row = db.execute("""SELECT payload FROM usage_ledger WHERE mode='api'
+                    AND provider_id=? AND request_id=? AND session_id=?""", (*identity, sid)).fetchone()
+                if not row:
+                    continue
+                data = json.loads(row[0])
+                if data["turn_id"] != turn or data["mode"] != "api" or data["session_id"] != sid:
+                    continue
+                if identity == receipts[-1] and data.get("model_source") == "provider":
+                    result["reported_model"] = data["model"]
+                cost = data["cost"]
+                if (data["status"] != "completed" or not data["usage_complete"]
+                        or cost["basis"] != "estimated_price_snapshot" or cost["amount"] is None):
+                    continue
+                unit = cost["currency"]
+                totals[unit] = totals.get(unit, Decimal(0)) + Decimal(cost["amount"])
+                priced += 1
+        if totals:
+            result["reply_cost"] = {"basis": "estimated_price_snapshot", "scope": "reply_tokens",
+                "requests": len(receipts), "priced": priced,
+                "amounts": [{"currency": key, "amount": format(val, "f")} for key, val in sorted(totals.items())]}
+        return result
+    except Exception:
+        # Reading a receipt must never fail, block reconciliation or retry a generated answer.
+        return {}

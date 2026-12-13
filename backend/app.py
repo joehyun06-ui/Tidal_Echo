@@ -533,6 +533,13 @@ def init_db() -> None:
 def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
     ts = meta.get("ts") or now_iso()
     with db() as conn:
+        # API inputs use Store.accept. Only a fresh, context-admitted Web input
+        # for the native path can consume a pending single-message selection here.
+        if (direction == "in" and kind == "user" and meta.get("channel") == "web"
+                and meta.get("source") == "relay" and meta.get("api_session") and "web_context_v1" in meta):
+            from backend.web_model_routing import attach
+            conn.execute("BEGIN IMMEDIATE")
+            meta = attach(conn, meta["api_session"], text, meta, "codex")
         cur = conn.execute(
             "INSERT INTO messages (ts, direction, kind, text, meta) VALUES (?,?,?,?,?)",
             (ts, direction, kind, text, json.dumps(meta, ensure_ascii=False)),

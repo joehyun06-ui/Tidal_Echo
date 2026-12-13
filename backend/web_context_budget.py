@@ -113,9 +113,11 @@ class CodexBudgetObserver:
                     return
                 usage = usage_fields(raw.get("last"), codex=True)
                 window = counter(raw.get("modelContextWindow"))
+                from .web_model_routing import selection
+                override = selection(conn, job["api_session"], job["canonical_message_id"])
                 value.update(usage=usage, context_tokens=usage.get("total_tokens"),
                              context_window=window if window else None, observed_at=now,
-                             canonical_message_id=job["canonical_message_id"], model=job["model"])
+                             canonical_message_id=job["canonical_message_id"], model=override["model"] if override else job["model"])
             elif method == "turn/completed":
                 previous = value.get("compaction") or {}
                 if previous.get("status") != "compacting" or previous.get("turn_id") != turn:

@@ -194,6 +194,8 @@ class Store:
             if conn.execute("SELECT count(*) FROM api_web_generations WHERE status IN ('queued','running','stopping')").fetchone()[0] >= 32:
                 raise ApiGenerationError("generation_unavailable", 503)
             now = time.time()
+            from .web_model_routing import attach
+            meta = attach(conn, session_id, text, meta, "api")
             cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
             mid = cur.lastrowid
             meta = {**meta, "api_generation_id": f"api-gen-{mid}"}
@@ -269,7 +271,12 @@ class Store:
                         "generation": {"started_at": stamp(row["started_at"]), "ended_at": stamp(now),
                                        "elapsed_ms": round(max(0, now - (row["started_at"] or now)) * 1000)}}
                 from .web_public_process import snapshot
-                facts = snapshot(conn, "api", sid, mid, json.loads(source["meta"]), details=evidence)
+                from .web_model_routing import receipt
+                source_meta = json.loads(source["meta"])
+                route_receipt = receipt(source_meta)
+                if route_receipt:
+                    meta["model_route"] = route_receipt
+                facts = snapshot(conn, "api", sid, mid, source_meta, details=evidence)
                 if facts:
                     meta["public_process"] = facts
                     if unknown:
@@ -439,24 +446,32 @@ class ApiWebRuntime:
             if not job or job["status"] != "running" or self.closing:
                 self.store.finish(sid, mid, status="interrupted" if not self.closing else "failed", error="api_process_restarted" if self.closing else None)
                 return
+            from .web_model_routing import api_route, RoutingError
+            try:
+                selected = api_route(self.legacy, sid, mid)
+            except RoutingError:
+                self.store.finish(sid, mid, status="failed", error="api_route_changed")
+                return
+            options = {"selected_route": selected} if selected else {}
             evidence = {}
             messages = input_messages(self.legacy, sid, mid, text, evidence=evidence)
             from .api_mcp_model import generate
-            from .usage_ledger_capture import capture_scope
+            from .usage_ledger_capture import capture_scope, reply_accounting
+            receipts = []
             from .inner_trace import prepare
 
             async def writer(instruction, material, limit):
                 with capture_scope(self.usage_collector, sid, f"trace-{mid}"):
                     return await self.legacy.run_model(
                         [{"role": "system", "content": instruction}, {"role": "user", "content": material}],
-                        session_id=sid, allow_fallback=False, max_tokens=limit * 2 + 250, rewrite=True)
+                        session_id=sid, allow_fallback=False, max_tokens=limit * 2 + 250, rewrite=True, **options)
 
             async def score(instruction, material, limit):
                 # Same authorized route. No fallback, no tools, separately metered.
                 with capture_scope(self.usage_collector, sid, f"mood-{mid}"):
                     return await self.legacy.run_model(
                         [{"role":"system","content":instruction},{"role":"user","content":material}],
-                        session_id=sid,allow_fallback=False,max_tokens=256,rewrite=True)
+                        session_id=sid,allow_fallback=False,max_tokens=256,rewrite=True, **options)
 
             self.providers[mid] = asyncio.create_task(prepare(self.legacy.RELAY_DB, sid, mid,
                 "api", getattr(self.legacy, "PERSONA", ""), writer, scorer=score))
@@ -471,14 +486,14 @@ class ApiWebRuntime:
             if hint:
                 messages.insert(len(messages) - 1, {"role": "user", "content": hint})
             while True:
-                with capture_scope(self.usage_collector, sid, gid):
+                with capture_scope(self.usage_collector, sid, gid, receipts=receipts):
                     if correction.directions:
                         provider = self.legacy.run_model(correction.input(messages), stream_id=gid,
                             session_id=sid, emit_stream=True, progress_sink=sink, allow_fallback=False,
                             selected_route=correction.route)
                     else:
                         provider = generate(self.legacy, sid, mid, messages, sink,
-                            lambda route: self.store.route(mid, route.get("model")), on_plain_route=on_plain_route)
+                            lambda route: self.store.route(mid, route.get("model")), on_plain_route=on_plain_route, **options)
                     task = asyncio.create_task(provider)
                 self.providers[mid] = task
                 try:
@@ -498,6 +513,8 @@ class ApiWebRuntime:
                     api = {"runtime": "api_loop", "model": out.get("model"), "usage": out.get("usage") or {},
                            "fallback_from": out.get("tried") or [], "session": sid,
                            "usage_complete": not correction.directions and out.get("usage_complete", True)}
+                    if receipts:
+                        api.update(await asyncio.to_thread(reply_accounting, self.usage_collector, sid, gid, receipts))
                     if out.get("cache_complete") is False:
                         api["cache_complete"] = False
                     self.store.finish(sid, mid, status="completed" if success else "failed",

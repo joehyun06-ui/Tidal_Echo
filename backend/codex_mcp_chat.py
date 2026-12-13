@@ -181,6 +181,29 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
+    async def _turn_selection(self, job, session, *, recovery=False):
+        from .web_model_routing import job_choice
+        from .codex_generation_protocol import CodexGenerationError
+        try:
+            choice = await asyncio.to_thread(job_choice, self.runtime.relay_db,
+                                             job["api_session"], job["canonical_message_id"])
+            if not choice:
+                return {}
+            if choice["provider"] != "codex":
+                raise ValueError
+            model, effort = choice["model"], choice["effort"]
+            if not recovery and model != session["model"]:
+                # Re-validate a new model. Never use the hidden historical pin
+                # exception to authorize a different model, or replace the pin.
+                selected = await self.protocol.qualify(model, effort)
+                if selected.model != model or selected.reasoning_effort != effort:
+                    raise ValueError
+            return {"model": model, "reasoning_effort": effort}
+        except CodexGenerationError:
+            raise
+        except Exception:
+            raise CodexGenerationError("codex_generation_model_unavailable") from None
+
     async def _resumed_input(self, job, session, text, page):
         # Reuse only material confirmed on the already required resume page.
         # Admission, recovery and the canonical digest retain the full input.

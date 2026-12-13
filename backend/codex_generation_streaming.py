@@ -67,7 +67,16 @@ class GenerationControls:
         }
         from .web_public_process import timing
         session = store.get_session(self.path, api_session)
-        generation.update(timing((session or {}).get("model"), job["created_at"], job["updated_at"] if terminal else None))
+        model = (session or {}).get("model")
+        if getattr(self, "relay_db", None):
+            from .web_model_routing import job_choice
+            try:
+                override = job_choice(self.relay_db, api_session, job["canonical_message_id"])
+                if override:
+                    model = override["model"]
+            except Exception:
+                model = None
+        generation.update(timing(model, job["created_at"], job["updated_at"] if terminal else None))
         return {
             "ok": True, "contract_version": 1, "api_session": api_session,
             "generation": generation,
@@ -165,6 +174,7 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
         self.controller.upload_dir = self.upload_dir
         self.progress = ReplyProgress()
         self.controls = GenerationControls(self.config.store_path, self.foundation.generation, self.progress)
+        self.controls.relay_db = self.relay_db
         self.progress_callback = progress_callback
         self.usage_collector = usage_collector
         if usage_collector is not None:

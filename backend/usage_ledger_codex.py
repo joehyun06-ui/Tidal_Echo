@@ -199,6 +199,10 @@ class CodexCollector:
             conn.execute('BEGIN')
             exists = conn.execute("SELECT 1 FROM messages WHERE id=? AND direction='in' AND kind IN ('user','voice') AND json_extract(meta,'$.api_session')=?",(job['canonical_message_id'],job['api_session'])).fetchone()
             newest = conn.execute("SELECT max(id) FROM messages WHERE direction='in' AND kind IN ('user','voice') AND json_extract(meta,'$.api_session')=?",(job['api_session'],)).fetchone()[0]
+            from .web_model_routing import selection
+            override = selection(conn, job['api_session'], job['canonical_message_id'])
+            if override:
+                job['model'] = override['model']
         if not exists: return None
         job['current'] = latest == job['id'] and newest == job['canonical_message_id']
         return job

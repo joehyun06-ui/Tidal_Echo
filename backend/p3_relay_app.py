@@ -188,6 +188,8 @@ def _install_capability_route() -> None:
                 codex["image_input"] = codex["create"]
                 codex["text_only"] = not codex["create"]
             payload["session_context"] = bool(getattr(relay_app, "_WEB_SESSION_CONTEXT_INSTALLED", False) and relay_app.brain_target() == "loop")
+            if payload["session_context"]:
+                payload["model_routing"] = 1
             return payload
         except web_provider_capabilities.WebProviderCapabilitiesError as error:
             return JSONResponse(

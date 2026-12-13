@@ -124,6 +124,10 @@ def _receive(legacy, integration, runtime, sid, body, operation):
                                 AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.branch_origin') IS NULL
                                 LIMIT 1""", (sid,)).fetchone():
                             raise ForkError('voice_draft_used')
+                    from .web_model_routing import attach, release_recording
+                    if not db.in_transaction:
+                        db.execute("BEGIN IMMEDIATE")
+                    meta = attach(db, sid, text, meta, "codex")
                     mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)",
                         (store.now_iso(), text, json.dumps(meta, ensure_ascii=False))).lastrowid
             except (HTTPException, ForkError, sqlite3.Error):
@@ -145,7 +149,8 @@ def _receive(legacy, integration, runtime, sid, body, operation):
                     exists = jobs.execute("SELECT 1 FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,)).fetchone()
                 if not exists:
                     with db:
-                        db.execute("DELETE FROM messages WHERE id=?", (mid,))
+                        if db.execute("DELETE FROM messages WHERE id=?", (mid,)).rowcount:
+                            release_recording(db, sid, meta)
                     if created_file:
                         created_file.unlink(missing_ok=True)
             raise
