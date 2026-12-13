@@ -124,6 +124,14 @@ class ContinuationCreation:
                 try:
                     # Same provider factory as ordinary sessions. It may pin a
                     # native session, but never sends a draft or starts a turn.
+                    from .web_worlds import bound, copy_room
+                    with self.lock, closing(readonly(self.receipts.relay_db)) as relay:
+                        # Ordinary continuations need no new write lock. Bind AU
+                        # targets before the factory makes them available.
+                        if bound(relay, sid):
+                            with closing(sqlite3.connect(self.receipts.relay_db, timeout=5)) as db, db:
+                                db.execute("BEGIN IMMEDIATE")
+                                copy_room(db, sid, target)
                     await self.factory(provider=mode,title=source['title'][:100]+' · 续窗',since_id=0,activate=False,session_id=target)
                 except asyncio.CancelledError:
                     self.uncertain(rid); raise

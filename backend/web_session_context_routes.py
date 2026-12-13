@@ -10,8 +10,9 @@ from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
 def install_loop(app, legacy, integration):
-    from . import web_model_routes
+    from . import web_model_routes, web_world_routes
     web_model_routes.install_loop(app, legacy, integration)
+    web_world_routes.install_loop(app, legacy, integration)
 
     def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None, clock=False, tz=None):
         try:
@@ -76,8 +77,9 @@ def install_relay(relay):
     if getattr(relay, "_WEB_SESSION_CONTEXT_INSTALLED", False):
         return
 
-    from . import web_model_routes
+    from . import web_model_routes, web_world_routes
     web_model_routes.install_relay(relay)
+    web_world_routes.install_relay(relay)
 
     @relay.app.get("/app/sessions/{session_id}/context")
     async def read(session_id: str, request: Request):
