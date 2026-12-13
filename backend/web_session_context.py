@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import web_turn_time
+from . import web_turn_time, web_interaction_mode
 
 TEXT_LIMITS = {"user_name": 80, "assistant_name": 80, "relationship": 500,
                "tone": 500, "avoid": 500, "mode": 80, "recent": 1000,
@@ -241,6 +241,8 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
         if world:
             value["world"] = world
         value["state"], value["relationship"] = active_fields(config, now)
+        if value["state"] and value["state"].get("mode"):
+            value["state"]["mode"] = web_interaction_mode.for_turn(value["state"]["mode"])
         if enabled(config, "time"):
             value["time"] = web_turn_time.capture(
                 conn, sid, now, zone(config["timezone"] or device_timezone), revision=state["revision"],
