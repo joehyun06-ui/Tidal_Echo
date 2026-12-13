@@ -12,6 +12,8 @@ from referencing import Registry
 from . import web_mcp_settings as settings
 from . import web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
+from . import web_mcp_permissions as permissions
+from .web_mcp_transports import registered
 
 APPROVAL_SECONDS = 600
 MAX_CALLS = 8
@@ -30,7 +32,8 @@ def eligible(plugin):
         credentials.reference_names(plugin)
     except settings.SettingsError:
         return False
-    return plugin['enabled'] and plugin['transport'] == 'streamable-http'
+    return (plugin['enabled'] and not permissions.credential_literal(plugin)
+            and (plugin['transport'] in ('streamable-http', 'sse') or registered(plugin)))
 
 
 def selection_root(conn, sid):
@@ -88,6 +91,20 @@ class Store:
                 expires_at REAL NOT NULL, payload TEXT NOT NULL, result TEXT)""")
             conn.execute(f'CREATE INDEX IF NOT EXISTS {self.action_table}_message ON {self.action_table}(session_id,message_id)')
             conn.commit()
+            # Local to this connection. Keep the native replay key, never copy arguments,
+            # schemas, credential references, URL paths or results into the history.
+            conn.execute(f"""CREATE TEMP TRIGGER minimize_action AFTER UPDATE OF status ON main.{self.action_table}
+                WHEN NEW.status NOT IN ('pending','approved')
+                BEGIN
+                    UPDATE {self.action_table} SET result=NULL, payload=json_object(
+                        'plugin',json_object('name',json_extract(NEW.payload,'$.plugin.name'),
+                                             'transport',json_extract(NEW.payload,'$.plugin.transport'),'url',''),
+                        'tool',json_object('name',json_extract(NEW.payload,'$.tool.name')),
+                        'action',json_extract(NEW.payload,'$.action'), 'arguments',json_object(),
+                        'call_id',json_extract(NEW.payload,'$.call_id'),
+                        'generation_id',coalesce(json_extract(NEW.payload,'$.generation_id'),'api-gen-'||NEW.message_id))
+                    WHERE id=NEW.id;
+                END""")
             self.attach(conn)
             conn.execute('BEGIN IMMEDIATE')
             yield conn
@@ -110,7 +127,8 @@ class Store:
                     'revision': value['revision'], 'config_revision': inventory['revision'],
                     'stale': bool(json.loads(value['plugins'])) and value['config_revision'] != inventory['revision'],
                     'plugin_ids': json.loads(value['plugins']),
-                    'plugins': [{'id': p['id'], 'name': p['name'], 'url': p['url']} for p in inventory['plugins'] if eligible(p)]}
+                    'plugins': [{'id': p['id'], 'name': p['name'], 'url': permissions.target(p),
+                                 'transport': p['transport'], 'restricted': 'permissions' in p} for p in inventory['plugins'] if eligible(p)]}
 
     def save(self, sid, body):
         if not isinstance(body, dict) or set(body) != {'revision', 'config_revision', 'plugin_ids'} or any(type(body[k]) is not int for k in ('revision', 'config_revision')):
@@ -148,18 +166,24 @@ class Store:
             result = []
             for row in reversed(rows):
                 value = json.loads(row['payload']); plugin, tool = value['plugin'], value['tool']
+                pending = row['status'] == 'pending'
+                action = value.get('action') or permissions.hint(tool)
                 result.append({'id': row['id'], 'generation_id': value.get('generation_id', f"api-gen-{row['message_id']}"),
                                'message_id': row['message_id'], 'revision': row['revision'], 'status': row['status'],
-                               'plugin_name': plugin['name'], 'url': plugin['url'], 'tool_name': tool['name'],
-                               'arguments': value['arguments'], 'created_at': row['created_at'],
-                               'expires_at': row['expires_at'], 'result': row['result']})
+                               'plugin_name': plugin['name'] if permissions.safe_name(plugin['name']) else '[redacted]',
+                               'tool_name': tool['name'] if permissions.safe_name(tool['name']) else '[redacted]',
+                               'action': action, 'transport': plugin.get('transport'),
+                               'url': permissions.target(plugin) if pending else '',
+                               'arguments': value['arguments'] if pending and not permissions.sensitive(value['arguments']) else {},
+                               'created_at': row['created_at'], 'expires_at': row['expires_at'], 'result': None})
             return {'ok': True, 'contract_version': 1, 'api_session': sid, 'actions': result}
 
     def validate_binding(self, conn, sid, mid, value):
         if not self.current(conn, sid, mid):
             raise McpError('generation_ended')
         selection = self.selection(conn, sid)
-        if selection['revision'] != value['selection_revision'] or value['plugin']['id'] not in json.loads(selection['plugins']):
+        if (selection['revision'] != value['selection_revision'] or selection['config_revision'] != value['config_revision']
+                or value['plugin']['id'] not in json.loads(selection['plugins'])):
             raise McpError('selection_changed')
         plugin, _ = credentials.plugin_at(conn, value['plugin']['id'], value['config_revision'])
         if not eligible(plugin) or plugin != value['plugin']:
@@ -167,6 +191,11 @@ class Store:
         row = credentials.row_for(conn, plugin['id'])
         if (row[1] if row else 0) != value['credential_revision']:
             raise McpError('credentials_changed')
+        if permissions.category(plugin, value['tool'], value['arguments']) is None:
+            raise McpError('tool_not_permitted')
+        if (permissions.sensitive(value['arguments']) or credentials.contains_secret(
+                [value['arguments'], value['tool']['name'], plugin['name']], credentials.decode(self.path, plugin, row))):
+            raise McpError('tool_arguments_invalid')
 
     def propose(self, sid, mid, value):
         with self.db() as conn:
@@ -174,6 +203,7 @@ class Store:
             count = conn.execute(f'SELECT count(*) FROM {self.action_table} WHERE message_id=? AND session_id=?', (mid, sid)).fetchone()[0]
             if count >= MAX_CALLS:
                 raise McpError('tool_limit')
+            value = {**value, 'action': permissions.category(value['plugin'], value['tool'], value['arguments'])}
             aid, now = uuid.uuid4().hex, time.time()
             conn.execute(f"INSERT INTO {self.action_table} VALUES (?,?,?,0,'pending',?,?,?,NULL)",
                          (aid, sid, mid, now, now + APPROVAL_SECONDS, packed(value)))
@@ -208,12 +238,16 @@ class Store:
         with self.db() as conn:
             conn.execute(f"UPDATE {self.action_table} SET status=?,result=?,revision=revision+1 WHERE id=? AND status IN ('pending','approved','executing')", (status, result, aid))
 
-    def claim(self, aid):
+    def claim(self, aid, expected=None):
         with self.db() as conn:
             row = conn.execute(f'SELECT * FROM {self.action_table} WHERE id=?', (aid,)).fetchone()
             if not row or row['status'] != 'approved':
                 raise McpError('action_not_approved')
-            self.validate_binding(conn, row['session_id'], row['message_id'], json.loads(row['payload']))
+            value = json.loads(row['payload'])
+            value.pop('action', None)
+            if expected is not None and packed(expected) != packed(value):
+                raise McpError('tool_request_changed')
+            self.validate_binding(conn, row['session_id'], row['message_id'], value)
             conn.execute(f"UPDATE {self.action_table} SET status='executing',revision=revision+1 WHERE id=?", (aid,))
 
 
@@ -224,23 +258,28 @@ def prepare(path, sid, mid, *, store=None):
     if selection['stale']:
         raise McpError('selection_stale')
     inventory = settings.read(path)
+    if selection['config_revision'] != inventory['revision']:
+        raise McpError('selection_stale')
     catalog = {}
     for pid in selection['plugin_ids']:
         plugin = next((p for p in inventory['plugins'] if p['id'] == pid), None)
         if not plugin or not eligible(plugin):
             raise McpError('plugin_unavailable')
+        policy = plugin.get('permissions')
+        if policy is not None and not any(rule['enabled'] and rule['action'] not in policy['blocked']
+                                          and permissions.included(plugin, rule['name']) for rule in policy['tools']):
+            continue
         if not wire.SLOTS.acquire(blocking=False):
             raise McpError('tools_busy')
         try:
             auth, credential_revision = credentials.load_for_request(path, plugin, inventory['revision'])
-            discovered = wire.discover(plugin, include_schemas=True, **auth)
+            discovered = wire.exchange(plugin, include_schemas=True, **auth)
         finally:
             wire.SLOTS.release()
         if discovered['truncated']:
             raise McpError('too_many_tools')
         for tool in discovered['tools']:
-            options = plugin['options']
-            if tool['name'] in options.get('disabled_tools', []) or ('enabled_tools' in options and tool['name'] not in options['enabled_tools']):
+            if permissions.category(plugin, tool) is None:
                 continue
             if not schema_ok(tool['inputSchema']) or credentials.contains_secret(tool, auth):
                 continue
@@ -250,7 +289,7 @@ def prepare(path, sid, mid, *, store=None):
             if len(catalog) > 32:
                 raise McpError('too_many_tools')
     if not catalog:
-        raise McpError('no_supported_tools')
+        return None
     return Context(store, sid, mid, catalog)
 
 
@@ -300,9 +339,9 @@ class Context:
                 raise McpError('credentials_changed')
             def claim():
                 nonlocal dispatched
-                self.store.claim(aid)
+                self.store.claim(aid, value)
                 dispatched = True
-            result = wire.discover(value['plugin'], include_schemas=True, **auth,
+            result = wire.exchange(value['plugin'], include_schemas=True, **auth,
                                    call=(value['tool'], value['arguments']), before_call=claim)
             # Display text only. Never fetch resources/media or follow elicitation.
             content = result.get('content', [])
@@ -316,7 +355,7 @@ class Context:
             value_out = packed({'status': 'error' if result.get('isError') else 'completed',
                                 'content': output, 'truncated': sum(len(t) for t in texts) > 16000,
                                 'untrusted_external_content': True})
-            self.store.mark(aid, 'failed' if result.get('isError') else 'completed', output)
+            self.store.mark(aid, 'failed' if result.get('isError') else 'completed')
             if self.store.state(aid)['status'] == 'unknown':
                 raise McpError('tool_result_unknown')
             return value_out

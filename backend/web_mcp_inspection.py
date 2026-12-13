@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from . import web_mcp_settings as settings
+from . import web_mcp_permissions as permissions
 from . import web_mcp_credentials as credentials
 
 MODERN = '2026-07-28'
@@ -173,6 +174,24 @@ def rpc_result(status, message, request_id):
 def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_headers=None, include_schemas=False, call=None, before_call=None):
     if plugin['transport'] != 'streamable-http':
         raise InspectionError('transport_not_supported')
+    return _discover(plugin, transport_factory, bearer_token=bearer_token, http_headers=http_headers,
+                     include_schemas=include_schemas, call=call, before_call=before_call)
+
+
+def exchange(plugin, **kwargs):
+    if plugin['transport'] == 'streamable-http':
+        return discover(plugin, **kwargs)
+    from .web_mcp_transports import LegacySSE, Stdio
+    factory = {'stdio': Stdio, 'sse': LegacySSE}.get(plugin['transport'])
+    if not factory:
+        raise InspectionError('transport_not_supported')
+    return _discover(plugin, factory, **kwargs)
+
+
+def _discover(plugin, transport_factory, *, bearer_token=None, http_headers=None, include_schemas=False,
+              call=None, before_call=None):
+    from .web_mcp_chat import schema_ok
+    compat = plugin['transport'] != 'streamable-http'
     auth = {'bearer_token': credentials.validate_token(bearer_token) if bearer_token is not None else None,
             'http_headers': credentials.validate_headers(http_headers or {})}
     try:
@@ -184,8 +203,9 @@ def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_hea
         raise InspectionError('credentials_not_connected')
     deadline = time.monotonic() + min(15, plugin['options'].get('startup_timeout_sec', 15))
     supplied = {k: v for k, v in auth.items() if v}
-    transport = transport_factory(plugin['url'], deadline, **supplied)
-    version, session, sequence = MODERN, None, 0
+    transport = transport_factory(plugin if compat else plugin['url'], deadline, **supplied)
+    version = {'sse': '2024-11-05', 'stdio': LEGACY[0]}.get(plugin['transport'], MODERN)
+    session, sequence = None, 0
 
     def request(method, params=None, notification=False):
         nonlocal sequence
@@ -218,7 +238,7 @@ def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_hea
         return rpc_result(status, message, sequence)
 
     try:
-        status, message, _ = request('tools/list')
+        status, message, _ = (200, None, None) if compat else request('tools/list')
         error = message.get('error') if isinstance(message, dict) else None
         code = error.get('code') if isinstance(error, dict) else None
         if code == -32022:
@@ -234,7 +254,7 @@ def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_hea
                                                'clientInfo': {'name': 'guiting-inspector', 'version': '1'}})
             info = rpc_result(status, message, sequence)
             version = info.get('protocolVersion')
-            if version not in LEGACY:
+            if version not in LEGACY and not (plugin['transport'] == 'sse' and version == '2024-11-05'):
                 raise InspectionError('protocol_not_supported')
             request('notifications/initialized', notification=True)
             if not isinstance(info.get('capabilities'), dict):
@@ -252,18 +272,31 @@ def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_hea
                 if not isinstance(item, dict) or not isinstance(item.get('name'), str) or not 0 < len(item['name']) <= 160:
                     raise InspectionError('invalid_response')
                 if item['name'] in names:
-                    continue
+                    raise InspectionError('invalid_response')
                 names.add(item['name'])
                 # Check raw metadata before truncation/serialization can obscure a secret.
-                if include_schemas and credentials.contains_secret(item, auth):
+                unsafe = credentials.contains_secret(item, auth) or not permissions.safe_name(item['name'])
+                if include_schemas and unsafe:
                     continue
                 if len(tools) == 100:
                     return finish(tools, True)
                 description = item.get('description', '')
                 tool = {'name': credentials.redact(item['name'], auth),
                         'description': credentials.redact(description, auth)[:1000] if isinstance(description, str) else ''}
-                if include_schemas:
-                    tool['inputSchema'] = item.get('inputSchema')
+                if not permissions.safe_name(tool['name']):
+                    tool['name'] = '[redacted]'
+                if permissions.sensitive(description):
+                    tool['description'] = '[redacted]'
+                tool['inputSchema'] = item.get('inputSchema')
+                hints = item.get('annotations')
+                if isinstance(hints, dict):
+                    flags = {k: hints[k] for k in ('readOnlyHint', 'destructiveHint') if type(hints.get(k)) is bool}
+                    if flags:
+                        tool['annotations'] = flags
+                if not include_schemas:
+                    tool = {'name': tool['name'], 'description': tool['description'],
+                            'suggested_action': permissions.hint(tool), 'digest': permissions.digest(plugin, tool),
+                            'supported': not unsafe and schema_ok(tool['inputSchema'])}
                 tools.append(tool)
             cursor = result.get('nextCursor')
             if cursor is None:
@@ -275,7 +308,9 @@ def discover(plugin, transport_factory=Transport, *, bearer_token=None, http_hea
                 status, message, _ = request('tools/list', {'cursor': cursor})
         return finish(tools, True)
     finally:
-        if session:
+        if compat:
+            transport.close()
+        elif session:
             try:
                 transport.request(None, version, session, delete=True)
             except (InspectionError, OSError, ValueError, http.client.HTTPException):
@@ -297,7 +332,7 @@ def inspect(path, plugin_id, body):
         result = {'ok': True, 'plugin_id': plugin_id, 'revision': current['revision'], 'execution_enabled': False}
         try:
             auth, credential_revision = credentials.load_for_request(path,plugin,current['revision'])
-            result.update(discover(plugin,**auth), status='reachable')
+            result.update(exchange(plugin,**auth), status='reachable')
             result['tools'] = [{**tool, 'name': credentials.redact(tool['name'], auth),
                                'description': credentials.redact(tool['description'], auth)} for tool in result['tools']]
         except settings.SettingsError:

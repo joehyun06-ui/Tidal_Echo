@@ -7,6 +7,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from . import web_mcp_permissions as permissions
+
 
 class SettingsError(ValueError):
     def __init__(self, category, status=400):
@@ -31,6 +33,10 @@ def validate_plugin(value):
     transport=value.get('transport')
     if not isinstance(transport,str) or transport not in {'stdio','sse','streamable-http'}: raise SettingsError('mcp_transport_invalid')
     fields={'id','name','serverId','transport','enabled','options'}|({'command','args'} if transport=='stdio' else {'url'})
+    if 'permissions' in value:
+        fields.add('permissions')
+        if not permissions.valid(value['permissions']):
+            raise SettingsError('mcp_permissions_invalid')
     if set(value)!=fields or type(value['enabled']) is not bool: raise SettingsError('mcp_config_invalid')
     for key,pattern in [('id',r'[A-Za-z0-9_-]{1,160}'),('serverId',r'[A-Za-z0-9_-]{1,64}')]:
         if not isinstance(value[key],str) or not re.fullmatch(pattern,value[key]): raise SettingsError('mcp_config_invalid')
@@ -89,6 +95,7 @@ def result(conn):
     row=conn.execute('SELECT revision,plugins,updated_at FROM web_mcp_settings WHERE id=1').fetchone()
     return {'ok':True,'contract_version':1,'revision':row[0] if row else 0,
             'plugins':validate_plugins(json.loads(row[1])) if row else [],'updated_at':row[2] if row else None,
+            'action_policy':1,'transports':['streamable-http','sse','stdio'],'stdio_commands':['guiting-text'],
             'storage':'server','connection_status':'not_connected','execution_enabled':False}
 
 
@@ -99,12 +106,17 @@ def read(path):
 def save(path,body):
     if not isinstance(body,dict) or set(body)!={'revision','plugins'} or type(body['revision']) is not int or not 0<=body['revision']<2**53-1: raise SettingsError('mcp_config_invalid')
     plugins=validate_plugins(body['plugins'])
+    if any(permissions.credential_literal(plugin) for plugin in plugins):
+        raise SettingsError('mcp_secret_in_config')
     serialized=json.dumps(plugins,ensure_ascii=False,allow_nan=False)
     if len(serialized.encode())>262144: raise SettingsError('mcp_config_too_large',413)
     with closing(connection(path)) as conn:
         conn.execute('BEGIN IMMEDIATE')
         current=result(conn)
         if body['revision']!=current['revision']: raise SettingsError('mcp_revision_conflict',409)
+        protected = {p['id'] for p in current['plugins'] if 'permissions' in p}
+        if any(p['id'] in protected and 'permissions' not in p for p in plugins):
+            raise SettingsError('mcp_revision_conflict',409)
         from .web_mcp_credentials import invalidate
         invalidate(conn,plugins)
         conn.execute('INSERT INTO web_mcp_settings VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,plugins=excluded.plugins,updated_at=excluded.updated_at',

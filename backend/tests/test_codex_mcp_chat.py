@@ -83,6 +83,24 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(settings.SettingsError):
             self.store.decision('other', row['id'], {'revision': 0, 'decision': 'approve'})
 
+    async def test_native_history_keeps_replay_key_without_payload_and_revocation_hides_catalog(self):
+        task = asyncio.create_task(self.manager.handle(self.params()))
+        row = await self.pending()
+        self.assertEqual(row['action'], 'read')
+        self.store.decision('chat', row['id'], {'revision': 0, 'decision': 'approve'})
+        self.assertTrue((await task)['success'])
+        saved = self.store.state(row['id'])
+        self.assertEqual(json.loads(saved['payload'])['call_id'], 'call-1')
+        self.assertNotIn('query', saved['payload'])
+        self.assertIsNone(saved['result'])
+        await self.manager.finish()
+        settings.save(self.path, {'revision': 1, 'plugins': [{**PLUGIN, 'permissions': {'tools': [], 'blocked': []}}]})
+        self.store.save('chat', {'revision': 1, 'config_revision': 2, 'plugin_ids': ['fixture']})
+        await self.manager.begin(self.job)
+        self.assertIsNone(self.manager.context)
+        self.assertFalse((await self.manager.handle(self.params(callId='unlisted')))['success'])
+        self.assertEqual(len(self.calls), 1)
+
     async def test_denial_returns_tool_output_without_execution(self):
         task = asyncio.create_task(self.manager.handle(self.params()))
         row = await self.pending()

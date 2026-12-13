@@ -196,7 +196,7 @@ def write(path, plugin_id, body, *, remove=False):
     with closing(connection(path)) as conn:
         conn.execute('BEGIN IMMEDIATE')
         plugin, _ = plugin_at(conn, plugin_id, body['revision'])
-        if not remove and plugin['transport'] != 'streamable-http':
+        if not remove and plugin['transport'] not in ('streamable-http', 'sse'):
             raise settings.SettingsError('mcp_bearer_not_supported')
         row = row_for(conn, plugin_id)
         if body['credential_revision'] != (row[1] if row else 0):
