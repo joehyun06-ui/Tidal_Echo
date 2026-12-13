@@ -4,7 +4,7 @@ import sqlite3
 from urllib.parse import quote
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
-from . import web_session_context as context
+from . import web_session_context as context, web_interaction_mode
 from . import web_branch_map as branches
 from .web_session_provider_authority import WebSessionProviderAuthorityError
 
@@ -14,11 +14,15 @@ def install_loop(app, legacy, integration):
     web_model_routes.install_loop(app, legacy, integration)
     web_world_routes.install_loop(app, legacy, integration)
 
-    def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None, clock=False, tz=None):
+    def operation(sid, body=None, *, write=False, identity_only=False, branch_map=False, source=None, clock=False, tz=None, mode=False):
         try:
             with integration._session_lock:
                 if not integration.session_authority.row_for_session(sid):
                     raise context.ContextError("context_session_unavailable", 404)
+                if mode:
+                    if write:
+                        return web_interaction_mode.save(legacy.RELAY_DB, sid, body)
+                    return web_interaction_mode.read(legacy.RELAY_DB, sid)
                 if clock:
                     return context.clock_preview(legacy.RELAY_DB, sid, tz)
                 if branch_map:
@@ -45,6 +49,13 @@ def install_loop(app, legacy, integration):
     async def update(session_id: str, request: Request):
         legacy.check_internal_auth(request)
         return operation(session_id, await legacy.read_internal_json(request), write=True)
+
+    @app.api_route("/loop/sessions/{session_id}/context/mode", methods=["GET", "PATCH"])
+    async def interaction_mode(session_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        write = request.method == "PATCH"
+        body = await legacy.read_internal_json(request) if write else None
+        return operation(session_id, body, write=write, mode=True)
 
     @app.get("/loop/sessions/{session_id}/context/clock")
     async def clock(session_id: str, request: Request):
@@ -94,6 +105,21 @@ def install_relay(relay):
         relay.check_auth(request)
         body = await request.json()
         payload = await asyncio.to_thread(relay.loop_json, f"/loop/sessions/{quote(session_id, safe='')}/context", method="PATCH", body=body)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
+
+    @relay.app.api_route("/app/sessions/{session_id}/context/mode", methods=["GET", "PATCH"])
+    async def interaction_mode(session_id: str, request: Request):
+        relay.check_auth(request)
+        from .provider_settings import read_body
+        path = f"/loop/sessions/{quote(session_id, safe='')}/context/mode"
+        body = None
+        if request.method == "PATCH":
+            body = await read_body(request)
+            try:
+                web_interaction_mode.validate_patch(body)
+            except context.ContextError as exc:
+                raise HTTPException(status_code=exc.status, detail=exc.category) from None
+        payload = await asyncio.to_thread(relay.loop_json, path, method=request.method, body=body)
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @relay.app.get("/app/sessions/{session_id}/context/clock")
