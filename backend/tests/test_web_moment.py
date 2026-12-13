@@ -127,6 +127,50 @@ class Reports(fixture.Fixture, unittest.TestCase):
         with patch.object(xc,"snapshot",return_value=None):
             self.assertEqual(m.web(self.path,{"relationship_id":self.scope},sample=True)["xinchao"],"unavailable")
 
+    def test_lust_snapshot_is_opt_in_and_never_replaces_reports(self):
+        now = datetime.now(timezone.utc)
+        data = dict(schemaVersion=1, system="xinchao-dynamic-mind", generatedAt=now.isoformat(),
+                    drives=[dict(key="crave", value=.9), dict(key="lust", value=.327)],
+                    topDrives=[], dreams=["sensitive"], lust_satiated_until="private")
+        with patch.dict(os.environ, GUITING_XINCHAO_ORIGIN="https://test.invalid",
+                        GUITING_XINCHAO_TOKEN="synthetic-snapshot"), patch.object(httpx, "stream") as stream:
+            before = m.web(self.path, body(self.scope, field(value=8)))
+            self.assertEqual(before["xinchao"], "ready")
+            stream.assert_not_called()
+            stream.return_value.__enter__.return_value = httpx.Response(200, json=data)
+            req = dict(relationship_id=self.scope)
+            result = m.web(self.path, req, sample=True)
+            self.assertEqual(result["xinchao"], "received")
+            self.assertEqual(result["cards"], before["cards"])
+            self.assertEqual(result["series"]["xinchao"], {"desire": [[int(now.timestamp()*1000), 3.27]]})
+            for text in ("sensitive", "lust_satiated_until", "synthetic-snapshot", "crave"):
+                self.assertNotIn(text, json.dumps(result))
+            self.assertEqual(m.web(self.path)["series"], result["series"])
+            stream.assert_called_once()
+            self.assertEqual(stream.call_args.args, ("GET", "https://test.invalid/v1/dashboard/snapshot"))
+            self.assertEqual(stream.call_args.kwargs["headers"]["Authorization"], "Bearer synthetic-snapshot")
+            stream.return_value.__enter__.return_value = httpx.Response(401)
+            failed = m.web(self.path, req, sample=True)
+            self.assertEqual(failed["xinchao"], "unavailable")
+            self.assertEqual(failed["series"], result["series"])
+
+    def test_lust_wins_during_migration_and_bad_values_fail_closed(self):
+        legacy = dict(key="libido", value=.8)
+        data = dict(schemaVersion=1, system="xinchao-dynamic-mind",
+                    generatedAt=datetime.now(timezone.utc).isoformat())
+        with patch.dict(os.environ, GUITING_XINCHAO_ORIGIN="https://test.invalid",
+                        GUITING_XINCHAO_TOKEN="fixture"), patch.object(httpx, "stream") as stream:
+            def fetch(*drives):
+                stream.return_value.__enter__.return_value = httpx.Response(200, json=dict(data, drives=drives))
+                return xc.snapshot()
+            self.assertEqual(fetch(legacy, dict(key="lust", value=0))[1], 0)
+            self.assertEqual(fetch(dict(key="lust", value=1), legacy)[1], 10)
+            for invalid in (True, None, "0.2", -0.1, 1.1):
+                self.assertIsNone(fetch(legacy, dict(key="lust", value=invalid)))
+            self.assertIsNone(fetch(legacy, dict(key="lust")))
+            self.assertIsNone(fetch(legacy, dict(key="lust", value=.2), dict(key="lust", value=.3)))
+            self.assertIsNone(fetch(dict(key="crave", value=.5)))
+
     def test_snapshot_allowlist_and_no_redirect(self):
         data = dict(schemaVersion=1,system="xinchao-dynamic-mind",generatedAt=datetime.now(timezone.utc).isoformat(),
                     drives=[dict(key="libido",value=.327),dict(key="other",value=.22)],dreams="secret")

@@ -275,6 +275,8 @@ class RenderSupervisor:
             api_env = dict(env)
             api_env["API_LOOP_INSTANCE_NONCE"] = config.instance_nonce
             api_env["API_LOOP_INTERNAL_TOKEN"] = config.internal_token
+            # Only the loop handles authenticated Xinchao snapshot reads.
+            env.pop("GUITING_XINCHAO_TOKEN", None)
             relay_env = dict(env)
             relay_env["API_LOOP_EXPECTED_NONCE"] = config.instance_nonce
             relay_env["API_LOOP_INTERNAL_TOKEN"] = config.internal_token

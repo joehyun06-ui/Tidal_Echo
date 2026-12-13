@@ -652,7 +652,10 @@ class SupervisorTests(NoNetworkMixin, unittest.TestCase):
             env = render_env(Path(root))
             env["API_LOOP_INSTANCE_NONCE"] = "stale-instance"
             env["API_LOOP_EXPECTED_NONCE"] = "stale-expected"
+            env["GUITING_XINCHAO_TOKEN"] = "synthetic-snapshot"
             self.assertEqual(supervisor.run(config, env), 1)
+        self.assertEqual(envs[0]["GUITING_XINCHAO_TOKEN"], "synthetic-snapshot")
+        self.assertNotIn("GUITING_XINCHAO_TOKEN", envs[1])
         self.assertEqual(envs[0]["API_LOOP_INSTANCE_NONCE"], config.instance_nonce)
         self.assertEqual(envs[0]["API_LOOP_INTERNAL_TOKEN"], config.internal_token)
         self.assertNotIn("API_LOOP_EXPECTED_NONCE", envs[0])

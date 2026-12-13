@@ -1,4 +1,4 @@
-"""Trusted server configuration only. Import just the simulated libido drive."""
+"""Read only the simulated desire drive from the configured Xinchao snapshot."""
 from datetime import datetime, timezone
 import json
 import os
@@ -32,12 +32,17 @@ def snapshot():
                     return None
                 raw.extend(chunk)
         data = json.loads(raw)
-        if data["system"] != "xinchao-dynamic-mind" or data["schemaVersion"] != 1:
+        if (data["system"] != "xinchao-dynamic-mind" or type(data["schemaVersion"]) is not int
+                or data["schemaVersion"] != 1 or not isinstance(data["drives"], list)):
             return None
         date = datetime.fromisoformat(data["generatedAt"].replace("Z", "+00:00"))
         if not date.tzinfo or abs((datetime.now(timezone.utc)-date).total_seconds()) > 300:
             return None
-        value, = [d["value"] for d in data["drives"] if d["key"] == "libido"]
+        # The installed lust fork migrated libido in place. Never combine the
+        # two names or fall back when an explicit lust value is zero or invalid.
+        drives = data["drives"]
+        key = "lust" if any(d["key"] == "lust" for d in drives) else "libido"
+        value, = [d["value"] for d in drives if d["key"] == key]
         if type(value) in (float, int) and 0 <= value <= 1:
             return int(date.timestamp() * 1000), round(value * 10, 3)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError, AttributeError,
