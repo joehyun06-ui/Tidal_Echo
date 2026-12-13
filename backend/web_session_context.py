@@ -13,8 +13,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TEXT_LIMITS = {"user_name": 80, "assistant_name": 80, "relationship": 500,
                "tone": 500, "avoid": 500, "mode": 80, "recent": 1000,
-               "project": 1000, "agreements": 1000, "timezone": 80}
-SWITCHES = ("state_enabled", "relationship_enabled", "time_enabled")
+               "project": 1000, "agreements": 1000, "timezone": 80,
+               "identity": 400, "unresolved": 600, "short_term": 300}
+SWITCHES = ("state_enabled", "relationship_enabled", "time_enabled", "capsule_enabled")
+EXTENSION = {"identity": "", "unresolved": "", "short_term": "", "short_term_until": "",
+             "capsule_enabled": True}
+STATE_FIELDS = ("mode", "recent", "project", "agreements", "unresolved", "short_term")
+PERSONA_FIELDS = ("user_name", "assistant_name", "relationship", "tone", "avoid", "identity")
 META_KEY = "web_context_v1"
 CURRENT_VERSION = 2
 
@@ -26,16 +31,30 @@ class ContextError(ValueError):
 
 
 def defaults():
-    return {**dict.fromkeys(TEXT_LIMITS, ""), **dict.fromkeys(SWITCHES, True)}
+    return {**dict.fromkeys(TEXT_LIMITS, ""), **dict.fromkeys(SWITCHES, True), "short_term_until": ""}
+
+
+def compatible(config):
+    """Keep the original config shape for older PWA clients until an extension is used."""
+    if all(config[k] == v for k, v in EXTENSION.items()):
+        return {k: v for k, v in config.items() if k not in EXTENSION}
+    return config
+
+
+def _valid_text(text, limit):
+    return (isinstance(text, str) and len(text) <= limit and
+            all((ord(c) >= 32 or c in "\n\t") and not 0xd800 <= ord(c) <= 0xdfff for c in text))
 
 
 def validate(value):
+    if isinstance(value, dict) and set(value) == set(defaults()) - set(EXTENSION):
+        value = {**value, **EXTENSION}
     if not isinstance(value, dict) or set(value) != set(defaults()):
         raise ContextError("context_invalid")
     clean = {}
     for key, limit in TEXT_LIMITS.items():
         text = value[key]
-        if not isinstance(text, str) or len(text) > limit or any(ord(c) < 32 and c not in "\n\t" for c in text):
+        if not _valid_text(text, limit):
             raise ContextError("context_invalid")
         clean[key] = text.strip()
     for key in SWITCHES:
@@ -44,7 +63,36 @@ def validate(value):
         clean[key] = value[key]
     if clean["timezone"]:
         zone(clean["timezone"], strict=True)
+    until = value["short_term_until"]
+    if not isinstance(until, str) or len(until) > 24:
+        raise ContextError("context_invalid")
+    if until:
+        try:
+            end = datetime.fromisoformat(until)
+            if (not clean["short_term"] or not until.endswith("Z")
+                    or end.isoformat(timespec="milliseconds").replace("+00:00", "Z") != until):
+                raise ValueError()
+        except ValueError:
+            raise ContextError("context_invalid") from None
+    clean["short_term_until"] = until
     return clean
+
+
+def enabled(config, group):
+    return config["capsule_enabled"] and config[group + "_enabled"]
+
+
+def active_fields(config, now):
+    """Shared projection for sends, identity review and continuation extracts."""
+    state = persona = None
+    if enabled(config, "state"):
+        state = {k: config[k] for k in STATE_FIELDS if config[k]}
+        until = config["short_term_until"]
+        if until and now >= datetime.fromisoformat(until):
+            state.pop("short_term", None)
+    if enabled(config, "relationship"):
+        persona = {k: config[k] for k in PERSONA_FIELDS if config[k]}
+    return state, persona
 
 
 def zone(name, *, strict=False):
@@ -93,6 +141,13 @@ def get(path, sid):
         return _get(conn, sid)
 
 
+def review_identity(path, sid):
+    value = get(path, sid)
+    _, persona = active_fields(value["config"], datetime.now(timezone.utc))
+    return {"ok": True, "contract_version": 1, "root_id": value["root_id"],
+            "revision": value["revision"], "identity": persona}
+
+
 def save(path, sid, body):
     if not isinstance(body, dict) or set(body) != {"revision", "config"} or type(body["revision"]) is not int or body["revision"] < 0:
         raise ContextError("context_invalid")
@@ -101,8 +156,16 @@ def save(path, sid, body):
         previous = _get(conn, sid)
         if previous["revision"] != body["revision"]:
             raise ContextError("context_revision_conflict", 409)
+        if "capsule_enabled" not in body["config"]:
+            # An old device can neither erase new fields nor silently re-enable them.
+            before = previous["config"]
+            if ((before["identity"] and not before["relationship_enabled"] and config["relationship_enabled"])
+                    or ((before["short_term"] or before["unresolved"]) and
+                        not before["state_enabled"] and config["state_enabled"])):
+                raise ContextError("context_revision_conflict", 409)
+            config.update({key: before[key] for key in EXTENSION})
         conn.execute("INSERT OR REPLACE INTO web_session_context VALUES (?,?,?,?)",
-                     (previous["root_id"], previous["revision"] + 1, json.dumps(config, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+                     (previous["root_id"], previous["revision"] + 1, json.dumps(compatible(config), ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
         return _get(conn, sid)
 
 
@@ -119,7 +182,7 @@ def copy_in_transaction(conn, source, target):
         return
     value = _get(conn, source)
     conn.execute("INSERT OR IGNORE INTO web_session_context VALUES (?,?,?,?)",
-                 (target, 1, json.dumps(value["config"], ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+                 (target, 1, json.dumps(compatible(value["config"]), ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
 
 
 def delete(conn, sid):
@@ -135,11 +198,8 @@ def snapshot(path, sid, device_timezone=None, *, now=None):
         state = _get(conn, sid)
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
-        if config["state_enabled"]:
-            value["state"] = {k: config[k] for k in ("mode", "recent", "project", "agreements") if config[k]}
-        if config["relationship_enabled"]:
-            value["relationship"] = {k: config[k] for k in ("user_name", "assistant_name", "relationship", "tone", "avoid") if config[k]}
-        if config["time_enabled"]:
+        value["state"], value["relationship"] = active_fields(config, now)
+        if enabled(config, "time"):
             tz = zone(config["timezone"] or device_timezone)
             # One offset-aware clock plus elapsed seconds. The exact timestamps
             # already live on their original messages.
@@ -166,11 +226,10 @@ def _compact_parts(value):
     revision = value["revision"]
     if type(revision) is not int or revision < 0:
         raise ContextError("context_snapshot_invalid", 409)
-    for section, fields in (("state", ("mode", "recent", "project", "agreements")),
-                            ("relationship", ("user_name", "assistant_name", "relationship", "tone", "avoid"))):
+    for section, fields in (("state", STATE_FIELDS), ("relationship", PERSONA_FIELDS)):
         data = value[section]
         if data is not None and (not isinstance(data, dict) or any(
-                k not in fields or not isinstance(v, str) or not v or len(v) > TEXT_LIMITS[k]
+                k not in fields or not v or not _valid_text(v, TEXT_LIMITS[k])
                 for k, v in data.items())):
             raise ContextError("context_snapshot_invalid", 409)
     state, relationship = value["state"], value["relationship"]
@@ -206,7 +265,8 @@ def prompt_parts(meta):
             or set(value) != {"version", "revision", "state", "relationship", "time"}):
         raise ContextError("context_snapshot_invalid", 409)
     serialized = _json(value)
-    if len(serialized) > 8000:
+    # Quotes, backslashes and line breaks take two characters in the JSON wire format.
+    if len(serialized) > (8000 if value["version"] == 1 else 2 * sum(TEXT_LIMITS.values()) + 1024):
         raise ContextError("context_snapshot_invalid", 409)
     if value["version"] == CURRENT_VERSION:
         return _compact_parts(value)

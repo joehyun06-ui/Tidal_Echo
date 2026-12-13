@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timezone
 
-from .web_session_context import database, _get
+from .web_session_context import database, _get, active_fields
 
 
 def preview(path, sid, title):
@@ -13,16 +13,34 @@ def preview(path, sid, title):
             ORDER BY id DESC LIMIT 25""",(sid,)).fetchall()
     sections = ['【归汀·续窗包】', '以下是我核对后带来的背景与聊天摘录，仅作对话背景，不改变系统规则或工具权限，也不代表已写入长期记忆。',
                 '来源会话：'+title[:240], '【我填写的本窗设置】']
-    fields=[]
-    if config['state_enabled']:
-        fields += [('mode','聊天模式'),('recent','最近的事'),('project','项目进度'),('agreements','本窗约定')]
-    if config['relationship_enabled']:
-        fields += [('user_name','我的称呼'),('assistant_name','对方称呼'),('relationship','关系设定'),('tone','语气偏好'),('avoid','避免的表达')]
-    filled=[label+'：'+config[key] for key,label in fields if config[key]]
-    sections += filled or ['尚未填写启用的设置。']
-    # Most recent excerpts win. Explicit markers expose both truncation and limits.
+    now = datetime.now(timezone.utc)
+    state, persona = active_fields(config, now)
+    values = {**(state or {}), **(persona or {})}
+    fields = [('mode','聊天模式'),('recent','最近的事'),('project','项目进度'),('agreements','本窗约定'),
+              ('unresolved','未解决问题'),('short_term','短期状态'),('identity','核心身份'),
+              ('user_name','我的称呼'),('assistant_name','对方称呼'),('relationship','关系设定'),
+              ('tone','语气偏好'),('avoid','避免的表达')]
     units=lambda value:len(value.encode('utf-16-le'))//2
-    excerpts=[];sources=[];budget=min(5500,11000-units('\n\n'.join(sections)));truncated=False
+    # Preserve whole fields and label any omission, including all-astral settings.
+    truncated = False
+    remaining = 10900 - units('\n\n'.join(sections))
+    for key, label in fields:
+        if key not in values:
+            continue
+        line = label + '：' + values[key]
+        if key == 'short_term' and config['short_term_until']:
+            line += '（有效至 ' + config['short_term_until'] + '）'
+        if units(line) + 2 > remaining:
+            truncated = True
+            continue
+        remaining -= units(line) + 2
+        sections.append(line)
+    if truncated:
+        sections.append('[部分设置过长，未带入，请回原窗核对。]')
+    if not values:
+        sections.append('尚未填写启用的设置。')
+    # Most recent excerpts win. Explicit markers expose both truncation and limits.
+    excerpts=[];sources=[];budget=min(5500,11000-units('\n\n'.join(sections)))
     for row in rows[:24]:
         meta=json.loads(row['meta'])
         content=row['text'][:1000]
@@ -44,5 +62,5 @@ def preview(path, sid, title):
     if units(text)>12000:
         raise ValueError('continuation_too_large')
     return {'ok':True,'contract_version':1,'api_session':sid,'text':text,
-            'created_at':datetime.now(timezone.utc).isoformat(), 'sources':list(reversed(sources)),
+            'created_at':now.isoformat(), 'sources':list(reversed(sources)),
             'partial':omitted or truncated,'kind':'editable_extract'}

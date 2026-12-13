@@ -9,12 +9,15 @@ from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
 def install_loop(app, legacy, integration):
-    def operation(sid, body=None, *, write=False):
+    def operation(sid, body=None, *, write=False, identity_only=False):
         try:
             with integration._session_lock:
                 if not integration.session_authority.row_for_session(sid):
                     raise context.ContextError("context_session_unavailable", 404)
-                return context.save(legacy.RELAY_DB, sid, body) if write else context.get(legacy.RELAY_DB, sid)
+                if identity_only:
+                    return context.review_identity(legacy.RELAY_DB, sid)
+                value = context.save(legacy.RELAY_DB, sid, body) if write else context.get(legacy.RELAY_DB, sid)
+                return {**value, "capsule_version": 1, "config": context.compatible(value["config"])}
         except context.ContextError as error:
             return JSONResponse({"ok": False, "error": error.category}, status_code=error.status)
         except WebSessionProviderAuthorityError:
@@ -32,6 +35,11 @@ def install_loop(app, legacy, integration):
         legacy.check_internal_auth(request)
         return operation(session_id, await legacy.read_internal_json(request), write=True)
 
+    @app.get("/loop/sessions/{session_id}/context/identity")
+    async def identity(session_id: str, request: Request):
+        legacy.check_internal_auth(request)
+        return operation(session_id, identity_only=True)
+
 
 def install_relay(relay):
     if getattr(relay, "_WEB_SESSION_CONTEXT_INSTALLED", False):
@@ -48,6 +56,12 @@ def install_relay(relay):
         relay.check_auth(request)
         body = await request.json()
         payload = await asyncio.to_thread(relay.loop_json, f"/loop/sessions/{quote(session_id, safe='')}/context", method="PATCH", body=body)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
+
+    @relay.app.get("/app/sessions/{session_id}/context/identity")
+    async def identity(session_id: str, request: Request):
+        relay.check_auth(request)
+        payload = await asyncio.to_thread(relay.loop_json, f"/loop/sessions/{quote(session_id, safe='')}/context/identity")
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     original = relay.dispatch_human_message
