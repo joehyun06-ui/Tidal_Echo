@@ -480,6 +480,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         conn.row_factory = sqlite3.Row
                         from .web_session_context import copy_in_transaction
                         copy_in_transaction(conn, session_id, target)
+                        if body["mode"] == "branch" and rewritten is None:
+                            from .web_branch_map import record
+                            record(conn, target, session_id, body["message_id"], fingerprint)
                         if draft.get("draft_attachments"):
                             from .web_session_delete import retain_branch_uploads
                             retain_branch_uploads(conn, target, draft["draft_attachments"])
