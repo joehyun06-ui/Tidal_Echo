@@ -270,6 +270,13 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             return await generate(self.runtime, sid, "mood-" + str(mid), instruction,
                                   material, owned_session=session)
 
+        async def private_writer(instruction, material):
+            return await generate(self.runtime, sid, "room-" + str(mid), instruction,
+                                  material, owned_session=session)
+
+        from .web_private_room import visit
+        await visit(self.runtime.relay_db, sid, mid, persona, private_writer,
+                    native=(self.store_path, job["generation_id"]))
         hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, scorer=score)
         if hint:
             body = text.text if isinstance(text, ImageMessageInput) else text
