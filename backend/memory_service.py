@@ -97,6 +97,19 @@ class MemoryReadService:
                 )
         return True, ""
 
+    def portable_page(self, *, after: int, through: int) -> dict:
+        """Paged owner export, independent of bounded model-context retrieval."""
+        self._require_enabled()
+        if (any(type(i) is not int or not 0 <= i <= 2**53 - 1 for i in (after, through))
+                or bool(after) != bool(through) or after > through):
+            raise MemoryServiceError("invalid_query")
+        if not self.readiness()[0]:
+            raise MemoryServiceError("memory_unavailable")
+        try:
+            return self._reader.read_portable_page(after, through)
+        except memory_store.MemoryStoreError as exc:
+            raise self._translate_error(exc) from None
+
     def get_active_memories(
         self,
         *,
