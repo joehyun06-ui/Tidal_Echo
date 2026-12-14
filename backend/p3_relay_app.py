@@ -33,6 +33,7 @@ from backend import (
     provider_model_migration,
     provider_route_classification_probe,
     web_provider_capabilities,
+    web_portability,
 )
 
 
@@ -606,3 +607,5 @@ _install_session_retire_route()
 _install_session_delete_route()
 _install_memory_evidence_readonly_route()
 _install_memory_session_write_preflight_route()
+
+web_portability.install(app, relay_app)

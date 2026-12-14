@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Sequence
@@ -2816,6 +2817,54 @@ class MemoryReader:
     get_item_by_key = MemoryStore.get_item_by_key
     get_sources = MemoryStore.get_sources
     get_active_items = MemoryStore.get_active_items
+
+    def read_portable_page(self, after: int, ceiling: int) -> dict:
+        """Owner-initiated, read-only export. Never return source bodies or keys."""
+        try:
+            with closing(channel_store.connect_readiness(self.path)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                if not ceiling:
+                    ceiling = conn.execute("SELECT coalesce(max(id),0) FROM memory_items").fetchone()[0]
+                rows = conn.execute(
+                    """SELECT id,kind,scope_type,scope_ref,normalized_content AS content,
+                              explicitness,first_observed_at,last_confirmed_at,updated_at
+                         FROM memory_items
+                        WHERE id > ? AND id <= ? AND status='active' AND sensitivity='normal'
+                          AND ((scope_type='global_user' AND scope_ref='')
+                            OR (scope_type='channel' AND scope_ref='web')
+                            OR scope_type IN ('project','session'))
+                        ORDER BY id LIMIT 65""",
+                    (after, ceiling),
+                ).fetchall()
+                page = rows[:64]
+                result = []
+                omitted = 0
+                for row in page:
+                    linked = conn.execute(
+                        """SELECT m.id,
+                                  json_extract(m.meta,'$.api_session') AS sid,
+                                  json_extract(m.meta,'$.web_deleted') IS NOT NULL
+                                    OR coalesce(json_extract(m.meta,'$.whisper'),0) != 0
+                                    OR coalesce(json_extract(m.meta,'$.private'),0) != 0 AS hidden
+                             FROM (
+                                SELECT canonical_message_id FROM memory_sources WHERE memory_id=?
+                                UNION SELECT canonical_message_id FROM memory_candidate_sources WHERE memory_id=?
+                             ) AS s LEFT JOIN messages m ON m.id=s.canonical_message_id
+                             LIMIT 257""", (row["id"], row["id"])
+                    ).fetchall()
+                    if (not linked or len(linked) > 256
+                            or any(m["id"] is None or m["hidden"] for m in linked)):
+                        omitted += 1
+                        continue
+                    item = dict(row)
+                    del item["id"]
+                    item["source_sessions"] = sorted({m["sid"] or "__legacy__" for m in linked})
+                    result.append(item)
+                return {"items": result, "through": ceiling, "omitted": omitted,
+                        "next": page[-1]["id"] if len(rows) > len(page) else 0}
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            raise MemoryStoreError("storage_unavailable") from None
 
     def validate_runtime_profile_state(self) -> bool:
         expected = self._expected_profile
