@@ -257,6 +257,25 @@ class PrivateRoom(unittest.TestCase):
         self.turn(draft(),mid=mid,native=(path,'active')).assert_awaited_once()
         self.assertEqual(len(self.entries()),1)
 
+    def test_unbound_native_turn_skips_visit_without_losing_reply(self):
+        from backend.codex_mcp_chat import McpCodexWorker, ResubscribingCodexGenerationWorker
+        for has_path, has_id in ((False, False), (True, False), (False, True)):
+            with self.subTest(store=has_path, generation=has_id):
+                worker = object.__new__(McpCodexWorker)
+                worker.runtime = SimpleNamespace(relay_db=self.path)
+                job = dict(api_session="chat", canonical_message_id=self.start())
+                if has_path:
+                    worker.store_path = self.path.parent / "native.db"
+                if has_id:
+                    job["generation_id"] = "active"
+                worker.chat_mcp = SimpleNamespace(active=job)
+                with patch.object(room, "visit", new=AsyncMock()) as visit, \
+                     patch("backend.inner_trace.prepare", new=AsyncMock(return_value=None)), \
+                     patch.object(ResubscribingCodexGenerationWorker, "_dispatch_turn", new=AsyncMock()) as reply:
+                    asyncio.run(worker._dispatch_turn(1, {}, "synthetic", "persona"))
+                    visit.assert_not_awaited()
+                    reply.assert_awaited_once_with(1, {}, "synthetic", "persona")
+
     def test_private_turns_skipped_before_reading_or_requesting_a_model(self):
         self.turn(draft())
         self.knock()
