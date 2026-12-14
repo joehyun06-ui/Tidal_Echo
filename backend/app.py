@@ -46,6 +46,7 @@ try:
         channel_store,
         deployment_config,
         kelivo_service,
+        push_privacy,
         memory_candidate_decision_composition,
         memory_candidate_decision_ledger,
         memory_candidate_review,
@@ -63,6 +64,7 @@ except ImportError:  # support `python backend/app.py`
     import channel_store
     import deployment_config
     import kelivo_service
+    import push_privacy
     import memory_candidate_decision_composition
     import memory_candidate_decision_ledger
     import memory_candidate_review
@@ -628,7 +630,7 @@ def rows_to_messages(rows) -> list:
 # web push — subscription storage + send
 # ---------------------------------------------------------------------------
 
-def save_subscription(endpoint: str, p256dh: str, auth: str, ua: str = "") -> None:
+def save_subscription(endpoint: str, p256dh: str, auth: str, ua: str = "", *, preview=None) -> None:
     with db() as conn:
         conn.execute(
             """
@@ -638,11 +640,13 @@ def save_subscription(endpoint: str, p256dh: str, auth: str, ua: str = "") -> No
             """,
             (endpoint, p256dh, auth, ua, now_iso(), None),
         )
+        push_privacy.remember(conn, endpoint, preview)
         conn.commit()
 
 
 def delete_subscription(endpoint: str) -> None:
     with db() as conn:
+        push_privacy.forget(conn, endpoint)
         conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         conn.commit()
 
@@ -679,15 +683,18 @@ def _send_one_push(sub: dict, data: str):
         return sub["endpoint"], -1
 
 
-async def push_to_all(payload: dict) -> dict:
+async def push_to_all(payload: dict, *, message=None) -> dict:
     """Best-effort fan-out to all subscriptions; never raises. 404/410 prunes dead subs."""
     if webpush is None or not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_PEM:
         return {"sent": 0, "dead": 0, "skipped": "not_configured"}
-    subs = list_subscriptions()
+    with db() as conn:
+        subs = list(push_privacy.subscriptions(conn))
     if not subs:
         return {"sent": 0, "dead": 0}
-    data = json.dumps(payload, ensure_ascii=False)
-    results = await asyncio.gather(*[asyncio.to_thread(_send_one_push, s, data) for s in subs])
+    variants = {mode: push_privacy.payload(payload, mode, message) for mode in {m for _, m in subs}}
+    results = await asyncio.gather(*[
+        asyncio.to_thread(_send_one_push, sub, variants[mode]) for sub, mode in subs
+    ])
     sent = dead = 0
     for endpoint, status in results:
         if status == 0:
@@ -983,7 +990,7 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     await broadcast(app_subs, app_payload(msg))
     if base_kind == "reply" and not app_subs:
         try:
-            await push_to_all(notification_from_message(msg))
+            await push_to_all(notification_from_message(msg), message=msg)
         except Exception:
             pass
     return {"id": msg["id"], "stream_id": stream_id, "saved": True}
@@ -2683,7 +2690,7 @@ async def channel_out(request: Request):
     # only push real replies, not 'thinking' chatter.
     if kind == "reply" and not app_subs:
         try:
-            await push_to_all(notification_from_message(msg))
+            await push_to_all(notification_from_message(msg), message=msg)
         except Exception:
             pass  # a push failure must never affect persistence/fan-out
     return {"id": msg["id"]}
@@ -3020,8 +3027,14 @@ async def app_subscribe(request: Request):
     if not endpoint or not p256dh or not auth:
         raise HTTPException(status_code=400, detail="endpoint + keys.p256dh + keys.auth required")
     ua = request.headers.get("user-agent", "")[:200]
-    save_subscription(endpoint, p256dh, auth, ua)
-    return {"ok": True, "count": len(list_subscriptions())}
+    preview = body.get("preview")
+    if preview is not None and preview not in push_privacy.MODES:
+        raise HTTPException(status_code=400, detail="invalid_preview_mode")
+    save_subscription(endpoint, p256dh, auth, ua, preview=preview)
+    result = {"ok": True, "count": len(list_subscriptions())}
+    if preview is not None:
+        result["preview"] = preview
+    return result
 
 
 @app.post("/app/unsubscribe")
