@@ -270,6 +270,16 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             return await generate(self.runtime, sid, "mood-" + str(mid), instruction,
                                   material, owned_session=session)
 
+        async def private_writer(instruction, material):
+            return await generate(self.runtime, sid, "room-" + str(mid), instruction,
+                                  material, owned_session=session)
+
+        # A private visit needs both parts of the native job binding. An
+        # unbound turn still gets its regular reply, never an API-mode visit.
+        if getattr(self, "store_path", None) and job.get("generation_id"):
+            from .web_private_room import visit
+            await visit(self.runtime.relay_db, sid, mid, persona, private_writer,
+                        native=(self.store_path, job["generation_id"]))
         hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, scorer=score)
         if hint:
             body = text.text if isinstance(text, ImageMessageInput) else text

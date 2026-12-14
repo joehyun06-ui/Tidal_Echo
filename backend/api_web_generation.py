@@ -479,8 +479,19 @@ class ApiWebRuntime:
                         [{"role":"system","content":instruction},{"role":"user","content":material}],
                         session_id=sid,allow_fallback=False,max_tokens=256,rewrite=True, **options)
 
-            self.providers[mid] = asyncio.create_task(prepare(self.legacy.RELAY_DB, sid, mid,
-                "api", getattr(self.legacy, "PERSONA", ""), writer, scorer=score))
+            async def private_writer(instruction, material):
+                with capture_scope(self.usage_collector, sid, f"room-{mid}"):
+                    return await self.legacy.run_model(
+                        [{"role": "system", "content": instruction}, {"role": "user", "content": material}],
+                        session_id=sid, allow_fallback=False, max_tokens=2200, rewrite=True, **options)
+
+            async def prepare_turn():
+                from .web_private_room import visit
+                persona = getattr(self.legacy, "PERSONA", "")
+                await visit(self.legacy.RELAY_DB, sid, mid, persona, private_writer)
+                return await prepare(self.legacy.RELAY_DB, sid, mid, "api", persona, writer, scorer=score)
+
+            self.providers[mid] = asyncio.create_task(prepare_turn())
             try:
                 hint = await self.providers[mid]
             except asyncio.CancelledError:
