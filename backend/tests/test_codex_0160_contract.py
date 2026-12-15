@@ -134,7 +134,9 @@ class BundledCodexContractTests(unittest.IsolatedAsyncioTestCase):
         Draft7Validator(schema).validate({'dynamicTools': TOOLS})
         request = {'threadId': 'thread', 'turnId': 'turn', 'callId': 'call', 'namespace': None,
                    'tool': 'guiting_plugin_call', 'arguments': {'name': 'mcp_fixture', 'arguments': {'query': 'synthetic'}}}
-        for name, payload in [('DynamicToolCallParams', request), ('DynamicToolCallResponse', output({'status': 'completed'}))]:
+        for name, payload in [('DynamicToolCallParams', request),
+                              ('DynamicToolCallParams', dict(request, supportedResultFormat='structuredContent')),
+                              ('DynamicToolCallResponse', output({'status': 'completed'}))]:
             Draft7Validator(json.loads((self.schema_dir / (name + '.json')).read_text())).validate(payload)
 
     async def test_reply_projection_accepts_real_cli_notification_schemas(self):

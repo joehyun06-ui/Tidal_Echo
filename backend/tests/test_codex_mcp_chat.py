@@ -68,6 +68,25 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.01)
         self.fail('proposal missing')
 
+    async def test_optional_result_capability_does_not_change_tool_permissions(self):
+        def listing(key, **extra):
+            return self.params(callId=key, tool='guiting_plugin_list', arguments={}, **extra)
+        old = await self.manager.handle(listing('plain'))
+        self.assertTrue(old['success'])
+        for key, fmt in [('null', None), ('structured', 'structuredContent')]:
+            self.assertEqual(await self.manager.handle(listing(key, supportedResultFormat=fmt)), old)
+        for i, extra in enumerate([{'supportedResultFormat': 'other'}, {'supportedResultFormat': {}},
+                                   {'supportedResultFormat': 'structuredContent', 'unrecognized': True},
+                                   {'supportedResultFormat': 'structuredContent', 'namespace': 'other'}]):
+            result = await self.manager.handle(listing(f'invalid-{i}', **extra))
+            self.assertFalse(result['success'])
+        task = asyncio.create_task(self.manager.handle(self.params(supportedResultFormat='structuredContent')))
+        row = await self.pending()
+        self.assertEqual(self.calls, [])
+        self.store.decision('chat', row['id'], {'revision': row['revision'], 'decision': 'deny'})
+        self.assertFalse((await task)['success'])
+        self.assertEqual(self.calls, [])
+
     async def test_native_list_and_approved_call_are_correlated_and_one_use(self):
         value = await self.manager.handle(self.params(tool='guiting_plugin_list', arguments={}))
         self.assertTrue(value['success']); self.assertIn(self.alias, value['contentItems'][0]['text'])
