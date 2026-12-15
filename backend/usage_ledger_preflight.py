@@ -15,7 +15,10 @@ from .usage_ledger_capture import CachePolicy, RouteProfile
 from .usage_ledger_paths import lexically_separate
 
 MAX_BYTES = 65536
-CODEX_SCHEMA_VERSION = '0.160.0'
+CODEX_SCHEMA_VERSION = '0.177.4'
+# Only these two pins passed the same notification/usage contract. Existing
+# capture plans stay on disk unchanged. Do not infer support from a version range.
+CODEX_PLAN_VERSIONS = (CODEX_SCHEMA_VERSION, '0.160.0')
 HOOKS = frozenset({'authenticated_routes', 'session_authority', 'message_counts',
                   'session_delete', 'version_delete', 'retention_reviewed', 'continuations'})
 API_SOURCES = frozenset({'web_chat', 'web_mcp'})
@@ -120,7 +123,7 @@ def _review(value):
         for k in ('exclusive_threads', 'durable_binding', 'background_reconciliation', 'manual_compaction'):
             if type(spec[k]) is not bool: invalid()
         native = paths.get('codex_db')
-        checks.update(codex_schema_matches=spec['cli_version'] == CODEX_SCHEMA_VERSION,
+        checks.update(codex_schema_matches=spec['cli_version'] in CODEX_PLAN_VERSIONS,
                       codex_store_declared=native is not None,
                       codex_durable_binding=spec['durable_binding'],
                       codex_background_reconciliation=spec['background_reconciliation'],

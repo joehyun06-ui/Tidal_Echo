@@ -16,7 +16,7 @@ from .usage_ledger_codex import CodexCollector
 from .usage_ledger_compaction import ManualCompactionReceipts
 from .usage_ledger_continuation import Continuations
 from .usage_ledger_creation import ContinuationCreation
-from .usage_ledger_preflight import CODEX_SCHEMA_VERSION
+from .usage_ledger_preflight import CODEX_PLAN_VERSIONS
 from .usage_ledger_paths import separate_paths
 from .usage_ledger_sources import MessageCounts
 
@@ -51,7 +51,7 @@ class LedgerServices:
                 invalid()
             if codex_provider_id is not None:
                 identifier(codex_provider_id)
-                if paths[2] is None or codex_cli_version != CODEX_SCHEMA_VERSION: invalid()
+                if paths[2] is None or codex_cli_version not in CODEX_PLAN_VERSIONS: invalid()
             elif codex_cli_version is not None or exclusive_threads:
                 invalid()
         except (ValueError, TypeError, OSError, RuntimeError):

@@ -169,8 +169,12 @@ class Manager:
         self.running.add(task)
         try:
             async with asyncio.timeout_at(min(self.deadline, time.monotonic() + 665)):
-                allowed = {'threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments'}
+                # 0.177.4 advertises an optional result capability. Keep our
+                # existing text reply and never forward metadata as arguments.
+                allowed = {'threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments',
+                           'supportedResultFormat'}
                 if (set(params) - allowed or params.get('namespace') is not None
+                        or params.get('supportedResultFormat') not in (None, 'structuredContent')
                         or any(not isinstance(params.get(k), str) or not params[k] or len(params[k]) > 160 for k in ('threadId', 'turnId', 'callId'))
                         or params.get('tool') not in _TOOL_NAMES):
                     raise mcp.McpError('invalid_request')

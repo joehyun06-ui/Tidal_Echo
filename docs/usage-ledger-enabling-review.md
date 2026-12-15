@@ -57,7 +57,7 @@ python -m backend.usage_ledger_preflight --config /path/to/credential-free-plan.
 | `api.profiles` | 直接复用 `RouteProfile` / `CachePolicy` 的校验，核对精确匹配、重复项；允许缺少价格或 unknown dialect，但披露数量且不声称费用完整 |
 | `api.fingerprint_key_configured` | 只接受布尔声明，禁止在计划中提交 HMAC 密钥；运行时真正的密钥验证仍由采集器完成 |
 | `api.dynamic_routes_reviewed` | 是否已审阅运行期间路由变更的重新核对流程，不能只核对启动时的主模型 |
-| `codex` | provider_id、固定适配版本 0.160.0、exclusive_threads、max_pending、durable_binding、background_reconciliation、manual_compaction；未声明独占时允许上下文观测但禁用跨轮推算 |
+| `codex` | provider_id、固定适配版本 0.177.4（兼容既有 0.160.0 计划）、exclusive_threads、max_pending、durable_binding、background_reconciliation、manual_compaction；未声明独占时允许上下文观测但禁用跨轮推算 |
 | `api` / `codex` 为 null | 该模式未计划接入，不要求另一模式的专属配置，并列出未计划的 Web 来源；不能两者都为空 |
 
 路径检查仅验证字符串关系。它**不证明**目录实际挂载、可写、符号链接/硬链接没有别名、
