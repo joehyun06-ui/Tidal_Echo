@@ -16,7 +16,9 @@ def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS thoughts (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, provider TEXT NOT NULL,
         prompt_id INTEGER UNIQUE NOT NULL, message_id INTEGER UNIQUE, content TEXT NOT NULL,
-        source_language TEXT, created_at INTEGER DEFAULT (unixepoch()))""")
+        source_language TEXT, created_at INTEGER DEFAULT (unixepoch()), summary TEXT)""")
+    if "summary" not in {r[1] for r in conn.execute("PRAGMA table_info(thoughts)")}:
+        conn.execute("ALTER TABLE thoughts ADD COLUMN summary TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS thought_translations (
         thought_id TEXT NOT NULL, target_language TEXT NOT NULL, provider TEXT NOT NULL,
         model TEXT NOT NULL, source_hash TEXT NOT NULL, translated_content TEXT NOT NULL,
@@ -32,7 +34,7 @@ def initialize(conn):
             {when} BEGIN DELETE FROM thoughts WHERE message_id=OLD.id OR prompt_id=OLD.id; END""")
 
 
-def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None):
+def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None, summary=None):
     # Cross-process handoff. Only seal() can attach a completed, canonical reply.
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -43,10 +45,10 @@ def stage(path, sid, mid, provider, prose, *, source_language=None, expected_tex
                     (mid,sid,expected_text)).fetchone():
                 return
         conn.execute("DELETE FROM thoughts WHERE message_id IS NULL AND created_at < unixepoch()-86400")
-        conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language)
-            SELECT ?,?,?,id,?,? FROM messages WHERE id=? AND direction='in' AND kind='user'
+        conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language,summary)
+            SELECT ?,?,?,id,?,?,? FROM messages WHERE id=? AND direction='in' AND kind='user'
               AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL""",
-            (uuid.uuid4().hex, sid, provider, prose, source_language, mid, sid))
+            (uuid.uuid4().hex, sid, provider, prose, source_language, summary, mid, sid))
 
 
 def seal(conn, reply_id, meta):
@@ -83,6 +85,17 @@ def read(conn, sid, tid):
         AND json_extract(m.meta,'$.source')=t.provider||'_generation'
         AND json_extract(m.meta,'$.reply_to')=CAST(t.prompt_id AS TEXT)""", (tid, sid)).fetchone()
     return dict(row) if row else None
+
+
+def preview(row):
+    """A stored synopsis if present; otherwise a short literal excerpt (legacy)."""
+    summary = row.get("summary")
+    if isinstance(summary, str) and 0 < len(summary.strip()) <= 40:
+        return summary.strip()
+    text = " ".join(row["content"].split())
+    if len(text) <= 32:
+        return text
+    return text[:32].rstrip() + "…"
 
 
 def cache_key(row, target, translator):

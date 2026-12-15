@@ -74,9 +74,11 @@ def install(relay, translator=None):
         sid = validate(request, thought_id)
         with store.connect(relay.DB_PATH) as conn:
             row = original(conn, sid, thought_id)
-        return JSONResponse({"thought_id": thought_id, "message_id": row["message_id"],
-                             "content": row["content"], "source_language": row["source_language"]},
-                            headers={"Cache-Control": "private, no-store"})
+        payload = {"thought_id": thought_id, "message_id": row["message_id"],
+                   "summary": store.preview(row), "source_language": row["source_language"]}
+        if request.query_params.get("preview") != "1":
+            payload["content"] = row["content"]
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @relay.app.post("/api/thoughts/{thought_id}/translate")
     async def translate(request: Request, thought_id: str):
