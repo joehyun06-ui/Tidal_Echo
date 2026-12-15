@@ -144,6 +144,20 @@ class EntrypointTests(EntryFixture):
         services = self.load(**{MODE: 'history', SNAPSHOT_CONTROL_DIR: object()})
         self.assertIsNone(services.ledger._snapshot_hook)
 
+    def test_new_pin_and_unchanged_legacy_codex_plan_are_compatible(self):
+        self.plan['api'] = None
+        self.plan['codex'] = mock_plan()['codex']
+        self.assertEqual(self.plan['codex']['cli_version'], '0.177.4')
+        for version in ('0.177.3', '0.160.1'):
+            self.plan['codex']['cli_version'] = version
+            with self.subTest(version=version), self.assertRaises(LedgerError):
+                self.load()
+            self.assertFalse(self.path.exists())
+        self.plan['codex']['cli_version'] = '0.160.0'
+        services = self.load()
+        self.assertIsNotNone(services.codex)
+        self.assertEqual(json.loads(self.plan_path.read_text()), self.plan)
+
     def test_native_only_capture_does_not_read_api_fingerprint_secret(self):
         self.plan['api'] = None; self.plan['codex'] = mock_plan()['codex']
         services = self.load(**{FINGERPRINT_KEY:None})

@@ -19,7 +19,7 @@ from backend.codex_generation_progress import ReplyProgress
 from backend.codex_generation_images import ImageInput, ImageMessageInput
 
 
-class Codex0160ContractTests(unittest.IsolatedAsyncioTestCase):
+class BundledCodexContractTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
@@ -152,8 +152,8 @@ class Codex0160ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["text"], "哈哈，完成")
 
     async def test_pinned_binary_and_emitted_generation_requests(self):
-        self.assertEqual(importlib.metadata.version("openai-codex"), "0.160.0")
-        self.assertEqual(self.version, "codex-cli 0.160.0")
+        self.assertEqual(importlib.metadata.version("openai-codex"), "0.177.4")
+        self.assertEqual(self.version, "codex-cli 0.177.4")
         names = {
             "account/read": "GetAccountParams", "model/list": "ModelListParams",
             "config/read": "ConfigReadParams", "thread/start": "ThreadStartParams",
@@ -198,6 +198,29 @@ class Codex0160ContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(params["config"]["cloud.skills.enabled"], False)
                 self.assertEqual(params["config"]["mcp_servers"], {"fixture":{"enabled":False}})
                 self.assertNotIn("effort", params)
+
+    async def test_offline_picker_includes_both_gpt_62_models(self):
+        # A clean, signed-out home tests the bundled catalog only. Never add
+        # fabricated entries to the picker or assume a signed-in entitlement.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, work = root / "home", root / "workspace"
+            home.mkdir()
+            work.mkdir()
+            runtime = CodexSharedAppServerRuntime(
+                CodexSharedTransportConfig(True, home, work, 10),
+                _parent_environment={"PATH": os.defpath})
+            try:
+                scope = runtime.scope(methods=frozenset({"model/list"}))
+                rows = {row["model"]: row for row in await read_models(scope.request)}
+                for model in ("gpt-6.2-sol", "gpt-6.2-astra"):
+                    with self.subTest(model=model):
+                        self.assertIn(model, rows)
+                        self.assertIn("medium", rows[model]["reasoning_efforts"])
+                        self.assertIn(rows[model]["default_reasoning_effort"],
+                                      rows[model]["reasoning_efforts"])
+            finally:
+                await runtime.close()
 
     async def test_real_binary_initialize_account_and_flattened_config_without_login(self):
         # A separate empty home; no real account, login request or inference.

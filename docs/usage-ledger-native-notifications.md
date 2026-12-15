@@ -50,7 +50,7 @@ CLI、正式账号或服务端通知行为的验收；协议字段另按下节�
 ## 实际 CLI 生成的协议校验
 
 复用 `test_codex_0160_contract` 的真实 CLI 验收基础，固定 wheel 和二进制版本均为
-0.160.0。版本读取和 `app-server generate-json-schema --experimental` 仅在临时目录
+0.177.4。原 0.160.0 计划可继续使用，预检和启动仅接受这两个已验证的版本。版本读取和 `app-server generate-json-schema --experimental` 仅在临时目录
 执行，显式提供空的 HOME/CODEX_HOME 与最小子进程环境，不继承真实配置、认证文件
 或父进程密钥。已有的匿名 initialize/account/config 检查继续保留，不发起登录或推理。
 
