@@ -29,30 +29,48 @@ def trace_outcomes(conn, sid, rows):
         if not isinstance(facts, dict):
             continue
         facts.pop("trace_writing", None)
+        facts.pop("trace_info", None)
         provider = meta.get("provider")
         mid = counter(facts.get("question_id"))
         if (not mid or provider not in ("api", "codex") or facts.get("version") != 1
                 or facts.get("provider") != provider or meta.get("api_session") != sid
                 or meta.get("source") != provider + "_generation" or meta.get("channel") != "web"
                 or meta.get("generation_id") != f"{provider}-gen-{mid}" or meta.get("reply_to") != str(mid)
-                or meta.get("finish_reason") != "completed" or meta.get("thought_id")
+                or meta.get("finish_reason") != "completed"
                 or meta.get("web_deleted") is not None or meta.get("branch_origin") or meta.get("version_copy")):
             continue
-        pending[mid] = facts
+        pending[mid] = (facts, bool(meta.get("thought_id")))
     if not pending:
         return
     try:
         slots = ",".join("?" for _ in pending)
-        results = conn.execute(f"""SELECT j.mid, j.writing FROM trace_observations j
+        results = conn.execute(f"""SELECT j.mid, j.writing, j.snapshot FROM trace_observations j
             JOIN messages p ON p.id=j.mid WHERE j.sid=? AND j.mid IN ({slots})
             AND p.direction='in' AND p.kind='user' AND json_extract(p.meta,'$.api_session')=j.sid
             AND json_extract(p.meta,'$.channel')='web' AND json_extract(p.meta,'$.source')='relay'
             AND json_extract(p.meta,'$.web_deleted') IS NULL""", (sid, *pending)).fetchall()
     except sqlite3.Error:
         return  # A missing journal must not affect delivery or history.
-    for mid, writing in results:
-        if mid in pending and writing in _TRACE_RESULTS:
-            pending[mid]["trace_writing"] = writing
+    for mid, writing, snapshot_text in results:
+        if mid not in pending or writing not in _TRACE_RESULTS:
+            continue
+        facts, attached = pending[mid]
+        if not attached:
+            facts["trace_writing"] = writing
+        # Project only closed categories, never the raw state, scores, or a phrase.
+        try:
+            data = json.loads(snapshot_text)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if (not isinstance(data, dict) or data.get("cadence") not in ("natural", "companion")
+                or type(data.get("prepared")) is not bool):
+            continue
+        info = {"mode": data["cadence"], "prepared": data["prepared"]}
+        if data.get("sensing") in ("ok", "timeout", "error", "rules", "combined", "excluded"):
+            info["sensing"] = data["sensing"]
+        if writing == "skip" and data.get("reason") in ("repeat", "pause", "excluded", "rest", "closed", "stop", "none"):
+            info["reason"] = data["reason"]
+        facts["trace_info"] = info
 
 
 def _model(model):

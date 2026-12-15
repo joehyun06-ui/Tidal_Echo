@@ -12,6 +12,7 @@ import time
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from .thought_store import connect
+from . import trace_preferences
 from .trace_state import State
 from .trace_events import step, after_reply, public_history
 
@@ -60,6 +61,7 @@ class Row:
     extra: tuple = ()
     digest: str = ''
     writing: str | None = None
+    cadence: str = "natural"
 
 
 def load(path, sid, mid, *, at=None):
@@ -69,7 +71,10 @@ def load(path, sid, mid, *, at=None):
         rows = db.execute("""SELECT id,ts,direction,kind,substr(text,1,4000) AS text,
             json_extract(meta,'$.reply_to') AS parent, (json_extract(meta,'$.autonomous')=1 AND json_extract(meta,'$.source')='autonomous_wake') AS initiated
             FROM messages WHERE id<=? AND json_extract(meta,'$.api_session')=?
-            AND json_extract(meta,'$.web_deleted') IS NULL AND (json_extract(meta,'$.channel')='web'
+            AND json_extract(meta,'$.web_deleted') IS NULL
+            AND json_extract(meta,'$.private') IS NULL AND json_extract(meta,'$.whisper') IS NULL
+            AND json_extract(meta,'$.sensitive') IS NULL AND json_extract(meta,'$.ephemeral') IS NULL
+            AND (json_extract(meta,'$.channel')='web'
                 OR (json_extract(meta,'$.source')='web_fork' AND json_extract(meta,'$.version_copy')=1)
                 OR (direction='out' AND json_extract(meta,'$.source')='autonomous_wake' AND json_extract(meta,'$.autonomous')=1))
             AND ((direction='in' AND kind IN ('user','voice')) OR
@@ -97,6 +102,8 @@ def load(path, sid, mid, *, at=None):
                               not own and int(r['parent'] or 0) in failed,
                               tuple(json.loads(item['extra'])) if item else (), item['digest'] if item else '',
                               item['writing'] if item else 'unrecorded'))
+        if at is None:
+            events[-1].cadence = trace_preferences.current(db)["mode"]
         for r in db.execute("""SELECT mid,stamp,kind FROM trace_activity WHERE sid=? AND mid>=? AND mid<?
                 AND stamp<=? ORDER BY stamp DESC LIMIT 512""", (sid, floor, mid + int(at is not None), at or events[-1].time)):
             if r['mid'] in known:
@@ -161,22 +168,27 @@ def replay(events, observed=None, thresholds=None):
     return state, plans, scores
 
 
-def save(path, sid, events, state, plan, extra, sense, writing, elapsed):
+def save(path, sid, events, state, plan, extra, sense, writing, elapsed, *, prepared=False):
     item = events[-1]
     context = [e for e in events if e.kind in ('input', 'reply', 'initiated')]
-    snapshot = {'scores': state.scores(), 'values': state.values, 'residuals': state.residuals,
+    snapshot = {'cadence':item.cadence, 'sensing':sense, 'prepared':prepared,
+              'scores': state.scores(), 'values': state.values, 'residuals': state.residuals,
               'phase':state.phase, 'tier':plan.tier, 'reason':plan.reason, 'called':plan.call,
               'threads':len(state.threads), 'offered':bool(plan.action), 'context_chars':sum(len(e.text) for e in context[-4:])}
     with connect(path) as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute("""SELECT substr(text,1,4000) FROM messages WHERE id=? AND direction='in'
-            AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL""", (item.mid, sid)).fetchone()
+            AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL
+            AND json_extract(meta,'$.private') IS NULL AND json_extract(meta,'$.whisper') IS NULL
+            AND json_extract(meta,'$.sensitive') IS NULL AND json_extract(meta,'$.ephemeral') IS NULL""", (item.mid, sid)).fetchone()
         if not row or row[0] != item.text:
             return False
         # A prior line can be removed while an isolated writer is in flight.
         for e in context[-4:] + [r for r in context[:-4] if r.mid == plan.source]:
             stored = db.execute("""SELECT substr(text,1,4000) FROM messages WHERE id=? AND
-                json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL""", (e.mid, sid)).fetchone()
+                json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL
+                AND json_extract(meta,'$.private') IS NULL AND json_extract(meta,'$.whisper') IS NULL
+                AND json_extract(meta,'$.sensitive') IS NULL AND json_extract(meta,'$.ephemeral') IS NULL""", (e.mid, sid)).fetchone()
             if not stored or (stored[0] if e.kind == 'input' else public_history(stored[0])) != e.text:
                 return False
         db.execute("""INSERT OR REPLACE INTO trace_observations VALUES (?,?,?,?,?,?,?,?,?,?)""",
@@ -240,6 +252,7 @@ def heartbeat(path, now):
 def install(relay):
     if not enabled():
         return
+    trace_preferences.install(relay)
     relay._TRACE_ACTIVITY = True
 
     async def loop():
