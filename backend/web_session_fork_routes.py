@@ -26,7 +26,7 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
                     from .web_codex_fork import fork_codex_conversation
                     result = await fork_codex_conversation(
                         authority, session_id, body, relay_db=legacy.RELAY_DB,
-                        runtime=runtime, lock=lock, edit_version=version and body.get("mode") == "edit",
+                        runtime=runtime, lock=lock, message_version=version,
                     )
                 else:
                     upload_dir = Path(os.environ.get('RELAY_UPLOAD_DIR') or Path(__file__).parent / 'uploads')

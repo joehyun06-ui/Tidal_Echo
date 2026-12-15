@@ -196,7 +196,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         body = {**self.body, 'mode':'edit', 'message_id':3}
         async def save():
             return await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
-                                                   runtime=self.runtime, lock=RLock(), edit_version=True)
+                                                   runtime=self.runtime, lock=RLock(), message_version=True)
 
         with self.assertRaisesRegex(ForkError, 'codex_fork_unavailable'):
             await save()
@@ -226,7 +226,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
                 await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
-                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+                                               runtime=self.runtime, lock=RLock(), message_version=True)
         self.assertEqual(generation.start_thread.await_count, 1)
         sid = 'codex-fork-' + body['request_id'].replace('-', '')
         self.assertIsNone(self.authority.row_for_session(sid))
@@ -238,7 +238,7 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(result['created']['id']),[]); self.assertEqual(self.native_calls(),[])
         self.assertIsNone(store.get_session(self.db,result['created']['id'])['thread_id'])
 
-    async def test_only_version_edit_inherits_a_bound_provider_and_rechecks_the_source(self):
+    async def test_version_edit_inherits_a_bound_provider_and_rechecks_the_source(self):
         from unittest.mock import AsyncMock
         await self.fork(mode='branch', message_id=3)
         self.assertEqual(self.calls[0], ('qualify', ('fixture-model', 'high', None)))
@@ -255,12 +255,55 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
                 await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
-                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+                                               runtime=self.runtime, lock=RLock(), message_version=True)
         self.assertEqual(self.calls, [('qualify', ('fixture-model', 'high', 'openai'))])
         self.assertEqual(generation.start_thread.await_count, 1)
         target = 'codex-fork-' + uuid.UUID(body['request_id']).hex
         self.assertIsNone(store.get_session(self.db, target))
         self.assertIsNone(self.authority.row_for_session(target))
+        self.assertEqual(self.rows(target), [])
+
+    async def test_regenerate_does_not_retry_uncertain_preparation_or_publish_partial_history(self):
+        from unittest.mock import AsyncMock
+        generation = self.runtime.foundation.generation
+        generation.start_thread = AsyncMock(return_value=SimpleNamespace(
+            thread_id='partial', cwd=self.root / 'partial', model_provider='openai'))
+        generation.append_text_history = AsyncMock(side_effect=CodexGenerationError('codex_generation_unavailable'))
+        body = dict(self.body, mode='regenerate')
+        for error in ('codex_fork_unavailable', 'codex_fork_result_unknown'):
+            with self.assertRaisesRegex(ForkError, error):
+                await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                               runtime=self.runtime, lock=RLock(), message_version=True)
+        self.assertEqual(self.calls, [('qualify', ('fixture-model', 'high', 'openai'))])
+        generation.start_thread.assert_awaited_once()
+        generation.append_text_history.assert_awaited_once()
+        target = 'codex-fork-' + uuid.UUID(body['request_id']).hex
+        self.assertIsNone(self.authority.row_for_session(target))
+        self.assertIsNone(store.get_session(self.db, target))
+        self.assertEqual(self.rows(target), [])
+        self.assertEqual(len(self.rows('source')), 6)
+
+    async def test_regenerate_rechecks_prompt_even_when_all_earlier_turns_are_still_identical(self):
+        from unittest.mock import AsyncMock
+        generation = self.runtime.foundation.generation
+        generation.start_thread = AsyncMock(return_value=SimpleNamespace(
+            thread_id='prepared', cwd=self.root / 'prepared', model_provider='openai'))
+
+        async def change_prompt(thread_id, exchanges):
+            self.assertEqual(list(exchanges), [('first', 'answer1')])
+            with sqlite3.connect(self.relay) as conn:
+                conn.execute("UPDATE messages SET text='different' WHERE id=3")
+
+        generation.append_text_history = change_prompt
+        body = dict(self.body, mode='regenerate')
+        for _ in range(2):
+            with self.assertRaisesRegex(ForkError, 'fork_draft_changed'):
+                await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
+                                               runtime=self.runtime, lock=RLock(), message_version=True)
+        generation.start_thread.assert_awaited_once()
+        target = 'codex-fork-' + uuid.UUID(body['request_id']).hex
+        self.assertIsNone(self.authority.row_for_session(target))
+        self.assertIsNone(store.get_session(self.db, target))
         self.assertEqual(self.rows(target), [])
 
     async def test_branch_of_branch_uses_native_turn_binding_without_extra_usage_jobs(self):

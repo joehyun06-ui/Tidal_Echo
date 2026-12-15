@@ -138,7 +138,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         return observed, uploads, start_foundation, turn, resume, selection
 
     async def test_edit_stale_turn_restores_visible_prefix_and_sends_only_new_text(self):
-        await self.check_edit_after_catalog_change(3)
+        await self.check_version_after_catalog_change(3)
 
     async def start_web_chat(self, sid, respond=None):
         from types import SimpleNamespace
@@ -210,9 +210,15 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request_models, [selection.model] * 7)
 
     async def test_first_edit_uses_original_model_when_worker_starts_empty_version(self):
-        await self.check_edit_after_catalog_change(1)
+        await self.check_version_after_catalog_change(1)
 
-    async def check_edit_after_catalog_change(self, point):
+    async def test_regenerate_with_stale_turn_after_catalog_change(self):
+        await self.check_version_after_catalog_change(3, mode='regenerate')
+
+    async def test_regenerate_first_reply_after_catalog_change(self):
+        await self.check_version_after_catalog_change(1, mode='regenerate')
+
+    async def check_version_after_catalog_change(self, point, *, mode='edit'):
         import httpx
         from fastapi import FastAPI
         from backend import codex_web_completion, web_session_fork_routes, web_codex_fork
@@ -234,12 +240,13 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         await scope.close()
         await foundation.close()
 
-        # Simulate an unresolved older app-server fork. The target and edited
-        # user message were never published. Reuse the same idempotency key.
-        body = dict(mode='edit', message_id=point, request_id=str(uuid.uuid4()))
+        # Regeneration selects the answer and resends its original prompt.
+        text = '晚安' if mode == 'edit' else {1:'first', 3:'typo'}[point]
+        body = dict(mode=mode, message_id=point if mode == 'edit' else point+1, request_id=str(uuid.uuid4()))
         edge = versions.prepare(self.authority, 'source', body, relay_db=self.relay)
         sid = edge['version_id']
-        if point == 3:
+        if mode == 'edit' and point == 3:
+            # Only an explicit edit can recover an unbound legacy preparation.
             fingerprint = hashlib.sha256(json.dumps(['source', point, 'edit']).encode()).hexdigest()
             with sqlite3.connect(self.relay) as conn:
                 web_codex_fork._tables(conn)
@@ -276,11 +283,11 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             meta = dict(api_session=sid, provider='codex', channel='web', source='relay',
                         client_request_id=body['request_id'])
             mid = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)",
-                               (store.now_iso(), '晚安', json.dumps(meta))).lastrowid
+                               (store.now_iso(), text, json.dumps(meta))).lastrowid
         self.runtime.relay_db = self.relay
         controller = CodexCanaryController(store_path=self.db, relay_db=self.relay, protocol=foundation.generation,
             persona_loader=self.runtime.persona_loader, upload_dir=uploads)
-        controller.admit_if_pinned(canonical_message_id=mid, api_session=sid, ingress_text='晚安', continuity_status='empty')
+        controller.admit_if_pinned(canonical_message_id=mid, api_session=sid, ingress_text=text, continuity_status='empty')
 
         def complete(job, text, usage):
             return codex_web_completion.complete_codex_web_generation(self.relay,
@@ -299,9 +306,9 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.get_session(self.db, 'source'), source)
         history = [('user', [('input_text', 'first')]), ('assistant', [('output_text', 'answer1')])]
         self.assertEqual(observed[-1], [*observed[0][:-1], *(history if prefix else []),
-                                        ('user', [('input_text', '晚安')])])
+                                        ('user', [('input_text', text)])])
         with closing(versions.connect(self.relay)) as conn:
-            self.assertEqual([r['text'] for r in versions.messages(conn, sid)], [*prefix, '晚安', 'answer4'])
+            self.assertEqual([r['text'] for r in versions.messages(conn, sid)], [*prefix, text, 'answer4'])
             self.assertEqual([r['text'] for r in versions.messages(conn, 'source')],
                              ['first', 'answer1', 'typo', 'answer2', 'later', 'answer3'])
 
@@ -316,7 +323,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             conn.execute('DELETE FROM messages WHERE id=4')
         body = dict(mode='edit', message_id=5, request_id=str(uuid.uuid4()))
         result = await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
-                                               runtime=self.runtime, lock=RLock(), edit_version=True)
+                                               runtime=self.runtime, lock=RLock(), message_version=True)
         pin = store.get_session(self.db, result['created']['id'])
         self.assertFalse(observed)
         await resume(foundation.generation, pin)
@@ -398,7 +405,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         body = {'message_id':6, 'mode':'regenerate', 'request_id':str(uuid.uuid4())}
         edge = versions.prepare(self.authority, 'source', body, relay_db=self.relay)
         result = await fork_codex_conversation(self.authority, 'source', body, relay_db=self.relay,
-                                                runtime=self.runtime, lock=RLock())
+                                                runtime=self.runtime, lock=RLock(), message_version=True)
         branch = result['created']['id']
         versions.finish(self.authority, branch, relay_db=self.relay)
         self.assertEqual(branch, edge['version_id'])

@@ -309,9 +309,9 @@ def _text_edit(rows):
 
 
 async def _restore_text_edit(runtime, pin, target, persona, rows, bindings, selection):
-    """Do not depend on access to old app-server turn IDs for a text edit.
+    """Restore a text version without relying on obsolete native turn IDs.
 
-    Only replay validated messages strictly before the edited question. Never
+    Only replay validated messages strictly before the selected question. Never
     copy internal tool events, generated traces, or any of the discarded tail.
     """
     if not rows:
@@ -345,11 +345,14 @@ def _restored_bindings(rows, bindings, target):
             bindings[question["id"]] = bindings[reply["id"]] = key
 
 
-async def fork_codex_conversation(authority, session_id, body, *, relay_db, runtime, lock, rewritten=None, edit_version=False):
+async def fork_codex_conversation(authority, session_id, body, *, relay_db, runtime, lock, rewritten=None, message_version=False):
     if not runtime.generation_enabled:
         raise ForkError("codex_generation_disabled", 503)
     target = _request(body)
-    edit_version = edit_version and body["mode"] == "edit" and rewritten is None
+    # Only the /versions route has reserved a version edge. A regular
+    # /fork must never acquire the extra privileges of a bound version.
+    message_version = message_version and body["mode"] in {"edit", "regenerate"} and rewritten is None
+    edit_version = message_version and body["mode"] == "edit"
     manifest = body.get("image_draft", body.get("voice_draft"))
     if manifest is not None and rewritten is None:
         fingerprint = branch_fingerprint(session_id, body["message_id"], manifest)
@@ -390,8 +393,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                     if receipt and receipt["phase"] in ("dispatching", "prepare_failed", "restoring") and not rebuild:
                         raise ForkError("codex_fork_result_unknown")
                     rows, bindings, voice_metadata, draft, resend_prompt = _prefix(
-                        conn, runtime.config.store_path, session_id, body, edit_version=edit_version)
-                    restore = edit_version and _text_edit(rows)
+                        conn, runtime.config.store_path, session_id, body, edit_version=message_version)
+                    restore = message_version and _text_edit(rows)
                     if rebuild and not restore:
                         raise ForkError("codex_fork_result_unknown")
                     if rewritten is not None:
@@ -416,7 +419,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                     rewritten_images = await _history_images(runtime, rows[-2])
                 selection = await runtime.foundation.generation.qualify(
                     pin["model"], pin["reasoning_effort"],
-                    pinned_provider=pin["model_provider"] if edit_version and pin["thread_id"] else None)
+                    pinned_provider=pin["model_provider"] if message_version and pin["thread_id"] else None)
                 # Persist before crossing the process boundary; no RPC retry on
                 # timeout/restart, even if the upstream created an orphan thread.
                 with sqlite3.connect(relay_db, timeout=20) as conn:
@@ -454,7 +457,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 current = store.get_session(runtime.config.store_path, session_id)
                 if not current or current["status"] != "active" or current["thread_id"] != pin["thread_id"]:
                     raise ForkError("codex_session_unavailable")
-                if edit_version and any(current[key] != value for key, value in native.get("contract", {}).items()):
+                if message_version and any(current[key] != value for key, value in native.get("contract", {}).items()):
                     raise ForkError("fork_draft_changed")
                 if rewritten is not None:
                     with sqlite3.connect(relay_db) as db:
@@ -509,9 +512,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 authority.publish_row(new, activate=False)
             return {"ok": True, "created": new, "duplicate": bool(receipt), **draft}
     except CodexGenerationError as error:
-        if edit_version:
+        if message_version:
             import logging
-            logging.getLogger(__name__).warning("codex_edit_preparation_failed category=%s", error.category)
+            logging.getLogger(__name__).warning("codex_%s_preparation_failed category=%s", body["mode"], error.category)
         category = "codex_generation_busy" if error.category == "codex_generation_busy" else "codex_fork_unavailable"
         raise ForkError(category, 409 if category == "codex_generation_busy" else 503) from None
     except store.CodexGenerationStoreError:
