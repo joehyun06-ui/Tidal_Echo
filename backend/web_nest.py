@@ -44,6 +44,9 @@ def connect(path, write=False):
             attachment BLOB, initial TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)""")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS web_nest_pin ON web_nest(pinned) WHERE pinned=1")
         c.execute("CREATE INDEX IF NOT EXISTS web_nest_dates ON web_nest(day,seq)")
+        c.execute("""CREATE TABLE IF NOT EXISTS web_nest_giving(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rev INTEGER NOT NULL)""")
         yield c
         c.commit()
     finally:
@@ -106,7 +109,15 @@ def get_row(c, key):
 def unpack(row):
     d = dict(row)
     d.update(json.loads(d.pop("detail")))
+    if d.get("creator") == "ai" and not d["viewed"]:
+        # A list refresh returns the envelope only, never the text or link.
+        d.update(title="", text="", url="")
     return d
+
+
+def giving(c):
+    row = c.execute("SELECT enabled,rev FROM web_nest_giving WHERE singleton=1").fetchone()
+    return {"enabled": bool(row and row[0]), "rev": row[1] if row else 0}
 
 
 def read(path, tab, cursor):
@@ -123,7 +134,19 @@ def read(path, tab, cursor):
                          (*args, PAGE + 1)).fetchall()
         result = [unpack(r) for r in rows[:PAGE]]
         more = f"{result[-1]['day']}:{result[-1]['seq']}" if len(rows) > PAGE else ""
-        return {"items": result, "next": more}
+        out = {"items": result, "next": more}
+        if tab in ("home", "note"):
+            out["giving"] = giving(c)
+        if tab in ("home", "note") and not cursor and out["giving"]["enabled"]:
+            # An invitation is independent of the user's pinned note. No read on fetch.
+            row = c.execute(f"""SELECT {FIELDS} FROM web_nest
+                WHERE removed=0 AND kind='note' AND json_extract(detail,'$.creator')='ai'
+                AND json_extract(detail,'$.viewed')=0 ORDER BY seq DESC LIMIT 1""").fetchone()
+            if row:
+                item = unpack(row)
+                out["left"] = ({k: item[k] for k in ("id", "tag", "day", "source")}
+                               if tab == "home" else item)
+        return out
 
 
 def get_file(path, key):
@@ -180,8 +203,15 @@ def create(c, b, key):
 
 
 def save(path, b):
-    key, op = ident(b.get("id")), b.get("op")
+    op = b.get("op")
     with connect(path, True) as c:
+        if op == "giving":
+            keys(b, "op", "rev", "value")
+            check(type(b["value"]) is bool)
+            check(number(b["rev"]) == giving(c)["rev"], "changed", 409)
+            c.execute("INSERT OR REPLACE INTO web_nest_giving VALUES(1,?,?)", (b["value"], b["rev"]+1))
+            return {"giving": giving(c)}
+        key = ident(b.get("id"))
         if op == "create":
             create(c, b, key)
         else:
@@ -192,13 +222,20 @@ def save(path, b):
                 c.execute("""UPDATE web_nest SET removed=1,pinned=0,starred=0,on_line=0,detail='{}',
                              day='',created='',filename='',attachment=NULL,initial='',kind='' WHERE id=?""", (key,))
                 return {"deleted": key}
-            if op == "edit":
+            if op == "view":
+                keys(b, "op", "id", "rev")
+                check(row.get("creator") == "ai")
+                # Monotonic receipt. It never invalidates a concurrent star or pin.
+                c.execute("UPDATE web_nest SET detail=json_set(detail,'$.viewed',json('true')) WHERE id=?", (key,))
+            elif op == "edit":
+                check(row.get("creator") != "ai", "original", 409)
                 keys(b, "op", "id", "rev", "tag", "title", "text", "day", "url")
                 validate(row["kind"], b)
                 detail = dump({k: b[k] for k in ("tag", "title", "text", "url")} | {"source": row["source"]})
                 c.execute("UPDATE web_nest SET detail=?,day=?,rev=rev+1 WHERE id=?", (detail, b["day"], key))
             else:
                 cols = {"star": "starred", "timeline": "on_line", "pin": "pinned"}
+                check(row.get("viewed", True))
                 keys(b, "op", "id", "rev", "value", "pin")
                 check(row["kind"] == "note" and op in tuple(cols) and type(b["value"]) is bool)
                 if op == "pin" and b["value"]:

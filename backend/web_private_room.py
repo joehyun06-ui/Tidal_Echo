@@ -421,7 +421,7 @@ def release(db, plan):
 
 
 def discard(plan):
-    if plan:
+    if isinstance(plan, Plan):
         try:
             with transaction(plan.path) as db:
                 release(db, plan)

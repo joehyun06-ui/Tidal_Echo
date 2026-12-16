@@ -28,7 +28,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -69,6 +69,7 @@ class WakeDecision:
     message: str
     next_wakeup_minutes: int
     did: str
+    gift: dict | None = field(default=None, repr=False)
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> WakeWorkerConfig:
@@ -335,6 +336,12 @@ def _build_model_messages(
 主动消息示例：
 {"action":"message","message":"要主动发送的内容","next_wakeup_minutes":20,"did":"发出了一条具体的后续消息，稍后回来看看是否有新变化。"}"""
 
+    if not require_message and callable(context.get("_nest_save")):
+        from backend.web_nest_gifts import GUIDE
+        decision_contract += (
+            '\n选择 silent 时还可在同一 JSON 增加 "gift":{"tag":"纸条","text":"留给对方的文字"}。'
+            '这个可选动作只进共享信箱，不发送消息或通知。不要在 did 复述内容。' + GUIDE
+        )
     messages.append({
         "role": "developer",
         "content": f"""这是服务器提供的一次自主 Wake Agent Run，不是用户刚刚发送的消息。
@@ -371,7 +378,7 @@ def _build_model_messages(
     return messages
 
 
-def _parse_model_decision(raw: object, *, require_message: bool = False) -> WakeDecision:
+def _parse_model_decision(raw: object, *, require_message: bool = False, allow_gift: bool = False) -> WakeDecision:
     text = str(raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
@@ -381,13 +388,25 @@ def _parse_model_decision(raw: object, *, require_message: bool = False) -> Wake
     if start < 0 or end < start:
         raise ValueError("invalid_model_decision")
     try:
-        payload = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("invalid_model_decision")
+            return obj
+        payload = json.loads(text[start : end + 1], object_pairs_hook=unique)
+    except (ValueError, RecursionError):
         raise ValueError("invalid_model_decision") from None
     if not isinstance(payload, dict):
         raise ValueError("invalid_model_decision")
 
     allowed = {"action", "message", "next_wakeup_minutes", "did"}
+    gift = None
+    if allow_gift and not require_message and payload.get("action") == "silent" and "gift" in payload:
+        from backend.web_nest_gifts import fields
+        try:
+            gift = fields(payload.pop("gift"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_model_decision") from None
     if set(payload) - allowed:
         raise ValueError("invalid_model_decision")
 
@@ -412,7 +431,7 @@ def _parse_model_decision(raw: object, *, require_message: bool = False) -> Wake
     elif message:
         raise ValueError("invalid_model_decision")
 
-    return WakeDecision(action, message, minutes, did)
+    return WakeDecision(action, message, minutes, "本轮保持安静。" if gift else did, gift)
 
 
 async def _invoke_model(
@@ -448,7 +467,8 @@ async def _decide(
     messages = _build_model_messages(context, config, state)
     raw, model = await _invoke_model(messages, config)
     try:
-        return _parse_model_decision(raw, require_message=require_message), model
+        return _parse_model_decision(raw, require_message=require_message,
+                                     allow_gift=callable(context.get("_nest_save"))), model
     except ValueError as error:
         if not require_message or str(error) != "forced_contact_silent":
             raise
@@ -579,11 +599,18 @@ async def run_once(
 
     if decision.action == "silent":
         try:
-            await _bridge(client, config, {"op": "silent", "run_id": run_id})
+            ack = await _bridge(client, config, {"op": "silent", "run_id": run_id})
         except Exception:
             _safe_log("bridge_failed")
             _fallback(store, config, now)
             return
+        # Never put local note content in a bridge request, in 'did', or on the message path.
+        if (decision.gift and ack.get("ok") is True and not ack.get("duplicate")
+                and ack.get("status") in (None, "silent")):
+            try:
+                await asyncio.to_thread(prepared["_nest_save"], decision.gift)
+            except Exception:
+                pass
         _safe_log("silent")
         _schedule(store, config, decision, now)
         return

@@ -1,26 +1,28 @@
-"""One optional terminal diary operation, never a function/tool round.
+"""Optional shared note followed by an optional private diary, in one answer.
 
 Split before processing public heart cards. Once a private boundary is seen,
 nothing after it can become public, even after a bad close or a second tag.
 """
+import asyncio
 from dataclasses import dataclass
 import json
 import re
 
-from . import trace_inline, web_private_room as room
+from . import trace_inline, web_private_room as room, web_nest_gifts as gifts
 
+NOTE, END_NOTE = "<gt-note>", "</gt-note>"
 OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?privat", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_private|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_note|gt_private|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-private>", "gtprivate>"))
-FIELDS = ("gt_private", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-private>", "gtprivate>", "gt-note>", "gtnote>"))
+FIELDS = ("gt_note", "gt_private", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False):
+def project(raw, *, live=False, notes=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -28,7 +30,19 @@ def project(raw, *, live=False):
     if tag:
         body = raw[:tag.start()].rstrip()
         tail = raw[tag.start():].rstrip()
-        if (not live and body and raw[tag.start()-1] == "\n" and tail.startswith(OPEN)
+        if live or not body or raw[tag.start()-1] != "\n":
+            return body, None
+        if tail.startswith(NOTE):
+            shared, end, rest = tail[len(NOTE):].partition(END_NOTE)
+            if (not end or len(shared) > 6000 or TAG.search(shared)
+                    or (rest and not rest.startswith("\n" + OPEN))):
+                return body, None
+            tail = rest[1:]
+            if tail and (not tail.endswith(CLOSE) or TAG.search(tail[len(OPEN):-len(CLOSE)])):
+                return body, None
+            if notes is not None:
+                notes.append(shared)
+        if (tail.startswith(OPEN)
                 and tail.endswith(CLOSE) and len(tail) <= 12000 + len(OPEN) + len(CLOSE)):
             candidate = tail[len(OPEN):-len(CLOSE)]
             if not TAG.search(candidate):
@@ -60,11 +74,31 @@ def private_arguments(args, nonce):
             or bool(BARE.search(payload.replace('\\"', '"'))))
 
 
+def separate_note(data, diary, nonce):
+    """Reject a copied private paragraph. Never read an earlier diary entry."""
+    shared = gifts.fields(data)
+    if diary is not None:
+        cmd = json.loads(diary, object_pairs_hook=room.distinct)
+        if cmd.get("gt_private") != nonce or set(cmd) - {"gt_private", "write", "decisions"}:
+            return None
+        paragraphs = cmd.get("write", {}).get("paragraphs", [])
+        if not isinstance(paragraphs, list):
+            return None
+        parts = ["".join(p.split()).casefold() for p in paragraphs]
+        for key in ("text", "title", "url"):
+            value = "".join(shared[key].split()).casefold()
+            if value and any(p and (p in value or value in p) for p in parts):
+                return None
+    return shared
+
+
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan
+    plan: room.Plan | gifts.Offer
     heart: object
     candidate: str | None = None
+    offer: gifts.Offer | None = None
+    shared: dict | None = None
 
     @property
     def sid(self):
@@ -77,23 +111,43 @@ class Joint:
     @property
     def instruction(self):
         hint = getattr(self.heart, "instruction", self.heart)
-        return (hint + "\n" if hint else "") + self.plan.instruction
+        parts = [hint]
+        if self.offer:
+            parts.append(self.offer.instruction)
+        if not isinstance(self.plan, gifts.Offer):
+            parts.append(self.plan.instruction)
+        return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
-        safe, self.candidate = project(raw)
+        notes = []
+        self.shared = None
+        safe, self.candidate = project(raw, notes=notes)
+        if notes and self.offer:
+            try:
+                data = json.loads(notes[0], object_pairs_hook=room.distinct)
+                if isinstance(data, dict) and data.pop("gt_note", None) == self.offer.nonce:
+                    self.shared = separate_note(data, self.candidate, self.offer.nonce)
+            except Exception:
+                pass
         if hasattr(self.heart, "finish"):
             return self.heart.finish(safe)
         return trace_inline.split(safe)[0]
 
     def commit(self, reply, db=None):
         candidate, self.candidate = self.candidate, None
-        room.commit(self.plan, reply, candidate, db)
+        shared, self.shared = self.shared, None
+        if not isinstance(self.plan, gifts.Offer):
+            room.commit(self.plan, reply, candidate, db)
+        if self.offer and shared:
+            gifts.commit(self.offer, shared, reply, db)
 
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = None
+    plan = offer = None
     if provider == "api" or native:
         plan = await room.prepare(path, sid, mid, native)
-    hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(plan))
-    return Joint(plan, hint) if plan else hint
+        offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
+    joint = plan or offer
+    hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
+    return Joint(joint, hint, offer=offer) if joint else hint

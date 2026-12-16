@@ -95,7 +95,7 @@ def _canonical_context() -> dict[str, Any]:
         conn.execute("PRAGMA busy_timeout = 5000")
         if active_session:
             rows = conn.execute(
-                """SELECT id,ts,direction,kind,text
+                """SELECT id,ts,direction,kind,text,meta
                    FROM messages
                    WHERE direction IN ('in','out')
                      AND json_extract(meta, '$.api_session') = ?
@@ -104,7 +104,7 @@ def _canonical_context() -> dict[str, Any]:
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT id,ts,direction,kind,text
+                """SELECT id,ts,direction,kind,text,meta
                    FROM messages
                    WHERE direction IN ('in','out')
                      AND (json_extract(meta, '$.api_session') IS NULL
@@ -121,6 +121,7 @@ def _canonical_context() -> dict[str, Any]:
                 pass
 
     recent: list[dict[str, str]] = []
+    shareable = True
     latest_user_at: datetime | None = None
     for row in rows:
         if latest_user_at is None and row["direction"] == "in":
@@ -133,6 +134,15 @@ def _canonical_context() -> dict[str, Any]:
         kind = str(row["kind"] or "")
         if kind in {"thinking", "thinking_delta", "reply_delta", "act"}:
             continue
+        if shareable:
+            try:
+                meta = json.loads(row["meta"])
+                shareable = (all(meta.get(k) is None for k in
+                                 ("private", "sensitive", "ephemeral", "whisper", "web_deleted"))
+                             and not meta.get("attachments")
+                             and not (meta.get("web_context_v1") or {}).get("world"))
+            except (TypeError, AttributeError, ValueError):
+                shareable = False
         recent.append({
             "role": "user" if row["direction"] == "in" else "assistant",
             "content": text[:8000],
@@ -151,6 +161,8 @@ def _canonical_context() -> dict[str, Any]:
         "has_user_context": latest_user_at is not None,
         "idle_seconds": idle_seconds,
         "recent_messages": recent,
+        "shareable": shareable,
+        "last_event": rows[0]["id"] if rows else None,
     }
 
 
@@ -274,6 +286,26 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             min_idle = 0
         _run_min_idle_seconds[run_id] = max(0, min(min_idle, 86400))
         _run_api_session[run_id] = str(context["api_session"] or "")
+        # Only this local launcher can grant note creation. A remote JSON value cannot.
+        result.pop("_nest_save", None)
+        floor = _run_min_idle_seconds[run_id]
+        if (context.get("shareable") and context.get("api_session") and context["idle_seconds"] >= floor
+                and not worker._contact_required(result)):
+            from backend import web_nest_gifts
+            try:
+                ticket = await asyncio.to_thread(web_nest_gifts.offer, _relay_database_path(),
+                                                 context["api_session"], run_id=run_id,
+                                                 last_event=context["last_event"])
+            except (OSError, RuntimeError, KeyError):
+                ticket = None
+            if ticket:
+                def save_note(item):
+                    latest = _canonical_context()
+                    if (latest["shareable"] and latest["api_session"] == ticket.sid
+                            and latest["last_event"] == context["last_event"] and latest["idle_seconds"] >= floor):
+                        return web_nest_gifts.commit(ticket, item)
+                    return False
+                result["_nest_save"] = save_note
         return result
 
     if op in {"silent", "fail"}:

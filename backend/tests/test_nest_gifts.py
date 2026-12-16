@@ -1,0 +1,255 @@
+"""V126. Local scripted generations and SQLite, no real provider or push delivery."""
+import asyncio
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from backend import private_inline, trace_preferences, web_nest as nest, web_nest_gifts as gifts
+from backend import web_private_room as room
+from backend.tests import test_private_inline as f
+from backend.tests.test_web_nest import new, act
+from backend.web_worlds import Error
+
+NOTE = dict(tag="音乐", title="下雨时听", text="A-QUIET-GIFT", url="https://example.org/sound")
+
+
+def frame(prompt, note=NOTE, body="正文"):
+    nonce, = re.findall(r'"gt_note":"([0-9a-f]{16})"', prompt)
+    return body+'\n<gt-note>'+json.dumps(dict(gt_note=nonce, **note))+'</gt-note>'
+
+
+def switch(path, value=True, rev=0):
+    return nest.save(path, dict(op="giving", value=value, rev=rev))["giving"]
+
+
+def inbox(path):
+    return nest.read(path, "note", "")
+
+
+def view(path, r):
+    return nest.save(path, dict(op="view", id=r["id"], rev=r["rev"]))["item"]
+
+
+class Protocol(unittest.TestCase):
+    def test_all_kinds_and_strict_payloads(self):
+        for tag in gifts.TAGS:
+            self.assertEqual(gifts.fields(dict(NOTE, tag=tag))["tag"], tag)
+        for invalid in (dict(creator="ai"), dict(tag="通知"), dict(text=" "),
+                        dict(tag="图片",url=""),dict(tag="帖子",url="http://example.org"),
+                        dict(url="javascript:alert(1)"),dict(url="https://example.org/?token=123"),
+                        dict(text="x"*501),dict(title="<gt-private>"),dict(url="https://u:p@example.org")):
+            with self.assertRaises(ValueError):
+                gifts.fields(dict(NOTE, **invalid))
+        self.assertEqual(len(gifts.fields(dict(tag="短信", text="字"*3000))["text"]), 3000)
+
+    def test_stream_boundaries_and_invalid_suffixes(self):
+        raw=frame('{"gt_note":"1234567890abcdef"}')
+        for n in range(2,len(raw)+1):
+            self.assertEqual(private_inline.project(raw[:n],live=True)[0],"正文")
+        for malformed in (raw[:-1],raw+raw,raw+'excess',raw.replace('gt-note','GT-NOTE'),
+                          raw.replace('<gt-note>',''),raw+'\n<gt-private>broken'):
+            notes=[]
+            self.assertEqual(private_inline.project(malformed,notes=notes),("正文",None))
+            self.assertEqual(notes,[])
+        self.assertTrue(private_inline.private_arguments(dict(call=raw),"different"))
+
+
+class Shared(unittest.IsolatedAsyncioTestCase):
+    setUp = f.ApiTests.setUp
+    asyncSetUp = f.ApiTests.asyncSetUp
+    start = f.ApiTests.start
+    send = f.ApiTests.send
+
+    def pause(self):
+        v=room.web(self.path)
+        room.web(self.path,dict(action="pause",relationship_id=v["relationship_id"],revision=v["revision"]))
+
+    async def test_opt_in_independent_of_diary_and_no_forgery(self):
+        self.pause()
+        self.reply=lambda p:"普通聊天"
+        await self.send()
+        self.assertNotIn("gt_note",str(self.calls))
+        before=len(self.calls)  # Disabled turns keep their pre-existing trace/scorer behavior.
+        self.assertEqual(inbox(self.path)["giving"],dict(enabled=False,rev=0))
+        switch(self.path)
+        with self.assertRaises(Error):
+            switch(self.path,False,0)
+        with self.assertRaises(Error):
+            nest.save(self.path,new(creator="ai",proactive=True))
+        self.reply=frame
+        self.assertEqual((await self.send())["text"],"正文")
+        row,=inbox(self.path)["items"]
+        self.assertEqual(view(self.path,row)["text"], NOTE["text"])
+        self.assertNotIn("gt_private",str(self.calls))
+        self.assertEqual(room.web(self.path)["entries"],[])
+        self.assertEqual(len(self.calls)-before,1)
+
+    async def test_one_pass_three_paths_and_manual_actions(self):
+        pin=nest.save(self.path,new())["item"]
+        switch(self.path)
+        trace_preferences.preference(self.path,dict(mode="companion",revision=0))
+        self.reply=lambda p:f.frame(p,f.draft(),frame(p,body=f.HEART+"正文"))
+        msg=await self.send()
+        self.assertEqual(msg["text"],"正文")
+        self.assertIn("thought_id",msg["meta"])
+        self.assertEqual(len(room.web(self.path)["entries"]),1)
+        self.assertEqual(len(self.calls),1)
+        self.assertNotIn(NOTE["text"],str(self.events)+str(msg))
+        home=nest.read(self.path,"home","")
+        self.assertEqual(home["items"],[pin])
+        mail=inbox(self.path)
+        letter=mail["left"]
+        self.assertEqual(letter["id"],home["left"]["id"])
+        self.assertEqual(letter["creator"],"ai")
+        self.assertEqual(letter["origin"],"api")
+        self.assertTrue(letter["proactive"] and letter["created"])
+        self.assertFalse(any(letter[k] for k in ("starred","on_line","viewed","pinned","text","title","url")))
+        self.assertNotIn(f.SECRET,str(mail))
+        key=letter["id"]
+        with self.assertRaises(Error):
+            nest.save(self.path,act("timeline",k=key))
+        opened=view(self.path,letter)
+        self.assertEqual(view(self.path,letter),opened)
+        self.assertEqual(opened["text"],NOTE["text"])
+        self.assertNotIn("left",nest.read(self.path,"home",""))
+        self.assertEqual(opened["source"]["textHash"],hashlib.sha256("有点想你".encode()).hexdigest())
+        self.assertEqual(opened["source"]["sessionId"],"s")
+        self.assertEqual(opened["source"]["role"],"human")
+        with self.assertRaises(Error):
+            nest.save(self.path,dict(id=key,op="edit",rev=1,**NOTE,day=letter["day"]))
+        nest.save(self.path,act("star",k=key))
+        self.assertEqual(nest.read(self.path,"timeline","")["items"],[])
+        nest.save(self.path,act("timeline",rev=2,k=key))
+        for tab in ("timeline","star"):
+            self.assertEqual(nest.read(self.path,tab,"")["items"][0]["text"],NOTE["text"])
+        self.reply=lambda p:"下一回"
+        await self.send()
+        self.assertNotIn(NOTE["text"],str(self.calls))
+        nest.save(self.path,dict(op="delete",id=key,rev=3))
+        self.assertEqual(inbox(self.path)["items"],[pin])
+
+    async def test_revoked_during_call_bad_nonce_bad_json_and_abort(self):
+        switch(self.path)
+        def revoked(p):
+            switch(self.path,False,1)
+            switch(self.path,True,2)
+            return frame(p)
+        for fn in (revoked, lambda p:frame(p).replace('"gt_note": "', '"gt_note": "bad'),
+                   lambda p:frame(p).replace('"tag":','"tag":"x","tag":'),
+                   lambda p:frame(p)[:-1],lambda p:frame(p,dict(NOTE,url="file:///etc"))):
+            self.reply=fn
+            self.assertEqual((await self.send())["text"],"正文")
+        self.reply=frame
+        self.block=asyncio.Event()
+        mid,gid,task=await self.start()
+        await asyncio.wait_for(self.block.wait(),3)
+        self.assertEqual(self.runtime.status("s")["snapshot"]["text"],"正文")
+        await self.runtime.stop("s",gid)
+        await task
+        self.assertEqual(inbox(self.path)["items"],[])
+        self.assertNotIn(NOTE["text"],str(self.events))
+        self.assertEqual(len(self.calls),6)
+
+    async def test_a_private_paragraph_cannot_be_copied_to_an_envelope(self):
+        switch(self.path)
+        self.reply=lambda p:f.frame(p,f.draft(),frame(p,dict(NOTE,text="only- alpha")))
+        self.assertEqual((await self.send())["text"],"正文")
+        self.assertEqual(len(room.web(self.path)["entries"]),1)
+        self.assertEqual(inbox(self.path)["items"],[])
+
+    async def test_wake_replay_revoke_and_changed_input(self):
+        switch(self.path)
+        self.reply=lambda p:"普通聊天"
+        await self.send()
+        with closing(sqlite3.connect(self.path)) as db:
+            last=db.execute("SELECT max(id) FROM messages").fetchone()[0]
+        def offer(k):
+            return gifts.offer(self.path,"s",run_id=k,last_event=last)
+        a,b=offer("a"),offer("b")
+        self.assertTrue(gifts.commit(a, NOTE))
+        self.assertFalse(gifts.commit(a, NOTE))
+        switch(self.path,False,1)
+        self.assertNotIn("left",nest.read(self.path,"home",""))
+        self.assertEqual(len(inbox(self.path)["items"]),1)
+        switch(self.path,True,2)
+        self.assertFalse(gifts.commit(b, NOTE))
+        nest.save(self.path,dict(id=a.key,op="delete",rev=1))
+        self.assertIsNone(offer("a"))
+        c=offer("c")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE messages SET text='edited' WHERE id=?",(c.mid,))
+        self.assertFalse(gifts.commit(c,NOTE))
+        d=offer("d")
+        await self.send()
+        self.assertFalse(gifts.commit(d,NOTE))
+        self.assertIsNone(offer("d"))
+        self.assertEqual(inbox(self.path)["items"],[])
+
+    async def test_silent_wake_stays_local_only_after_ack(self):
+        from backend.tests.test_autonomous_wake_canonical_relay import compat
+        w=compat.worker
+        switch(self.path)
+        self.reply=lambda p:"普通聊天"
+        await self.send()
+        raw=json.dumps(dict(action="silent",did=NOTE["text"],gift=NOTE,next_wakeup_minutes=45))
+        for invalid in (raw,raw.replace('"silent"','"message"')):
+            with self.assertRaises(ValueError):
+                w._parse_model_decision(invalid)
+        with self.assertRaises(ValueError):
+            w._parse_model_decision(raw,allow_gift=True,require_message=True)
+        with self.assertRaises(ValueError):
+            w._parse_model_decision('{"action":"message",'+raw[1:],allow_gift=True)
+        conf=SimpleNamespace(timezone="Asia/Singapore",min_minutes=5,max_minutes=120,
+                             fallback_alert_after=0,fallback_minutes=30)
+        state=SimpleNamespace(did="test",wakeup_reason="timer",consecutive_fallbacks=0)
+        self.enterContext(patch.dict(os.environ,RELAY_DB=str(self.path)))
+        self.enterContext(patch.object(compat,"_active_api_session",return_value="s"))
+        self.enterContext(patch.object(w,"_bridge",compat._canonical_delivery_bridge))
+        self.enterContext(patch.dict("sys.modules",{"examples.api_loop":SimpleNamespace(PERSONA="test")}))
+        for i,ack in enumerate((dict(ok=False),dict(ok=True,duplicate=True),dict(ok=True,status="silent"))):
+            store=MagicMock()
+            with patch.object(compat,"_original_bridge",AsyncMock(side_effect=[dict(ok=True,status="ready"),ack])) as bridge,\
+                    patch.object(w,"_invoke_model",AsyncMock(return_value=(raw,"fixture"))) as model,\
+                    patch.object(w.sinus_wake,"wake_run_id",return_value="wake-"+str(i)):
+                await w.run_once(None,conf,store,state,datetime.now(timezone.utc))
+                model.assert_awaited_once()
+                self.assertIn('"gift"',str(model.await_args.args[0]))
+                self.assertEqual([c.args[2]["op"] for c in bridge.await_args_list],["prepare","silent"])
+                store.schedule_wakeup.assert_called_once()
+                self.assertNotIn(NOTE["text"],str(bridge.await_args_list)+str(store.mock_calls))
+                self.assertEqual(len(inbox(self.path)["items"]),int(i==2))
+        row,=inbox(self.path)["items"]
+        self.assertEqual(view(self.path,row)["origin"],"wake")
+
+
+class Native(unittest.IsolatedAsyncioTestCase):
+    setUp = f.NativeTests.setUp
+    native_fixture = f.NativeTests.native_fixture
+    start_web_chat = f.NativeTests.start_web_chat
+    start_companion = f.NativeTests.start_companion
+
+    async def test_codex_notes_only_no_replay_or_history(self):
+        prompts=[]
+        def respond(request,n,reply):
+            p=str(request["input"])
+            prompts.append(p)
+            reply["phase"]="final_answer"
+            reply["content"][0]["text"]=frame(p) if n==1 else "下一回"
+            return reply
+        switch(self.relay)
+        foundation,_,send=await self.start_companion("notes-native",respond)
+        await send("我回来了")
+        await send("嗯")
+        await foundation.close()
+        self.assertEqual(len(prompts),2)
+        self.assertNotIn(NOTE["text"],str(prompts)+str(self.runtime.progress.turns))
+        row,=inbox(self.relay)["items"]
+        self.assertEqual(row["origin"],"codex")
+        self.assertEqual(view(self.relay,row)["text"],NOTE["text"])
