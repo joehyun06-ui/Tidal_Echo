@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from . import web_relationship as rel
+from . import web_room_choices as decor
 from .web_mcp_credentials import cipher
 from .web_session_context import ContextError, META_KEY, zone
 
@@ -70,6 +71,7 @@ def ensure(db):
     db.execute("""CREATE INDEX IF NOT EXISTS web_private_page_states
                 ON web_private_pages(scope,state)""")
     db.execute("INSERT OR IGNORE INTO web_private_room(scope) VALUES(?)", (scope,))
+    decor.ensure(db, scope)
     return scope
 
 
@@ -89,13 +91,15 @@ def bump(db, scope):
 VIEWS = ("all", "available", "pending")
 
 
-def public(db, scope, before=None, view="all"):
+def public(db, scope, before=None, view="all", *, include_choices=False):
     require(view in VIEWS)
     info = room(db, scope)
     result = dict(ok=True, contract_version=1, relationship_id=scope, revision=info['revision'],
                   enabled=bool(info['enabled']), entries=[], more=False, view=view)
     if not info['enabled']:
         return result
+    if include_choices:
+        result["choices"] = decor.public(db, scope)
     cursor = 2**63-1
     if before is not None:
         require(isinstance(before, str))
@@ -123,11 +127,11 @@ def key(path, db):
     return cipher(str(path) + ".private-room", create=not populated)
 
 
-def web(path, body=None):
+def web(path, body=None, *, include_choices=False):
     with transaction(path) as db:
         scope = ensure(db)
         if body is None:
-            return public(db, scope)
+            return public(db, scope, include_choices=include_choices)
         require(isinstance(body, dict))
         op = body.get("action")
         common = {"action", "relationship_id", "revision"}
@@ -135,15 +139,22 @@ def web(path, body=None):
         if op == "browse":
             require(set(body) == {"action", "relationship_id", "view"})
             require(body["relationship_id"] == scope, 409)
-            return public(db, scope, view=body["view"])
+            return public(db, scope, view=body["view"], include_choices=include_choices)
         require(body.get("relationship_id") == scope and type(body.get("revision")) is int
                 and body["revision"] == info["revision"], 409)
         if op == "older":
             require(set(body) in (common | {"before"}, common | {"before","view"})
                     and body["before"] is not None)
-            return public(db, scope, body["before"], body.get("view", "all"))
-        if op in ("enable", "pause", "clear"):
+            return public(db, scope, body["before"], body.get("view", "all"), include_choices=include_choices)
+        if op in decor.ACTIONS:
+            require(include_choices and set(body) == common | {"choices_revision"})
+            require(info["enabled"], 409)
+            decor.change(db, scope, op, body["choices_revision"])
+            event(db, scope, "user", op)
+        elif op in ("enable", "pause", "clear"):
             require(set(body) == common)
+            if op != "enable":
+                decor.stop(db, scope, clear=op == "clear")
             db.execute("DELETE FROM web_private_work WHERE scope=?", (scope,))
             db.execute("DELETE FROM web_private_receipts WHERE scope=?", (scope,))
             if op == "clear":
@@ -195,7 +206,7 @@ def web(path, body=None):
             return dict(ok=True, contract_version=1, relationship_id=scope, id=page,
                         revision=info["revision"]+1, state="pending" if op == "knock" else "closed")
         bump(db, scope)
-        return public(db, scope)
+        return public(db, scope, include_choices=include_choices)
 
 
 def clean(text, limit):
@@ -305,6 +316,7 @@ class Plan:
     requests: tuple
     lane: str
     receipt: str | None
+    choices: decor.Offer | None = None
 
     @property
     def instruction(self):
@@ -336,6 +348,8 @@ class Plan:
                 'knock=true 是敲门，可用 decline 拒绝。其余是你先前想稍后考虑主动分享的条目。'
                 '可以只选几篇，不确定就跳过。' + json.dumps(choices, separators=(",", ":"))
             )
+        if self.choices:
+            hint += "\n" + self.choices.instruction
         return hint
 
 
@@ -366,7 +380,12 @@ def reserve(path, sid, mid, native=None):
         slots = ["turn:" + source] + [row["id"] for row in rows]
         db.executemany("INSERT INTO web_private_work(scope,page,source,nonce,expires) VALUES(?,?,?,?,?)",
                        ((scope, page, source, nonce, stamp+1800) for page in slots))
-        return Plan(path, sid, mid, native, scope, source, nonce, digest, day, rows, lane, ack[0] if ack else None)
+        try:
+            display = decor.offer(db, scope, sid, meta)
+        except Exception:
+            display = None
+        return Plan(path, sid, mid, native, scope, source, nonce, digest, day, rows, lane, ack[0] if ack else None,
+                    display)
 
 
 async def prepare(path, sid, mid, native=None):
@@ -388,7 +407,7 @@ def execute(db, plan, live, raw):
     require(isinstance(raw, str) and len(raw) <= 12000)
     cmd = json.loads(raw, object_pairs_hook=distinct)
     require(isinstance(cmd, dict) and cmd.pop("gt_private", None) == plan.nonce
-            and set(cmd) <= {"write", "decisions"})
+            and set(cmd) <= {"write", "decisions", "room_choice"})
     decisions = cmd.get("decisions", [])
     require(isinstance(decisions, list) and len(decisions) <= len(plan.requests))
     seen = set()
@@ -412,6 +431,7 @@ def execute(db, plan, live, raw):
         changed = True
     if changed:
         bump(db, plan.scope)
+    decor.accept(db, plan, cmd, now())
     return "saved" if "write" in cmd else None
 
 

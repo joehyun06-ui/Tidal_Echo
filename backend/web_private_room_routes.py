@@ -7,6 +7,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import web_private_room as room
+from . import web_room_choices as choices
 from .web_relationship_routes import body_of
 from .web_session_context import ContextError
 
@@ -17,7 +18,7 @@ def is_id(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value)
 
 
-def validate_response(result, data):
+def validate_response(result, data, *, include_choices=False):
     # Both boundaries fail closed on unexpected fields, even after an internal schema change.
     base = {"ok", "contract_version", "relationship_id", "revision"}
     room.require(result["ok"] is True and type(result["contract_version"]) is int
@@ -41,6 +42,14 @@ def validate_response(result, data):
                      and sum(map(len, result["paragraphs"])) <= 4000, 502)
         return
     view = (data or {}).get("view", "all")
+    if include_choices and result.get("enabled") is True:
+        room.require(choices.valid(result.get("choices")), 502)
+        base.add("choices")
+        if action in choices.ACTIONS:
+            choice = result["choices"]
+            room.require(choice["rev"] == data["choices_revision"] + 1
+                         and choice["enabled"] == (action == "choices_on")
+                         and (action != "choices_clear" or not choice["saved"]), 502)
     room.require(set(result) == base | {"revision", "enabled", "entries", "more", "view"}
                  and result["view"] == view and view in room.VIEWS
                  and type(result["enabled"]) is bool and type(result["more"]) is bool
@@ -74,8 +83,9 @@ async def handle(request, operation):
                 raise ContextError("invalid", 400)
             data = await body_of(request)
             room.require(isinstance(data, dict))
-        result = await asyncio.to_thread(operation, data)
-        validate_response(result, data)
+        display = request.query_params.get("choices") == "1"
+        result = await asyncio.to_thread(operation, data, display)
+        validate_response(result, data, include_choices=display)
         return JSONResponse(result, headers=HEADERS)
     except ContextError as exc:
         status = exc.status
@@ -90,7 +100,7 @@ def install_loop(app, legacy):
     @app.api_route("/loop/private-room", methods=["GET", "POST"])
     async def private_room(request: Request):
         legacy.check_internal_auth(request)
-        return await handle(request, lambda data: room.web(legacy.RELAY_DB, data))
+        return await handle(request, lambda data, display: room.web(legacy.RELAY_DB, data, include_choices=display))
 
 
 def install_relay(relay):
@@ -99,5 +109,5 @@ def install_relay(relay):
         if not request.headers.get("authorization", "").startswith("Bearer "):
             raise HTTPException(401)
         relay.check_auth(request)
-        return await handle(request, lambda data: relay.loop_json("/loop/private-room",
-                            method=request.method, body=data))
+        return await handle(request, lambda data, display: relay.loop_json(
+            "/loop/private-room" + ("?choices=1" if display else ""), method=request.method, body=data))

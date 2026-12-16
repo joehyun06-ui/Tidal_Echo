@@ -171,6 +171,10 @@ def narrow(path, sid, windows):
         with closing(sqlite3.connect(path, timeout=0.2)) as db:
             db.row_factory = sqlite3.Row
             scope = rel.read(db)["relationship_id"]
+            # No pending table yet means zero candidate topics. False is reserved
+            # for a restricted window or a failed privacy check.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='assistant_pending_thought'").fetchone():
+                return []
             allowed = set(windows)
             rows = db.execute(
                 """SELECT id,source FROM assistant_pending_thought

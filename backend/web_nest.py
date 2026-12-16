@@ -219,6 +219,8 @@ def save(path, b):
             check(number(b.get("rev")) == row["rev"], "changed", 409)
             if op == "delete":
                 keys(b, "op", "id", "rev")
+                from .web_room_choices import unpin
+                unpin(c, key)
                 c.execute("""UPDATE web_nest SET removed=1,pinned=0,starred=0,on_line=0,detail='{}',
                              day='',created='',filename='',attachment=NULL,initial='',kind='' WHERE id=?""", (key,))
                 return {"deleted": key}
@@ -243,6 +245,9 @@ def save(path, b):
                 else:
                     check(b["pin"] == "")
                 c.execute(f"UPDATE web_nest SET {cols[op]}=?,rev=rev+1 WHERE id=?", (b["value"], key))
+                if op == "star" and not b["value"]:
+                    from .web_room_choices import unpin
+                    unpin(c, key)
         return {"item": get_row(c, key)}
 
 
