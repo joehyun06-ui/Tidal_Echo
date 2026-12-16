@@ -120,6 +120,10 @@ class Inline:
     start: float
 
     @property
+    def mid(self):
+        return self.events[-1].mid
+
+    @property
     def instruction(self):
         # The ordinary call already contains the persona, current question
         # and its authorized history. No second copy and no tool definition.

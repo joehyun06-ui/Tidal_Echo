@@ -1,4 +1,4 @@
-"""Generate a companion card on an isolated Codex thread.
+"""Generate optional heart and diary content on an isolated Codex thread.
 
 Only the ephemeral thread may see the framing instruction or the card. Keep
 the durable session subscribed until the public exchange has been accepted.
@@ -17,6 +17,7 @@ from .codex_generation_protocol import MAX_USER_TEXT_CHARS, ModelSelection
 from .codex_generation_worker import _maybe_await
 from .thought_store import connect
 from .trace_inline import split
+from .private_inline import Joint, project
 
 
 def _checkpoint(path, job, parent):
@@ -154,7 +155,8 @@ async def _terminal(worker, job, session, inline, question, images):
     if raw and status == "completed":
         answer = await asyncio.to_thread(inline.finish, raw)
     elif raw and status == "interrupted":
-        answer = split(raw, live=True)[0]
+        safe = project(raw, live=True)[0] if isinstance(inline, Joint) else raw
+        answer = split(safe, live=True)[0]
     if status == "completed" and not answer.strip():
         status = "failed"
     updated = store.record_reconciled_turn(worker.store_path, job_id=job["id"], turn_id=turn,
@@ -176,6 +178,8 @@ async def _terminal(worker, job, session, inline, question, images):
             return
     await worker.protocol.append_exchange(session["thread_id"], question, answer, image_content=images)
     store.mark_completed(worker.store_path, job_id=job["id"], assistant_message_id=receipt)
+    if status == "completed" and isinstance(inline, Joint) and not worker.chat_mcp.stopping:
+        await asyncio.to_thread(inline.commit, receipt)
 
 
 async def dispatch(worker, job_id, session, text, persona, inline):
@@ -188,12 +192,17 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         augmented = replace(text, text=augmented)
     try:
         job = store.get_job(worker.store_path, job_id)
-        if (job["api_session"] != inline.sid or job["canonical_message_id"] != inline.events[-1].mid
+        if (job["api_session"] != inline.sid or job["canonical_message_id"] != inline.mid
                 or session["api_session"] != inline.sid or job["status"] != "processing"):
             raise ValueError("job_mismatch")
         child, question, images = await _prepare(worker, job, session, persona)
     except Exception:
         return False
+    progress = getattr(worker.runtime, "progress", None)
+    if isinstance(inline, Joint):
+        worker.chat_mcp.private_nonce = inline.plan.nonce
+        if progress is not None:
+            progress.private_threads.add(child["thread_id"])
     try:
         job = store.begin_turn_dispatch(worker.store_path, job_id=job_id,
             companion=(session["thread_id"], child["thread_id"], child["cwd"]))
@@ -207,6 +216,15 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         if current["status"] not in ("completed", "failed", "callback_pending"):
             store.mark_failed(worker.store_path, job_id=job_id, category="codex_generation_reconcile_unresolved")
     finally:
-        await worker._unsubscribe(child)
-        await worker._unsubscribe(session)
+        try:
+            await worker._unsubscribe(child)
+            await worker._unsubscribe(session)
+        finally:
+            if isinstance(inline, Joint):
+                worker.chat_mcp.private_nonce = None
+                if progress is not None:
+                    for key in tuple(progress.turns):
+                        if key[0] == child["thread_id"]:
+                            progress.turns.pop(key, None)
+                    progress.private_threads.discard(child["thread_id"])
     return True

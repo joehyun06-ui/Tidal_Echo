@@ -198,6 +198,8 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
 
 async def run(legacy, route, messages, context, sink, *, before_call=None, inline=False):
     from .web_context_budget import usage_fields
+    from .private_inline import Joint, private_arguments, project
+    diary = isinstance(inline, Joint)
     responses = legacy._uses_responses_api(route)
     history, all_text, usage, seen, reports, requests = list(messages), '', {}, set(), 0, 0
     cache_complete = True
@@ -223,6 +225,12 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
                         'usage_complete': reports == requests, 'cache_complete': cache_complete, 'tried': []}
             if iteration == 4 or len(seen) + len(calls) > 8 or any(c[0] in seen for c in calls):
                 raise McpError('tool_limit')
+            if diary:
+                # Only a terminal message may submit a diary. A misplaced
+                # frame must never become tool history or a plugin action.
+                if (project(all_text)[0] != all_text or private_arguments(output, inline.plan.nonce)
+                        or any(private_arguments(args, inline.plan.nonce) for _, _, args in calls)):
+                    raise McpError('invalid_model_tools')
             if before_call:
                 before_call()
             if inline:
@@ -256,6 +264,8 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
                         'tools_not_supported', 'unsupported_parameter', 'unsupported_value', 'unsupported_tools')):
                 return {'outcome': 'tools_unsupported'}
         # Never retry/fallback inference after tools may have run.
+        if diary:
+            all_text = project(all_text, live=True)[0]
         return {'outcome': 'dispatch_uncertain', 'text': all_text, 'model': route['model'],
                 'usage': usage, 'usage_complete': False, 'tried': [], 'error': 'api_mcp_incomplete'}
 

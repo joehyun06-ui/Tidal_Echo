@@ -135,7 +135,36 @@ def public_piece(result, limit):
     return prose, mode
 
 
-async def prepare(path, sid, mid, provider, persona, write, *, scorer=None):
+@dataclass(repr=False)
+class LegacyInline:
+    path: object
+    sid: str
+    mid: int
+    provider: str
+    text: str
+    limit: int
+
+    @property
+    def instruction(self):
+        return ('若写公开心迹，先写一行<gt-heart>{"voice":"中文第一人称心声","response_mode":"listen"}</gt-heart>，'
+                f'限{self.limit}字，不写分析推理。换行后照常回复。')
+
+    def finish(self, raw):
+        from .trace_inline import split
+        from .thought_store import stage
+        body, header = split(raw)
+        if body.strip() and header:
+            try:
+                prose, _ = public_piece(dict(outcome="success", text=header), self.limit)
+                if prose:
+                    stage(self.path, self.sid, self.mid, self.provider, prose,
+                          source_language="zh-CN", expected_text=self.text)
+            except Exception:
+                pass
+        return body
+
+
+async def prepare(path, sid, mid, provider, persona, write, *, scorer=None, single_pass=False):
     """The disposable writer can select a bounded style, never mutate state."""
     if os.getenv("GUITING_INNER_TRACE", "1") == "0":
         return ""
@@ -143,13 +172,15 @@ async def prepare(path, sid, mid, provider, persona, write, *, scorer=None):
         from .trace_journal import enabled
         if enabled():
             from .trace_engine import prepare as full
-            return await full(path,sid,mid,provider,persona,write,scorer)
+            return await full(path,sid,mid,provider,persona,write,scorer,single_pass=single_pass)
         decision = await asyncio.to_thread(plan, path, sid, mid)
         if decision is None:
             return ""
         level, state, resumed, text = decision
         if level == "quiet" and not state.attention and not state.unresolved_conflict:
             return ""
+        if single_pass:
+            return LegacyInline(path, sid, mid, provider, text, LIMIT[level]) if level != "quiet" else ""
         residual = {k: v for k, v in asdict(state).items() if v}
         if resumed:
             residual["resumed"] = resumed

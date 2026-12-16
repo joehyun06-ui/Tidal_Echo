@@ -251,7 +251,7 @@ class Store:
                 return True
             return False
 
-    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None):
+    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None, diary=None):
         if status not in TERMINAL or not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiGenerationError("generation_response_invalid", 502)
         with self.db() as conn:
@@ -285,6 +285,9 @@ class Store:
                 from .thought_store import seal
                 seal(conn, reply_id, meta)
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
+
+            if diary and reply_id and row["status"] == "running" and status == "completed":
+                diary.commit(reply_id, conn)
 
     def notification(self, sid, mid):
         with self.db() as conn:
@@ -423,7 +426,8 @@ class ApiWebRuntime:
     async def _run(self, sid, mid, text):
         gid = f"api-gen-{mid}"
         from .trace_inline import Inline, split
-        inline = None
+        from .private_inline import Joint, project, prepare
+        inline = diary = None
         raw_stream = ''
         partial = ''
         correction = self.corrections[mid] = Correction()
@@ -440,7 +444,8 @@ class ApiWebRuntime:
             nonlocal partial, raw_stream
             if inline:
                 raw_stream = (raw_stream + chunk)[:MAX_TEXT]
-                visible = split(raw_stream, live=True)[0]
+                safe = project(raw_stream, live=True)[0] if diary else raw_stream
+                visible = split(safe, live=True)[0]
                 if not visible.startswith(partial) or len(visible) == len(partial):
                     return
                 chunk = visible[len(partial):]
@@ -473,7 +478,6 @@ class ApiWebRuntime:
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope, reply_accounting
             receipts = []
-            from .inner_trace import prepare
 
             async def writer(instruction, material, limit):
                 with capture_scope(self.usage_collector, sid, f"trace-{mid}"):
@@ -488,28 +492,22 @@ class ApiWebRuntime:
                         [{"role":"system","content":instruction},{"role":"user","content":material}],
                         session_id=sid,allow_fallback=False,max_tokens=256,rewrite=True, **options)
 
-            async def private_writer(instruction, material):
-                with capture_scope(self.usage_collector, sid, f"room-{mid}"):
-                    return await self.legacy.run_model(
-                        [{"role": "system", "content": instruction}, {"role": "user", "content": material}],
-                        session_id=sid, allow_fallback=False, max_tokens=2200, rewrite=True, **options)
-
             async def prepare_turn():
-                from .web_private_room import visit
                 persona = getattr(self.legacy, "PERSONA", "")
-                await visit(self.legacy.RELAY_DB, sid, mid, persona, private_writer)
-                return await prepare(self.legacy.RELAY_DB, sid, mid, "api", persona, writer, scorer=score)
+                return await prepare(self.legacy.RELAY_DB, sid, mid, "api", persona, writer, score)
 
             self.providers[mid] = asyncio.create_task(prepare_turn())
             try:
                 hint = await self.providers[mid]
+                if isinstance(hint, Joint):
+                    diary = hint
             except asyncio.CancelledError:
                 self.store.finish(sid, mid, status="failed" if self.closing else "interrupted")
                 return
             if self.closing or self.store.get(sid, mid)["status"] != "running":
                 self.store.finish(sid, mid, status="failed" if self.closing else "interrupted")
                 return
-            if isinstance(hint, Inline):
+            if isinstance(hint, (Inline, Joint)):
                 inline = hint
                 hint = inline.instruction
             if hint:
@@ -523,7 +521,7 @@ class ApiWebRuntime:
                     else:
                         provider = generate(self.legacy, sid, mid, messages, sink,
                             on_tool_route, on_plain_route=on_plain_route, **options,
-                            **({"inline": True} if inline else {}))
+                            **({"inline": inline} if inline else {}))
                     task = asyncio.create_task(provider)
                 self.providers[mid] = task
                 try:
@@ -554,7 +552,7 @@ class ApiWebRuntime:
                             success = False
                             answer = partial
                     self.store.finish(sid, mid, status="completed" if success else "failed",
-                        text=answer, api=api,
+                        text=answer, api=api, diary=diary,
                         evidence={**evidence, "corrections": len(correction.directions)},
                         error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
                         unknown=out.get("outcome") == "dispatch_uncertain")
@@ -566,6 +564,9 @@ class ApiWebRuntime:
         except Exception:
             self.store.finish(sid, mid, status="failed", error="api_generation_unavailable", unknown=True)
         finally:
+            if diary:
+                from .web_private_room import discard
+                await asyncio.to_thread(discard, diary.plan)
             from .web_mcp_chat import Store as McpStore
             McpStore(self.legacy.RELAY_DB).end(sid, mid)
             self.providers.pop(mid, None); self.progress.pop(mid, None); self.corrections.pop(mid, None)

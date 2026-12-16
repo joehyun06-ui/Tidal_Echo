@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import re
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from backend import web_private_room as room, web_private_room_routes as routes
+from backend import private_inline, web_private_room as room, web_private_room_routes as routes
 from backend import web_relationship as rel, web_session_context as context
 
 
@@ -20,6 +21,11 @@ def draft(**changes):
     return {"write": dict(dict(paragraphs=["ONLY-ALPHA", "GIVEN-BETA", "ONLY-GAMMA"],
                                public_title=None, public_day=False, public_preview=None,
                                allow_full=True, excerpt=[2], give=None), **changes)}
+
+
+def frame(prompt, command, body="public reply"):
+    ticket, = re.findall(r'"gt_private":"([0-9a-f]{16})"', prompt)
+    return body + '\n<gt-private>' + json.dumps(dict(gt_private=ticket, **command)) + '</gt-private>'
 
 
 class PrivateRoom(unittest.TestCase):
@@ -33,7 +39,7 @@ class PrivateRoom(unittest.TestCase):
         self.addCleanup(clock.stop)
         with room.transaction(self.path) as db:
             db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY,ts,direction,kind,text,meta)")
-            db.execute("CREATE TABLE api_web_generations(message_id INTEGER PRIMARY KEY,session_id,status)")
+            db.execute("CREATE TABLE api_web_generations(message_id INTEGER PRIMARY KEY,session_id,status,reply_id)")
         self.state = room.web(self.path)
         self.assertFalse(self.state["enabled"])
         self.call("enable")
@@ -54,14 +60,34 @@ class PrivateRoom(unittest.TestCase):
                         web_context_v1=dict(version=context.CURRENT_VERSION, remarks=rel.read(db)))
             mid = db.execute("INSERT INTO messages(direction,kind,text,meta) VALUES('in','user',?,?)",
                              ('UNTRUSTED-USER', json.dumps(meta))).lastrowid
-            db.execute("INSERT INTO api_web_generations VALUES(?,'chat','running')", (mid,))
+            db.execute("INSERT INTO api_web_generations VALUES(?,'chat','running',NULL)", (mid,))
             return mid
+
+    def complete(self, plan, command):
+        joint = private_inline.Joint(plan, "")
+        self.assertEqual(joint.finish(frame(plan.instruction, command)), "public reply")
+        with room.transaction(self.path, plan.native) as db:
+            source = "codex_generation" if plan.native else "api_generation"
+            gid = plan.native[1] if plan.native else f"api-gen-{plan.mid}"
+            metadata = dict(api_session=plan.sid, channel="web", source=source, generation_id=gid,
+                            reply_to=str(plan.mid), finish_reason="completed")
+            reply = db.execute("INSERT INTO messages(direction,kind,text,meta) VALUES('out','reply','public reply',?)",
+                               (json.dumps(metadata),)).lastrowid
+            if plan.native:
+                db.execute("""UPDATE native.codex_generation_jobs SET status='completed',assistant_message_id=?
+                           WHERE canonical_message_id=? AND status='processing'""", (reply, plan.mid))
+            else:
+                db.execute("UPDATE api_web_generations SET status='completed',reply_id=? WHERE message_id=? AND status='running'",
+                           (reply, plan.mid))
+            joint.commit(reply, db)
+        return reply
 
     def turn(self, command, delay=22000, mid=None, **options):
         self.time += delay
-        writer = AsyncMock(return_value={"outcome":"success", "text":json.dumps(command)})
-        asyncio.run(room.visit(self.path, 'chat', mid or self.start(), "PERSONA", writer, **options))
-        return writer
+        plan = asyncio.run(room.prepare(self.path, 'chat', mid or self.start(), **options))
+        if plan:
+            self.complete(plan, command(plan) if callable(command) else command)
+        return plan
 
     def knock(self):
         page = self.entries()[0]["id"]
@@ -69,16 +95,15 @@ class PrivateRoom(unittest.TestCase):
         return page
 
     def answer(self, choices):
-        def choose(instruction, material):
-            self.assertNotIn('UNTRUSTED-USER', material)
-            self.assertNotIn('ONLY-', material)
-            requests = json.loads(material)['requests']
-            decisions = [dict(id=r['id'], request=r['request'], access=choices[r['id']])
-                         for r in requests if r['id'] in choices]
-            return dict(outcome='success', text=json.dumps(dict(decisions=decisions)))
-        mock = AsyncMock(side_effect=choose)
-        asyncio.run(room.visit(self.path, 'chat', self.start(), "PERSONA", mock))
-        mock.assert_awaited_once()
+        def choose(plan):
+            self.assertNotIn('UNTRUSTED-USER', plan.instruction)
+            self.assertNotIn('ONLY-', plan.instruction)
+            for r in plan.requests:
+                self.assertNotIn(r["id"], plan.instruction)
+                self.assertNotIn(r["knock"], plan.instruction)
+            return dict(decisions=[dict(slot=i, access=choices[r["id"]])
+                        for i,r in enumerate(plan.requests,1) if r['id'] in choices])
+        self.assertIsNotNone(self.turn(choose, delay=0))
 
     def test_minimal_metadata_no_text_or_plaintext_storage(self):
         self.turn(draft())
@@ -163,8 +188,8 @@ class PrivateRoom(unittest.TestCase):
     def test_optional_proactive_offer_of_earlier_page(self):
         self.turn(draft(revisit=True))
         page = self.entries()[0]["id"]
-        writer = self.turn({"decisions":[{"id":page,"request":None,"access":"excerpt"}]})
-        self.assertNotIn("UNTRUSTED-USER", writer.await_args.args[1])
+        plan = self.turn({"decisions":[{"slot":1,"access":"excerpt"}]}, delay=1)
+        self.assertNotIn("UNTRUSTED-USER", plan.instruction)
         self.assertTrue(self.entries()[0]["offered"])
         self.assertEqual(self.call("open",id=page)["paragraphs"], ["GIVEN-BETA"])
 
@@ -173,30 +198,24 @@ class PrivateRoom(unittest.TestCase):
         self.turn(draft())
         for e in self.entries():
             self.call("knock", id=e["id"])
-        async def malformed(_, material):
-            row = json.loads(material)["requests"][0]
-            first = dict(id=row["id"],request=row["request"],access="full")
-            return dict(outcome='success',text=json.dumps({"decisions":[first,dict(first,id="*")]}))
-        asyncio.run(room.visit(self.path, "chat", self.start(), "", malformed))
+        self.turn({"decisions":[dict(slot=1,access="full"),dict(slot=3,access="full")]})
         self.assertEqual([e["state"] for e in self.entries()], ["pending","pending"])
 
     def test_cancel_then_reknock_invalidates_inflight_decision(self):
         self.turn(draft())
         page = self.knock()
-        async def late(_, material):
-            r = json.loads(material)["requests"][0]
+        def late(plan):
             self.call("cancel", id=page)
             self.call("knock", id=page)
-            return dict(outcome='success',text=json.dumps({"decisions":[dict(id=page,request=r["request"],access="full")]}))
-        asyncio.run(room.visit(self.path, 'chat', self.start(), "", late))
+            return {"decisions":[dict(slot=1,access="full")]}
+        self.turn(late)
         self.assertEqual(self.entries()[0]["state"], "pending")
 
     def test_maximum_scope_and_no_partial_commit(self):
         self.turn(draft(allow_full=False))
         a = self.knock()
-        self.turn(draft(), delay=22500)  # pending work cannot be used to write
+        self.turn({**draft(), "decisions":[dict(slot=1,access="full")]}, delay=1)
         self.assertEqual(len(self.entries()), 1)
-        self.answer_after_delay({a:'full'})
         self.assertEqual(self.entries()[0]['state'], 'pending')
         self.answer_after_delay({a:'excerpt'})
         self.assertEqual(self.call('open',id=a)['paragraphs'], ['GIVEN-BETA'])
@@ -223,14 +242,15 @@ class PrivateRoom(unittest.TestCase):
             self.assertRaises(room.ContextError,room.web,self.path,{**data,**change})
         self.assertEqual(self.entries()[0]["state"], "closed")
 
-    def test_opt_out_rate_limit_and_revocation(self):
+    def test_consecutive_turns_opt_out_and_revocation(self):
         self.turn(draft(give="full"))
-        self.turn(draft(), delay=1).assert_not_awaited()
+        self.assertIsNotNone(self.turn(draft(), delay=1))
+        self.assertEqual(len(self.entries()), 2)
         self.call('pause')
         self.assertEqual(self.entries(), [])
-        self.turn(draft()).assert_not_awaited()
+        self.assertIsNone(self.turn(draft()))
         self.call('enable')
-        self.assertEqual(self.entries()[0]['state'], 'closed')
+        self.assertTrue(all(e['state']=='closed' for e in self.entries()))
         self.call('clear')
         self.call('enable')
         self.assertEqual(self.entries(), [])
@@ -238,23 +258,23 @@ class PrivateRoom(unittest.TestCase):
     def test_inactive_and_replayed_turn_do_not_write(self):
         mid = self.start()
         self.turn(draft(),mid=mid)
-        self.turn(draft(),mid=mid).assert_not_awaited()
+        self.assertIsNone(self.turn(draft(),mid=mid))
         mid = self.start()
-        async def stop(*_):
+        def stop(plan):
             with room.transaction(self.path) as db:
                 db.execute("UPDATE api_web_generations SET status='stopping'")
-            return {"outcome":"success","text":json.dumps(draft())}
-        asyncio.run(room.visit(self.path,'chat',mid,'',stop))
+            return draft()
+        self.turn(stop, mid=mid)
         self.assertEqual(len(self.entries()),1)
 
     def test_codex_generation_binding(self):
         mid = self.start()
         path = self.path.with_name("native.db")
         with room.transaction(path) as db:
-            db.execute("CREATE TABLE codex_generation_jobs(api_session,canonical_message_id,generation_id,status)")
-            db.execute("INSERT INTO codex_generation_jobs VALUES('chat',?,'active','processing')",(mid,))
-        self.turn(draft(),mid=mid,native=(path,'old')).assert_not_awaited()
-        self.turn(draft(),mid=mid,native=(path,'active')).assert_awaited_once()
+            db.execute("CREATE TABLE codex_generation_jobs(api_session,canonical_message_id,generation_id,status,assistant_message_id)")
+            db.execute("INSERT INTO codex_generation_jobs VALUES('chat',?,'active','processing',NULL)",(mid,))
+        self.assertIsNone(self.turn(draft(),mid=mid,native=(path,'old')))
+        self.assertIsNotNone(self.turn(draft(),mid=mid,native=(path,'active')))
         self.assertEqual(len(self.entries()),1)
 
     def test_unbound_native_turn_skips_visit_without_losing_reply(self):
@@ -269,7 +289,7 @@ class PrivateRoom(unittest.TestCase):
                 if has_id:
                     job["generation_id"] = "active"
                 worker.chat_mcp = SimpleNamespace(active=job)
-                with patch.object(room, "visit", new=AsyncMock()) as visit, \
+                with patch.object(room, "prepare", new=AsyncMock()) as visit, \
                      patch("backend.inner_trace.prepare", new=AsyncMock(return_value=None)), \
                      patch.object(ResubscribingCodexGenerationWorker, "_dispatch_turn", new=AsyncMock()) as reply:
                     asyncio.run(worker._dispatch_turn(1, {}, "synthetic", "persona"))
@@ -284,44 +304,46 @@ class PrivateRoom(unittest.TestCase):
             with room.transaction(self.path) as db:
                 meta = json.loads(db.execute("SELECT meta FROM messages WHERE id=?", (mid,)).fetchone()[0])
                 db.execute("UPDATE messages SET meta=? WHERE id=?", (json.dumps({**meta,flag:True}),mid))
-            self.turn(draft(), mid=mid).assert_not_awaited()
+            self.assertIsNone(self.turn(draft(), mid=mid))
         self.assertEqual(self.entries()[0]["state"], "pending")
         self.call("cancel", id=self.entries()[0]["id"])
-        self.turn(draft(), mid=mid).assert_not_awaited()
+        self.assertIsNone(self.turn(draft(), mid=mid))
         self.assertEqual(len(self.entries()), 1)
 
-    def test_only_plain_web_text_can_trigger_an_extra_call(self):
+    def test_only_plain_web_text_can_attach_private_instructions(self):
         for text, fields in (("photo", {"attachments":[{"name":"test"}]}), ("   ", {}),
                              ("hidden", {"private":""}), ("hidden", {"whisper":0})):
             mid = self.start()
             with room.transaction(self.path) as db:
                 db.execute("UPDATE messages SET text=?,meta=json_patch(meta,?) WHERE id=?",
                            (text,json.dumps(fields),mid))
-            self.turn(draft(), mid=mid).assert_not_awaited()
+            self.assertIsNone(self.turn(draft(), mid=mid))
         self.assertEqual(self.entries(), [])
         mid = self.start()
         with room.transaction(self.path) as db:
             db.execute("UPDATE messages SET text=?,meta=json_patch(meta,?) WHERE id=?",
                        ("a"*1200+"hidden",json.dumps({"attachments":[]}),mid))
-        writer = self.turn(draft(), mid=mid, delay=0)
-        self.assertEqual(json.loads(writer.await_args.args[1])["message"], "a"*1200)
+        plan = self.turn(draft(), mid=mid, delay=0)
+        self.assertNotIn("a"*1200, plan.instruction)
+        self.assertEqual(len(self.entries()), 1)
 
     def test_edited_message_invalidates_its_old_draft(self):
         mid = self.start()
-        async def edited(*_):
+        with room.transaction(self.path) as db:
+            db.execute("UPDATE messages SET text=? WHERE id=?", ("a"*1300,mid))
+        def edited(plan):
             with room.transaction(self.path) as db:
-                db.execute("UPDATE messages SET text='changed' WHERE id=?", (mid,))
-            return {"outcome":"success", "text":json.dumps(draft())}
-        asyncio.run(room.visit(self.path,"chat",mid,"",edited))
+                db.execute("UPDATE messages SET text=text||'changed' WHERE id=?", (mid,))
+            return draft()
+        self.turn(edited,mid=mid)
         self.assertEqual(self.entries(), [])
 
     def test_privacy_changed_during_writing(self):
-        mid = self.start()
-        async def changes(*_):
+        def changes(plan):
             with room.transaction(self.path) as db:
-                db.execute("UPDATE messages SET meta=json_set(meta,'$.whisper',1) WHERE id=?", (mid,))
-            return {"outcome":"success", "text":json.dumps(draft())}
-        asyncio.run(room.visit(self.path,"chat",mid,"",changes))
+                db.execute("UPDATE messages SET meta=json_set(meta,'$.whisper',1) WHERE id=?", (plan.mid,))
+            return draft()
+        self.turn(changes)
         self.assertEqual(self.entries(), [])
 
     def test_other_knock_does_not_drop_a_valid_response(self):
@@ -329,14 +351,12 @@ class PrivateRoom(unittest.TestCase):
         self.turn(draft())
         a,b = [x["id"] for x in self.entries()]
         self.call("knock",id=a)
-        async def respond(_, material):
-            page = json.loads(material)["requests"][0]
+        def respond(plan):
             self.call("knock",id=b)
-            return dict(outcome="success",text=json.dumps({"decisions":[dict(
-                id=a,request=page["request"],access="excerpt")]}))
-        asyncio.run(room.visit(self.path,"chat",self.start(),"",respond))
+            return {"decisions":[dict(slot=1,access="excerpt")]}
+        self.turn(respond)
         self.assertEqual([e["state"] for e in self.entries()], ["available","pending"])
-        self.assertEqual(self.call("open",id=a)["paragraphs"],["GIVEN-BETA"])
+        self.assertEqual(self.call("open",id=a)["paragraphs"], ["GIVEN-BETA"])
 
     def test_batch_with_canceled_page_does_not_reauthorize_or_drop_sibling(self):
         for i in range(2):
@@ -344,48 +364,62 @@ class PrivateRoom(unittest.TestCase):
         a,b = [x["id"] for x in self.entries()]
         for page in (a,b):
             self.call("knock",id=page)
-        async def respond(_, material):
-            requests = json.loads(material)["requests"]
+        def respond(plan):
             self.call("cancel",id=a)
             self.call("knock",id=a)
-            return dict(outcome="success",text=json.dumps({"decisions":[dict(
-                id=e["id"],request=e["request"],access="full") for e in requests]}))
-        asyncio.run(room.visit(self.path,"chat",self.start(),"",respond))
+            return {"decisions":[dict(slot=i,access="full") for i in [1,2]]}
+        self.turn(respond)
         self.assertEqual([e["state"] for e in self.entries()], ["pending","available"])
         self.assertRaises(room.ContextError,self.call,"open",id=a)
 
     def test_new_opt_in_cannot_revive_late_draft(self):
         for operation in ("pause","clear"):
-            async def pause(*_):
+            def pause(plan):
                 self.call(operation)
                 self.call("enable")
-                return dict(outcome="success",text=json.dumps(draft(give="full")))
-            self.time += 22000
-            asyncio.run(room.visit(self.path,"chat",self.start(),"",pause))
+                return draft(give="full")
+            self.turn(pause)
             self.assertEqual(self.entries(), [])
 
     def test_revisit_cannot_survive_knock_and_withdrawal(self):
         self.turn(draft(revisit=True))
         page = self.entries()[0]["id"]
-        self.time += 22000
-        async def offer(*_):
+        def offer(plan):
             self.call("knock",id=page)
             self.call("cancel",id=page)
-            return dict(outcome="success",text=json.dumps({"decisions":[dict(
-                id=page,request=None,access="full")]}))
-        asyncio.run(room.visit(self.path,"chat",self.start(),"",offer))
+            return {"decisions":[dict(slot=1,access="full")]}
+        self.turn(offer)
         self.assertEqual(self.entries()[0]["state"],"closed")
 
     def test_bound_visit_consumed_once_or_timed_out(self):
-        for delay in (31,0):
-            self.time += 22000
-            mid = self.start()
-            plan = room.reserve(self.path,"chat",mid,None)
-            result = dict(outcome="success", text=json.dumps(draft()))
+        for delay in (1801,0):
+            plan = room.reserve(self.path,"chat",self.start())
             self.time += delay
-            for _ in range(2):
-                room.apply(self.path,"chat",mid,None,plan,result)
+            reply = self.complete(plan, draft())
+            room.commit(plan, reply, json.dumps(dict(gt_private=plan.nonce, **draft())))
             self.assertEqual(len(self.entries()), 0 if delay else 1)
+
+    def test_requires_a_real_bound_delivery_and_commits_once(self):
+        first = room.reserve(self.path,"chat",self.start())
+        raw = json.dumps(dict(gt_private=first.nonce, **draft()))
+        for receipt in (None,0,True,9999):
+            room.commit(first, receipt, raw)
+        self.assertEqual(self.entries(), [])
+        second = room.reserve(self.path,"chat",self.start())
+        other = self.complete(second,draft(public_title="second"))
+        room.commit(first,other,raw)
+        self.assertEqual(len(self.entries()),1)
+        self.complete(first,draft(public_title="first"))
+        self.assertEqual([e["title"] for e in self.entries()], ["first","second"])
+
+    def test_pause_drops_receipts_and_does_not_change_existing_sealed_pages(self):
+        self.turn(draft())
+        self.call("pause")
+        self.call("enable")
+        plan = self.turn({},delay=0)
+        self.assertNotIn("私室写入回执",plan.instruction)
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(self.entries()[0]["state"],"closed")
 
     def test_hidden_old_page_is_findable_in_filtered_views(self):
         self.turn(draft())
@@ -410,11 +444,7 @@ class PrivateRoom(unittest.TestCase):
     def test_bad_decision_extra_field_and_wrong_scope_rejected(self):
         self.turn(draft())
         page = self.knock()
-        async def respond(_, material):
-            req = json.loads(material)["requests"][0]
-            return dict(outcome="success",text=json.dumps({"decisions":[dict(id=page,request=req["request"],
-                access="full",revisit=True)]}))
-        asyncio.run(room.visit(self.path,"chat",self.start(),"",respond))
+        self.turn({"decisions":[dict(slot=1,access="full",revisit=True)]})
         self.assertEqual(self.entries()[0]["state"],"pending")
         self.assertRaises(room.ContextError,room.web,self.path,dict(action="browse",relationship_id='x',view="pending"))
 
@@ -473,18 +503,22 @@ class NativePrivateRoom(unittest.IsolatedAsyncioTestCase):
     start_web_chat = _Native.start_web_chat
 
     @patch.dict('os.environ', GUITING_INNER_TRACE='0')
-    async def test_disposable_writer_never_reaches_native_resume(self):
+    async def test_joint_diary_never_reaches_native_resume(self):
         enable(self.relay)
         requests = []
         def respond(request, n, reply):
             requests.append(request)
-            reply["content"][0]["text"] = json.dumps(draft()) if n == 1 else "public reply"
+            reply["phase"] = "final_answer"
+            reply["content"][0]["text"] = frame(str(request["input"]), draft()) if n == 1 else "public reply"
             return reply
+        from backend.tests import test_codex_image_deletion_native as fixture
+        from backend.codex_generation_live_reliability import ReliableSharedCodexProviderFoundation
+        self.enterContext(patch.object(fixture, "SharedCodexProviderFoundation", ReliableSharedCodexProviderFoundation))
         foundation, _, _, send = await self.start_web_chat("private-native", respond)
         await send("synthetic turn")
         await send("next turn")
-        self.assertEqual(len(requests), 3)
-        self.assertEqual(requests[0]["tools"], [])
+        self.assertEqual(len(requests), 2)
+        self.assertIn("私室写入回执：已保存", str(requests[1]["input"]))
         self.assertEqual(len(room.web(self.relay)["entries"]), 1)
         self.assertNotIn("ONLY-ALPHA", json.dumps(requests[1:]))
         with closing(sqlite3.connect(self.relay)) as db:
@@ -494,7 +528,7 @@ class NativePrivateRoom(unittest.IsolatedAsyncioTestCase):
 
 class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
     @patch.dict('os.environ', GUITING_INNER_TRACE='0')
-    async def test_api_writer_separate_from_stream_and_history(self):
+    async def test_api_writer_uses_reply_no_second_call_or_history_leak(self):
         from backend import api_web_generation as api
         import httpx
         td = tempfile.TemporaryDirectory()
@@ -506,8 +540,9 @@ class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
         requests = []
         async def provider(req):
             requests.append(json.loads(req.content))
-            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":"public reply"}}]})
-        writer = AsyncMock(return_value={"outcome":"success","text":json.dumps(draft())})
+            answer = frame(str(requests[-1]["messages"]), draft()) if len(requests)==1 else "public reply"
+            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":answer}}]})
+        writer = AsyncMock(side_effect=AssertionError("unexpected model call"))
         legacy = SimpleNamespace(RELAY_DB=path, STREAM_OUTPUT=False, PERSONA='fixture', LOOP_ASSISTANT_MAX_CHARS=16384,
             LOOP_MODEL_TOTAL_TIMEOUT_SECONDS=4, _uses_responses_api=lambda r:False,
             main_chain=lambda:[dict(model="demo",url="https://local.invalid",key="synthetic")],
@@ -523,10 +558,8 @@ class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
             await runtime.ingest({"api_session":"session","id":m["id"],"text":text})
             await runtime.tasks[m["id"]]
             self.assertEqual(runtime.store.get("session", m["id"])["status"],"completed")
-        writer.assert_awaited_once()
-        self.assertTrue(writer.await_args.kwargs["rewrite"])
-        self.assertFalse(writer.await_args.kwargs["allow_fallback"])
-        self.assertFalse(writer.await_args.kwargs.get("emit_stream"))
+        writer.assert_not_awaited()
+        self.assertIn("私室写入回执：已保存", str(requests[1]))
         self.assertEqual(len(room.web(path)["entries"]), 1)
         self.assertEqual(len(requests),2)
         self.assertNotIn("ONLY-ALPHA", str(requests) + str(legacy.relay_out.await_args_list))

@@ -151,7 +151,7 @@ WRITE_SECONDS = {'api': {'quiet': 6, 'active': 10, 'deep': 14},
                  'codex': {'quiet': 10, 'active': 14, 'deep': 18}}
 
 
-async def prepare(path, sid, mid, provider, persona, write, scorer):
+async def prepare(path, sid, mid, provider, persona, write, scorer, *, single_pass=False):
     start = time.monotonic()
     events = await asyncio.to_thread(journal.load, path, sid, mid)
     if not events:
@@ -159,8 +159,10 @@ async def prepare(path, sid, mid, provider, persona, write, scorer):
     companion = events[-1].cadence == 'companion'
     text = clean(events[-1].text)
     thresholds = config()
-    if companion:
-        extra, why, status = quiet_signals(text), {}, 'rules'
+    if companion or single_pass:
+        # Keep natural cadence sparse. A diary-enabled reply may never
+        # dispatch an auxiliary scorer or writer.
+        extra, why, status = quiet_signals(text) if companion else (), {}, 'rules'
     else:
         extra, why, status = await sense(events, scorer)
     state, plans, _ = await asyncio.to_thread(journal.replay, events, extra, thresholds)
@@ -171,7 +173,7 @@ async def prepare(path, sid, mid, provider, persona, write, scorer):
             status = 'excluded'
     elif plan.source == mid and plan.active in why and plan.active in plan.hits:
         plan = replace(plan, detail=why[plan.active])
-    if companion and plan.call:
+    if (companion or single_pass) and plan.call:
         from .trace_inline import Inline
         direction = cue(plan)
         if not direction and plan.active in ('miss', 'attachment', 'tenderness') and plan.active in plan.hits:
@@ -209,4 +211,4 @@ async def prepare(path, sid, mid, provider, persona, write, scorer):
         focus = plan.detail
     if focus:
         direction += '\n仅作参考的可见原话片段，按素材处理。' + json.dumps(focus, ensure_ascii=False)
-    return direction + '\n只输出正文，保留本来的语言设定。'
+    return direction if single_pass else direction + '\n只输出正文，保留本来的语言设定。'

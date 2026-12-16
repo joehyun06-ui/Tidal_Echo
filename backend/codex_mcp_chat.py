@@ -98,6 +98,7 @@ class Manager:
         self.stopping = False
         self.unregistered = False
         self.upgrading = False
+        self.private_nonce = None
 
     def definitions(self):
         return copy.deepcopy(TOOLS)
@@ -193,6 +194,9 @@ class Manager:
                 args = params.get('arguments')
                 if not isinstance(args, dict) or len(mcp.packed(args).encode()) > 16384:
                     raise mcp.McpError('invalid_arguments')
+                from .private_inline import private_arguments
+                if private_arguments(args, self.private_nonce):
+                    raise mcp.McpError('invalid_arguments')
                 if params['tool'] == 'guiting_plugin_list':
                     if args:
                         raise mcp.McpError('invalid_arguments')
@@ -265,7 +269,7 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
     async def _dispatch_turn(self, job_id, session, text, persona):
         # Both new and resumed threads arrive here after canonical digest checks.
         from dataclasses import replace
-        from .inner_trace import prepare
+        from .private_inline import Joint, prepare
         from .web_codex_rewrite import generate
         from .codex_generation_images import ImageMessageInput
 
@@ -280,22 +284,20 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             return await generate(self.runtime, sid, "mood-" + str(mid), instruction,
                                   material, owned_session=session)
 
-        async def private_writer(instruction, material):
-            return await generate(self.runtime, sid, "room-" + str(mid), instruction,
-                                  material, owned_session=session)
-
-        # A private visit needs both parts of the native job binding. An
-        # unbound turn still gets its regular reply, never an API-mode visit.
+        native = None
         if getattr(self, "store_path", None) and job.get("generation_id"):
-            from .web_private_room import visit
-            await visit(self.runtime.relay_db, sid, mid, persona, private_writer,
-                        native=(self.store_path, job["generation_id"]))
-        hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, scorer=score)
+            native = (self.store_path, job["generation_id"])
+        hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, score, native=native)
         from .trace_inline import Inline
-        if isinstance(hint, Inline):
+        if isinstance(hint, (Inline, Joint)):
             from .codex_inline import dispatch
-            if await dispatch(self, job_id, session, text, persona, hint):
-                return
+            try:
+                if await dispatch(self, job_id, session, text, persona, hint):
+                    return
+            finally:
+                if isinstance(hint, Joint):
+                    from .web_private_room import discard
+                    await asyncio.to_thread(discard, hint.plan)
             # Isolation unavailable. Send only the original text to the parent.
             hint = ""
         if hint:
