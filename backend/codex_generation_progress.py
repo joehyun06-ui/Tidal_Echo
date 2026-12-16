@@ -53,7 +53,7 @@ class ReplyProgress:
             if not record or item_id != record["item_id"] or record["done"]:
                 return
             if len(record["text"]) + len(delta) > MAX_ASSISTANT_TEXT_CHARS:
-                record["done"] = True
+                record["done"] = record["truncated"] = True
                 return
             record["text"] += delta
             record["revision"] += 1
@@ -86,12 +86,18 @@ class ReplyProgress:
         record = self.turns.get((job.get("thread_id"), job.get("turn_id")))
         if not record:
             return None
+        text = record["text"]
+        if (job.get("thread_attempt_id") or "").startswith("joint:"):
+            from .trace_inline import split
+            text = split(text, live=True)[0]
+            if not text:
+                return None
         return {
             "type": "reply_snapshot", "provider": "codex",
             "api_session": job["api_session"], "generation_id": job["generation_id"],
             "canonical_message_id": job["canonical_message_id"],
             "stream_id": job["generation_id"], "epoch": self.epoch,
-            "revision": record["revision"], "text": record["text"],
+            "revision": record["revision"], "text": text,
             "ts": job["created_at"],
         }
 

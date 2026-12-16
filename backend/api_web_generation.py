@@ -422,6 +422,9 @@ class ApiWebRuntime:
 
     async def _run(self, sid, mid, text):
         gid = f"api-gen-{mid}"
+        from .trace_inline import Inline, split
+        inline = None
+        raw_stream = ''
         partial = ''
         correction = self.corrections[mid] = Correction()
 
@@ -434,7 +437,13 @@ class ApiWebRuntime:
             await self.legacy.relay_out({**self.progress[mid], "type": "reply_delta", "snapshot": True, "delta": chunk})
 
         async def sink(chunk):
-            nonlocal partial
+            nonlocal partial, raw_stream
+            if inline:
+                raw_stream = (raw_stream + chunk)[:MAX_TEXT]
+                visible = split(raw_stream, live=True)[0]
+                if not visible.startswith(partial) or len(visible) == len(partial):
+                    return
+                chunk = visible[len(partial):]
             partial = (partial + chunk)[:MAX_TEXT]
             await publish(chunk)
 
@@ -500,6 +509,9 @@ class ApiWebRuntime:
             if self.closing or self.store.get(sid, mid)["status"] != "running":
                 self.store.finish(sid, mid, status="failed" if self.closing else "interrupted")
                 return
+            if isinstance(hint, Inline):
+                inline = hint
+                hint = inline.instruction
             if hint:
                 messages.insert(len(messages) - 1, {"role": "user", "content": hint})
             while True:
@@ -510,14 +522,15 @@ class ApiWebRuntime:
                             selected_route=correction.route)
                     else:
                         provider = generate(self.legacy, sid, mid, messages, sink,
-                            on_tool_route, on_plain_route=on_plain_route, **options)
+                            on_tool_route, on_plain_route=on_plain_route, **options,
+                            **({"inline": True} if inline else {}))
                     task = asyncio.create_task(provider)
                 self.providers[mid] = task
                 try:
                     out = await task
                 except asyncio.CancelledError:
                     if correction.pending and not self.closing and self.store.get(sid, mid)["status"] == "running":
-                        partial = ""
+                        partial = raw_stream = ""
                         await publish("")
                         if not self.closing and self.store.get(sid, mid)["status"] == "running":
                             correction.pending = False
@@ -534,8 +547,14 @@ class ApiWebRuntime:
                         api.update(await asyncio.to_thread(reply_accounting, self.usage_collector, sid, gid, receipts))
                     if out.get("cache_complete") is False:
                         api["cache_complete"] = False
+                    answer = (out.get("text") or '') if success else partial
+                    if inline and success:
+                        answer = await asyncio.to_thread(inline.finish, answer)
+                        if not answer.strip():
+                            success = False
+                            answer = partial
                     self.store.finish(sid, mid, status="completed" if success else "failed",
-                        text=(out.get("text") or '') if success else partial, api=api,
+                        text=answer, api=api,
                         evidence={**evidence, "corrections": len(correction.directions)},
                         error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
                         unknown=out.get("outcome") == "dispatch_uncertain")

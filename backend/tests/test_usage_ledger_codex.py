@@ -70,6 +70,22 @@ class CodexLedgerTests(unittest.TestCase):
         self.flush(collector=collector,epoch=epoch)
         return self.ledger.records('codex',sid)[-1]
 
+    def test_single_pass_child_keeps_report_without_assuming_cached_baseline(self):
+        self.job(1, thread='child')
+        with sqlite3.connect(self.native) as db:
+            db.execute("UPDATE codex_sessions SET thread_id='parent'")
+            db.execute("ALTER TABLE codex_generation_jobs ADD COLUMN thread_attempt_id TEXT")
+            db.execute("UPDATE codex_generation_jobs SET thread_attempt_id='joint:parent'")
+        self.event('turn/started', 1, thread='child')
+        self.sample(1, usage(), thread='child')
+        self.event('turn/completed', 1, thread='child')
+        self.flush()
+        row, = self.ledger.records('codex', 'session-a')
+        self.assertEqual(row['raw_usage'], usage())
+        self.assertIsNone(row['usage_baseline'])
+        self.assertFalse(row['usage_complete'])
+        self.assertEqual(build_view(self.ledger, 'codex', 'session-a')['context']['tokens'], 120)
+
     def test_first_turn_without_baseline_retains_raw_and_context_without_fabricating_usage(self):
         raw=usage();row=self.whole(1,raw)
         self.assertEqual(row['raw_usage'],raw);self.assertIsNone(row['usage_baseline'])

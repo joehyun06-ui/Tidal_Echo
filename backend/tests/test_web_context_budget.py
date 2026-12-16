@@ -33,6 +33,19 @@ class ContextBudgetTests(unittest.TestCase):
     def value(self):
         return read(self.db,'a','codex',epoch=self.observer.epoch)
 
+    def test_temporary_thread_requires_matching_durable_owner_and_turn(self):
+        with sqlite3.connect(self.store) as db:
+            db.execute("ALTER TABLE codex_generation_jobs ADD COLUMN thread_attempt_id TEXT")
+            db.execute("UPDATE codex_generation_jobs SET thread_id='child',thread_attempt_id='joint:other'")
+        self.event(threadId='child')
+        self.assertIsNone(self.value()['observed_at'])
+        with sqlite3.connect(self.store) as db:
+            db.execute("UPDATE codex_generation_jobs SET thread_attempt_id='joint:thread-a'")
+        self.event(threadId='child', turnId='other')
+        self.assertIsNone(self.value()['observed_at'])
+        self.event(threadId='child')
+        self.assertEqual(self.value()['context_tokens'], 1500)
+
     def test_last_usage_not_cumulative_and_unknown_is_not_zero(self):
         self.assertIsNone(self.value()['used_percent_estimate'])
         self.event()

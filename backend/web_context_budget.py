@@ -92,11 +92,19 @@ class CodexBudgetObserver:
         # to the new message. A subsequent usage event will fill the gap.
         with closing(sqlite3.connect(self.store_path, timeout=2)) as conn:
             conn.row_factory = sqlite3.Row
-            job = conn.execute("""SELECT j.*,s.model FROM codex_generation_jobs j
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(codex_generation_jobs)")}
+            attempt = ",j.thread_attempt_id" if "thread_attempt_id" in columns else ""
+            job = conn.execute("""SELECT j.api_session,j.canonical_message_id,j.turn_id,s.model,
+                s.thread_id AS parent""" + attempt + """ FROM codex_generation_jobs j
                 JOIN codex_sessions s ON s.api_session=j.api_session
-                WHERE s.status='active' AND s.thread_id=? AND j.thread_id=?
-                ORDER BY j.id DESC LIMIT 1""", (thread, thread)).fetchone()
+                WHERE s.status='active' AND j.thread_id=?
+                AND j.id=(SELECT max(id) FROM codex_generation_jobs WHERE api_session=s.api_session)
+                ORDER BY j.id DESC LIMIT 1""",
+                (thread,)).fetchone()
         if not job or job["turn_id"] != turn:
+            return
+        if not job["parent"] or (job["parent"] != thread and
+                dict(job).get("thread_attempt_id") != "joint:" + job["parent"]):
             return
         now = datetime.now(timezone.utc).isoformat()
         with database(self.relay_db) as conn:

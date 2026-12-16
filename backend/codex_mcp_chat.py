@@ -121,7 +121,7 @@ class Manager:
             return row is not None and (not row['thread_id'] or bool(conn.execute('SELECT 1 FROM web_mcp_codex_threads WHERE thread_id=?', (row['thread_id'],)).fetchone()))
 
     def record_thread(self, method, params, result):
-        if method not in ('thread/start', 'thread/fork'):
+        if method not in ('thread/start', 'thread/fork') or result.get('thread', {}).get('ephemeral') is True:
             return
         tid = result.get('thread', {}).get('id')
         if not isinstance(tid, str) or not tid:
@@ -256,6 +256,12 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
         return await asyncio.to_thread(resumed_input, self.runtime.relay_db, self.store_path,
                                        job, session, text, page)
 
+    async def _recover(self, job):
+        if (job.get("thread_attempt_id") or "").startswith("joint:"):
+            from .codex_inline import recover
+            return await recover(self, job)
+        return await super()._recover(job)
+
     async def _dispatch_turn(self, job_id, session, text, persona):
         # Both new and resumed threads arrive here after canonical digest checks.
         from dataclasses import replace
@@ -285,6 +291,13 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             await visit(self.runtime.relay_db, sid, mid, persona, private_writer,
                         native=(self.store_path, job["generation_id"]))
         hint = await prepare(self.runtime.relay_db, sid, mid, "codex", persona, writer, scorer=score)
+        from .trace_inline import Inline
+        if isinstance(hint, Inline):
+            from .codex_inline import dispatch
+            if await dispatch(self, job_id, session, text, persona, hint):
+                return
+            # Isolation unavailable. Send only the original text to the parent.
+            hint = ""
         if hint:
             body = text.text if isinstance(text, ImageMessageInput) else text
             augmented = hint + "\n\n【当前用户消息】\n" + body

@@ -143,19 +143,24 @@ def prefix_bindings(conn, store_path, session_id, rows, *, edit_version=False):
     bindings = {}
     voice_metadata = {}
     with closing(store.connect(store_path)) as jobs:
+        columns = {r[1] for r in jobs.execute("PRAGMA table_info(codex_generation_jobs)")}
+        attempt = "thread_attempt_id" if "thread_attempt_id" in columns else "NULL AS thread_attempt_id"
         for row in rows:
             copied = conn.execute(
                 "SELECT turn_id FROM web_codex_fork_turns WHERE message_id=?", (row["id"],),
             ).fetchone()
             job = jobs.execute(
-                "SELECT turn_id,status,input_digest,canonical_message_id,assistant_message_id FROM codex_generation_jobs WHERE api_session=? "
+                "SELECT turn_id,status,input_digest,canonical_message_id,assistant_message_id," + attempt + " FROM codex_generation_jobs WHERE api_session=? "
                 "AND (canonical_message_id=? OR assistant_message_id=?)",
                 (session_id, row["id"], row["id"]),
             ).fetchone()
             if copied:
                 bindings[row["id"]] = copied["turn_id"]
             elif job and job["status"] == "completed" and job["turn_id"]:
-                bindings[row["id"]] = job["turn_id"]
+                # A combined answer ran on a temporary thread. Only its clean
+                # exchange was injected into the parent, without a native ID.
+                bindings[row["id"]] = ("rewrite:joint-" + str(job["canonical_message_id"])
+                    if (job["thread_attempt_id"] or "").startswith("joint:") else job["turn_id"])
             elif edit_version and job and row["kind"] == "user" and row["direction"] == "in" and (
                     job["status"] == "failed" and job["assistant_message_id"] is None
                     and job["canonical_message_id"] == row["id"]):
@@ -262,26 +267,47 @@ async def prepare_voice_history(runtime, plan, voice_metadata):
 
 
 async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, voice_texts, *, attempt_id=None,
-                              rewritten_images=None, selection=None):
+                              rewritten_images=None, selection=None, ephemeral=False):
     """Fork at the last retained native turn, then replay preserved injected items."""
     generation = runtime.foundation.generation
     attempt = attempt_id or target
     boundary, suffix = plan
-    if not boundary and not suffix:
+    if not boundary and not suffix and not ephemeral:
         return {}
     if not pin["thread_id"]:
         raise ForkError("codex_fork_history_unavailable")
+    transient = {"ephemeral": True} if ephemeral else {}
     if boundary is not None:
         thread = await generation.fork_thread(
             thread_id=pin["thread_id"], last_turn_id=boundary,
             api_session=target, attempt_id=attempt, model=pin["model"], model_provider=pin["model_provider"],
-            reasoning_effort=pin["reasoning_effort"], persona=persona)
+            reasoning_effort=pin["reasoning_effort"], persona=persona, **transient)
     else:
         if selection is None:
             selection = await generation.qualify(pin["model"], pin["reasoning_effort"])
-        thread = await generation.start_thread(api_session=target, attempt_id=attempt, persona=persona, selection=selection)
-        if thread.model_provider != pin["model_provider"]:
+        thread = await generation.start_thread(api_session=target, attempt_id=attempt, persona=persona,
+                                               selection=selection, **transient)
+        if thread.model_provider != pin["model_provider"] or thread.thread_id == pin["thread_id"]:
             raise ForkError("fork_provider_mismatch")
+    try:
+        await _append_suffix(runtime, thread, suffix, rewritten, voice_texts, rewritten_images, ephemeral)
+    except BaseException:
+        if ephemeral:
+            from contextlib import suppress
+            with suppress(Exception):
+                await generation.unsubscribe(thread_id=thread.thread_id)
+        raise
+    return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
+
+
+async def _append_suffix(runtime, thread, suffix, rewritten, voice_texts, rewritten_images, ephemeral):
+    generation = runtime.foundation.generation
+    if ephemeral and all(not json.loads(q["meta"]).get("attachments") and q["id"] not in voice_texts
+                         for q, _, _ in suffix):
+        if suffix:
+            await generation.append_text_history(thread.thread_id, (
+                (q["text"], a["text"] if a is not None else None) for q, a, _ in suffix))
+        return
     for i, (question, reply, _) in enumerate(suffix):
         replaced = rewritten is not None and i == len(suffix)-1
         user_text = voice_texts.get(question["id"], question["text"])
@@ -300,7 +326,6 @@ async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, vo
             text = rewritten["text"] if replaced else reply["text"]
             await generation.append_exchange(thread.thread_id, user_text, text, **media)
         del images, media
-    return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
 
 def _text_edit(rows):

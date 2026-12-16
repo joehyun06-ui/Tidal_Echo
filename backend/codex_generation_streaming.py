@@ -109,7 +109,8 @@ class GenerationControls:
                     return {**result, "state": "acknowledged"}
                 raise GenerationControlError("generation_steer_uncertain")
             current = db.execute("""SELECT j.status,j.thread_id,j.turn_id FROM codex_generation_jobs j
-                JOIN codex_sessions s ON s.api_session=j.api_session AND s.thread_id=j.thread_id
+                JOIN codex_sessions s ON s.api_session=j.api_session
+                  AND (s.thread_id=j.thread_id OR j.thread_attempt_id='joint:'||s.thread_id)
                 WHERE j.id=? AND s.status='active'""", (job["id"],)).fetchone()
             if (not current or current["status"] != "in_progress" or not current["turn_id"]
                     or generation_id in self.stops):
@@ -262,8 +263,9 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
                         ).fetchone()
                     if row is not None:
                         snapshot = self.progress.snapshot(dict(row))
-                        await self.progress_callback(snapshot)
-                        sent[key] = snapshot["revision"]
+                        if snapshot:
+                            await self.progress_callback(snapshot)
+                        sent[key] = snapshot["revision"] if snapshot else record["revision"]
                 except Exception:
                     # Progress is ephemeral. A failed publish must not fail the
                     # durable final reply; authenticated GET can repair a gap.

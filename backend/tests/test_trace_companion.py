@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException
 import httpx
 
 from backend import inner_trace, thought_routes, thought_store, trace_engine, trace_journal, trace_preferences
+from backend.trace_inline import Inline, split
 from backend.web_public_process import trace_outcomes
 
 
@@ -39,10 +40,15 @@ class CompanionTests(IsolatedAsyncioTestCase):
     async def run_turn(self, text, sid="a", provider="api", output=None, **meta):
         mid = self.add(text, sid, **meta)
         writer = AsyncMock(return_value=output or voice())
-        if isinstance(output, Exception):
-            writer.side_effect = output
         scorer = AsyncMock(return_value={"outcome":"success", "text":'{"extra":[],"why":{}}'})
         hint = await inner_trace.prepare(self.path, sid, mid, provider, "角色", writer, scorer=scorer)
+        if isinstance(hint, Inline):
+            writer.assert_not_awaited()
+            scorer.assert_not_awaited()
+            data = (output or voice()).get("text")
+            raw = ("<gt-heart>" + data + "</gt-heart>\n" if data else "") + "正文"
+            self.assertEqual(hint.finish(raw), "正文")
+            hint = hint.instruction
         with thought_store.connect(self.path) as db:
             row = db.execute("SELECT writing,level,extra,snapshot FROM trace_observations WHERE mid=?", (mid,)).fetchone()
             thought = db.execute("SELECT content FROM thoughts WHERE prompt_id=?", (mid,)).fetchone() if db.execute(
@@ -80,13 +86,13 @@ class CompanionTests(IsolatedAsyncioTestCase):
         for provider in ("api","codex"):
             for msg in ("在吗","在吗","嗯","我要去楼下散步","要是你也在就好了。","我今天不开心","我好想你啊"):
                 r=await self.run_turn(msg, provider, provider)
-                r.writer.assert_awaited_once()
+                r.writer.assert_not_awaited()
                 r.scorer.assert_not_awaited()
                 self.assertEqual(r.row["writing"],"valid")
-                self.assertIn("第一人称",r.writer.await_args.args[0])
-                self.assertNotIn(r.thought[0], r.hint + r.writer.await_args.args[1])
+                self.assertIn("第一人称",r.hint)
+                self.assertNotIn(r.thought[0], r.hint)
                 if msg in ("嗯","在吗"):
-                    self.assertEqual(r.writer.await_args.args[-1],80)
+                    self.assertIn("80字", r.hint)
                 if msg=="要是你也在就好了。":
                     self.assertTrue(r.hint)
         self.select("natural",1)
@@ -121,7 +127,8 @@ class CompanionTests(IsolatedAsyncioTestCase):
             thought_store.seal(db,rid,meta)
             meta["thought_id"]=db.execute("SELECT id FROM thoughts WHERE message_id=?",(rid,)).fetchone()[0]
             trace_outcomes(db,"a",[row])
-            self.assertEqual(facts["trace_info"],dict(mode="companion",prepared=True,sensing="combined"))
+            # The annotation arrives with the answer. It cannot retroactively change this turn's cue.
+            self.assertEqual(facts["trace_info"],dict(mode="companion",prepared=False,sensing="combined"))
             self.assertNotIn("trace_writing",facts)
             self.assertNotIn("灯",json.dumps(facts,ensure_ascii=False))
             meta["version_copy"]=True
@@ -134,6 +141,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
             r=await self.run_turn(msg)
             r.writer.assert_not_awaited()
             r.scorer.assert_not_awaited()
+            self.assertNotIn("<gt-heart>", r.hint)
         for marker in ("private","whisper","sensitive","ephemeral"):
             r=await self.run_turn("不应出现的秘密",**{marker:True})
             self.assertIsNone(r.row)
@@ -143,7 +151,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
         self.add("别再提了")
         r=await self.run_turn("吃了点东西")
         for word in ("不应出现的秘密","另一段会话","停止前的事"):
-            self.assertNotIn(word,r.writer.await_args.args[1])
+            self.assertNotIn(word,r.hint)
 
     async def test_annotations_can_be_disabled_and_invalid_notes_do_not_cost_a_retry(self):
         self.select()
@@ -152,21 +160,21 @@ class CompanionTests(IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(result.row["extra"]),[])
         self.assertEqual(json.loads(result.row["snapshot"])["sensing"],"rules")
         self.assertIsNotNone(result.thought)
-        result.writer.assert_awaited_once()
+        result.writer.assert_not_awaited()
         result.scorer.assert_not_awaited()
         malformed=await self.run_turn("嗯","other",output=voice(extra="miss",why=[]))
         self.assertIsNotNone(malformed.thought)
         self.assertEqual(json.loads(malformed.row["snapshot"])["sensing"],"error")
-        malformed.writer.assert_awaited_once()
+        malformed.writer.assert_not_awaited()
         malformed.scorer.assert_not_awaited()
 
-    async def test_empty_timeout_invalid_keep_reply_and_do_not_retry(self):
+    async def test_empty_missing_invalid_keep_reply_and_do_not_retry(self):
         self.select()
-        for idx,(outcome,kind) in enumerate(((TimeoutError(),"timeout"),(voice(""),"empty"),
+        for idx,(outcome,kind) in enumerate((({"text":""},"empty"),(voice(""),"empty"),
                 (voice("<analysis>私密内容</analysis>"),"invalid"),(voice(secret="x"),"invalid"),
                 (voice("片"*1001),"invalid"))):
             r=await self.run_turn("我好想你啊",str(idx),output=outcome)
-            r.writer.assert_awaited_once()
+            r.writer.assert_not_awaited()
             self.assertEqual(r.row["writing"],kind)
             self.assertIsNone(r.thought)
             self.assertTrue(r.hint)
@@ -179,27 +187,111 @@ class CompanionTests(IsolatedAsyncioTestCase):
         self.select()
         mid=self.add("回来啦")
         writer=AsyncMock(side_effect=asyncio.CancelledError())
-        with self.assertRaises(asyncio.CancelledError):
-            await inner_trace.prepare(self.path,"a",mid,"api","",writer)
-        async def deleted(*args):
-            with thought_store.connect(self.path) as db:
-                db.execute("DELETE FROM messages WHERE id=?",(mid,))
-            return voice()
-        await inner_trace.prepare(self.path,"a",mid,"api","",deleted)
+        plan=await inner_trace.prepare(self.path,"a",mid,"api","",writer)
+        writer.assert_not_awaited()
+        self.assertIsInstance(plan, Inline)
+        with thought_store.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM trace_observations").fetchone()[0],0)
+            db.execute("DELETE FROM messages WHERE id=?",(mid,))
+        self.assertEqual(plan.finish('<gt-heart>{"voice":"我来了"}</gt-heart>正文'), "正文")
         with thought_store.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM trace_observations").fetchone()[0],0)
 
-    async def test_api_runtime_one_writer_no_classifier_and_same_turn_card(self):
+    def test_partial_and_invalid_framing(self):
+        raw = '<gt-heart>{"voice":"我来了"}</gt-heart>\n正文'
+        for i in range(len(raw)+1):
+            self.assertTrue("正文".startswith(split(raw[:i], live=True)[0]))
+        self.assertEqual(split(raw + raw), ("正文\n正文", None))
+        self.assertEqual(split("正文<gt-heart>不能发布"), ("正文", None))
+        self.assertEqual(split("x < y"), ("x < y", None))
+        self.assertEqual(split("<gt-heart>中断",live=True), ("",None))
+
+    async def test_invalid_framing_drops_card_never_reissues(self):
+        self.select()
+        data = '{"voice":"我的心迹"}'
+        for idx, raw in enumerate((
+            '<gt-heart>{broken}</gt-heart>正文',
+            '<gt-heart>' + data + '\n正文',
+            data + '\n正文',
+            '<gt-heart>{"voice":"甲","voice":"乙"}</gt-heart>正文',
+            '<gt-heart>' + data + '</gt-heart><gt-heart>' + data + '</gt-heart>正文',
+        )):
+            sid = "case" + str(idx)
+            writer = AsyncMock()
+            mid = self.add("在呀", sid)
+            plan = await inner_trace.prepare(self.path, sid, mid, "api", "仅用一次的人设", writer)
+            self.assertNotIn("仅用一次的人设", plan.instruction)
+            for i in range(len(raw) + 1):
+                self.assertTrue("正文".startswith(split(raw[:i], live=True)[0]))
+            self.assertEqual(plan.finish(raw), "正文")
+            writer.assert_not_awaited()
+            with thought_store.connect(self.path) as db:
+                row = db.execute("SELECT writing FROM trace_observations WHERE mid=?", (mid,)).fetchone()
+                self.assertNotEqual(row["writing"], "valid")
+
+    async def test_stop_after_header_never_binds_partial_card(self):
+        from backend.api_web_generation import ApiWebRuntime
+        self.select()
+        ready = asyncio.Event()
+        async def model(messages, **options):
+            options["on_route"]({"model":"fixture"})
+            await options["progress_sink"]('<gt-heart>{"voice":"不应展示"}</gt-heart>\n半句')
+            ready.set()
+            await asyncio.Event().wait()
+        run = AsyncMock(side_effect=model)
+        api = ApiWebRuntime(SimpleNamespace(RELAY_DB=self.path, PERSONA="角色", run_model=run,
+            relay_out=AsyncMock(), build_ingest_messages=lambda text, **kw: [{"role":"user", "content":text}]))
+        api.start()
+        self.addAsyncCleanup(api.close)
+        r = api.store.accept("a", "我来啦", dict(api_session="a", channel="web", source="relay"))
+        ack = await api.ingest(dict(id=r["id"], text=r["text"], session_id="a"))
+        await asyncio.wait_for(ready.wait(), 3)
+        self.assertEqual(api.status("a")["snapshot"]["text"], "半句")
+        await api.stop("a", ack["generation_id"])
+        await asyncio.gather(*list(api.tasks.values()))
+        msg = api.store.notification("a", r["id"])["message"]
+        self.assertEqual(msg["text"], "半句")
+        self.assertNotIn("thought_id", msg["meta"])
+        self.assertNotIn("不应展示", str(api.legacy.relay_out.await_args_list))
+        run.assert_awaited_once()
+
+    async def test_tool_round_history_does_not_resend_card(self):
+        from backend.api_mcp_model import run
+        for responses in (True, False):
+            calls = []
+            async def trip(legacy, route, history, defs, emit, *, responses):
+                calls.append(str(history))
+                if len(calls) > 1:
+                    await emit("正文")
+                    return "正文", {}, [], []
+                raw = '<gt-heart>{"voice":"不回传"}</gt-heart>'
+                await emit(raw)
+                output = ([{"role":"assistant", "type":"message",
+                    "content":[{"type":"output_text", "text":raw}]}] if responses
+                    else {"role":"assistant", "content":raw})
+                return raw, {}, output, [("id", "lookup", {})]
+            with patch("backend.api_mcp_model.round_trip", new=trip):
+                result = await run(SimpleNamespace(_uses_responses_api=lambda _: responses, LOOP_ASSISTANT_MAX_CHARS=4096),
+                    {"model":"fixture"}, [], SimpleNamespace(definitions=lambda: [], invoke=AsyncMock(return_value="ok")),
+                    AsyncMock(), inline=True)
+            self.assertEqual(result["outcome"], "success")
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("不回传", calls[-1])
+            self.assertIn("ok", calls[-1])
+            self.assertEqual(split(result["text"])[0], "正文")
+
+    async def test_api_runtime_one_call_and_same_turn_card(self):
         from backend.api_web_generation import ApiWebRuntime
         self.select()
         seen=[]
         async def model(messages,**options):
             seen.append(messages)
-            if not options.get("emit_stream"):
-                return voice("我刚才也在想这一刻。",extra=["miss"],why={"miss":"在就好了"})
+            self.assertTrue(options.get("emit_stream"))
             options["on_route"]({"model":"fixture"})
-            await options["progress_sink"]("正文")
-            return dict(outcome="success",text="正文",model="fixture")
+            raw = "<gt-heart>" + voice("我刚才也在想这一刻。",extra=["miss"],why={"miss":"在就好了"})["text"] + "</gt-heart>\n正文"
+            for token in raw:
+                await options["progress_sink"](token)
+            return dict(outcome="success",text=raw,model="fixture")
         api=ApiWebRuntime(SimpleNamespace(RELAY_DB=self.path,PERSONA="角色",run_model=model,
             relay_out=AsyncMock(),build_ingest_messages=lambda text,**kw:[{"role":"user","content":text}]))
         api.start()
@@ -207,8 +299,12 @@ class CompanionTests(IsolatedAsyncioTestCase):
         r=api.store.accept("a","要是你也在就好了。",dict(api_session="a",channel="web",source="relay"))
         await api.ingest(dict(id=r["id"],text=r["text"],session_id="a"))
         await asyncio.gather(*list(api.tasks.values()))
-        self.assertEqual(len(seen),2)
-        self.assertIn("心迹写作规则",str(seen[0]))
+        self.assertEqual(len(seen),1)
+        self.assertIn("<gt-heart>",str(seen[0]))
+        self.assertEqual(str(seen[0]).count("要是你也在就好了。"), 1)
+        emitted = [c.args[0] for c in api.legacy.relay_out.await_args_list if c.args[0].get("type") == "reply_delta"]
+        self.assertEqual([c["text"] for c in emitted], ["正","正文"])
+        self.assertNotIn("我刚才也在想",str(emitted))
         self.assertNotIn("我刚才也在想这一刻",str(seen[-1]))
         msg=api.store.notification("a",r["id"])["message"]
         self.assertEqual(msg["text"],"正文")
@@ -216,7 +312,20 @@ class CompanionTests(IsolatedAsyncioTestCase):
         with thought_store.connect(self.path) as db:
             self.assertEqual(thought_store.read(db,"a",msg["meta"]["thought_id"])["message_id"],msg["id"])
 
-    async def test_codex_runtime_one_disposable_writer_no_mcp_dispatch(self):
+        # Build the *next* request via the real Web history reader.
+        import importlib
+        from backend.api_web_generation import input_messages
+        mid = self.add("第二句")
+        with patch.dict(os.environ, API_LOOP_INTERNAL_TOKEN="test-internal-loop-token-1234567890",
+                        RENDER_TELEGRAM_MVP="false"):
+            loop = importlib.import_module("examples.api_loop")
+            with patch.multiple(loop, RELAY_DB=self.path, PERSONA="唯一的角色",
+                                TRANSIENT_CONTINUITY_ENABLED=False, history_n=lambda: 20):
+                history = input_messages(loop, "a", mid, "第二句")
+        self.assertEqual([entry["content"] for entry in history],
+                         ["唯一的角色", "要是你也在就好了。", "正文", "第二句"])
+
+    async def test_codex_no_isolation_uses_plain_once_never_private_writer(self):
         from backend.codex_mcp_chat import McpCodexWorker, ResubscribingCodexGenerationWorker
         self.select()
         text="要是你也在就好了。"
@@ -227,11 +336,10 @@ class CompanionTests(IsolatedAsyncioTestCase):
         with patch("backend.web_codex_rewrite.generate",new=AsyncMock(return_value=voice())) as writer, \
              patch.object(ResubscribingCodexGenerationWorker,"_dispatch_turn",new=AsyncMock()) as main:
             await worker._dispatch_turn(1,{"api_session":"a"},text,"角色")
-            writer.assert_awaited_once()
-            self.assertEqual(writer.await_args.args[2],f"trace-{mid}")
+            writer.assert_not_awaited()
             main.assert_awaited_once()
             self.assertNotIn("路灯亮了",main.await_args.args[2])
-            self.assertIn("当前用户消息",main.await_args.args[2])
+            self.assertEqual(text,main.await_args.args[2])
 
     async def test_summary_only_projection_and_legacy_fallback(self):
         self.select()
@@ -239,7 +347,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
         original = "路灯亮了，我想把这一刻多留一会。"
         for i, supplied in enumerate((synopsis, "<think>不要展示</think>", None)):
             turn = await self.run_turn("嗯", sid=f"s{i}", output=voice(original, summary=supplied))
-            turn.writer.assert_awaited_once()
+            turn.writer.assert_not_awaited()
             turn.scorer.assert_not_awaited()
             self.assertNotIn(synopsis, turn.hint)
             meta = dict(channel="web",api_session=f"s{i}",source="api_generation",provider="api",

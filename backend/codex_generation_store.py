@@ -605,7 +605,7 @@ def abandon_thread_attempt_and_requeue(path: str | os.PathLike[str], *, job_id: 
     return dict(row)
 
 
-def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int) -> dict:
+def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int, companion=None) -> dict:
     stamp = now_iso()
     with closing(connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -619,14 +619,22 @@ def begin_turn_dispatch(path: str | os.PathLike[str], *, job_id: int) -> dict:
         if session is None or session["status"] != "active" or not session["thread_id"]:
             conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_thread_missing")
+        attempt, thread, cwd = session["thread_attempt_id"], session["thread_id"], session["cwd"]
+        if companion is not None:
+            parent, child, directory = companion
+            _safe_id(child, "codex_generation_thread_invalid")
+            if (parent != thread or parent == child or job["thread_id"] not in (None, parent)
+                    or conn.execute("SELECT 1 FROM codex_sessions WHERE thread_id=?", (child,)).fetchone()
+                    or conn.execute("SELECT 1 FROM codex_generation_jobs WHERE thread_id=?", (child,)).fetchone()):
+                raise CodexGenerationStoreError("codex_generation_thread_conflict")
+            # The job keeps the exact execution ID for events, never repin
+            # the durable conversation to a disposable thread.
+            attempt = _safe_id("joint:" + parent, "codex_generation_attempt_invalid")
+            thread, cwd = child, str(_validate_path(directory))
         conn.execute(
             """UPDATE codex_generation_jobs
                SET status='turn_dispatching',thread_attempt_id=?,thread_id=?,cwd=?,updated_at=?
-               WHERE id=?""",
-            (
-                session["thread_attempt_id"], session["thread_id"], session["cwd"],
-                stamp, job_id,
-            ),
+               WHERE id=?""", (attempt, thread, cwd, stamp, job_id),
         )
         row = conn.execute("SELECT * FROM codex_generation_jobs WHERE id=?", (job_id,)).fetchone()
         conn.execute("COMMIT")

@@ -183,16 +183,24 @@ class CodexCollector:
             jobs = conn.execute('SELECT id,api_session FROM codex_generation_jobs WHERE thread_id=? AND turn_id=? LIMIT 2',
                                 (state['thread'],state['turn'])).fetchall()
             if len(owners)>1 or len(jobs)>1: raise BindingConflict()
-            if not owners or not jobs: return None  # Native ACK may still be in flight.
-            if owners[0]['api_session'] != jobs[0]['api_session']: raise BindingConflict()
-            created=',j.created_at AS native_created_at' if 'created_at' in {r[1] for r in conn.execute('PRAGMA table_info(codex_generation_jobs)')} else ',NULL AS native_created_at'
-            row = conn.execute('''SELECT j.id,j.api_session,j.canonical_message_id,j.turn_id,j.thread_id,j.status,s.model'''+created+'''
+            if not jobs: return None  # Native ACK may still be in flight.
+            if owners and owners[0]['api_session'] != jobs[0]['api_session']: raise BindingConflict()
+            columns = {r[1] for r in conn.execute('PRAGMA table_info(codex_generation_jobs)')}
+            created=',j.created_at AS native_created_at' if 'created_at' in columns else ',NULL AS native_created_at'
+            attempt = ',j.thread_attempt_id' if 'thread_attempt_id' in columns else ''
+            row = conn.execute('''SELECT j.id,j.api_session,j.canonical_message_id,j.turn_id,j.thread_id,j.status,
+                s.model,s.thread_id AS parent'''+created+attempt+'''
                 FROM codex_generation_jobs j JOIN codex_sessions s ON s.api_session=j.api_session
-                WHERE j.thread_id=? AND j.turn_id=? AND s.thread_id=j.thread_id ORDER BY j.id DESC LIMIT 1''',
+                WHERE j.thread_id=? AND j.turn_id=? ORDER BY j.id DESC LIMIT 1''',
                 (state['thread'],state['turn'])).fetchone()
             if row is None: return None
             job = dict(row)
-            latest = conn.execute('SELECT max(id) FROM codex_generation_jobs WHERE thread_id=?',(state['thread'],)).fetchone()[0]
+            if not owners:
+                if not job['parent'] or job.get('thread_attempt_id') != 'joint:' + job['parent']:
+                    return None
+                if conn.execute('SELECT count(*) FROM codex_sessions WHERE thread_id=?',(job['parent'],)).fetchone()[0] != 1:
+                    raise BindingConflict()
+            latest = conn.execute('SELECT max(id) FROM codex_generation_jobs WHERE api_session=?',(job['api_session'],)).fetchone()[0]
             prior = conn.execute('SELECT turn_id FROM codex_generation_jobs WHERE thread_id=? AND id<? ORDER BY id DESC LIMIT 1',(state['thread'],job['id'])).fetchone()
             job['previous_turn'] = prior[0] if prior else None
         with closing(source_connection(self.relay_db)) as conn:

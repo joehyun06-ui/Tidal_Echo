@@ -196,7 +196,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
     return text, usage, output, requested
 
 
-async def run(legacy, route, messages, context, sink, *, before_call=None):
+async def run(legacy, route, messages, context, sink, *, before_call=None, inline=False):
     from .web_context_budget import usage_fields
     responses = legacy._uses_responses_api(route)
     history, all_text, usage, seen, reports, requests = list(messages), '', {}, set(), 0, 0
@@ -225,6 +225,17 @@ async def run(legacy, route, messages, context, sink, *, before_call=None):
                 raise McpError('tool_limit')
             if before_call:
                 before_call()
+            if inline:
+                # Keep the original tool calls. Never feed a premature card back
+                # as assistant prose when the model asks to use a tool.
+                from .trace_inline import split
+                if responses:
+                    for item in output:
+                        if item.get("type") == "message" and item.get("role") == "assistant":
+                            body = split("".join(p.get("text", "") for p in item["content"]))[0]
+                            item["content"] = [{"type": "output_text", "text": body}]
+                elif output.get("content"):
+                    output["content"] = split(output["content"])[0] or None
             history.extend(output if responses else [output])
             for cid, name, arguments in calls:
                 seen.add(cid)
@@ -249,7 +260,7 @@ async def run(legacy, route, messages, context, sink, *, before_call=None):
                 'usage': usage, 'usage_complete': False, 'tried': [], 'error': 'api_mcp_incomplete'}
 
 
-async def generate(legacy, sid, mid, messages, sink, on_route, *, on_plain_route=None, selected_route=None):
+async def generate(legacy, sid, mid, messages, sink, on_route, *, on_plain_route=None, selected_route=None, inline=False):
     try:
         context = await asyncio.to_thread(prepare, legacy.RELAY_DB, sid, mid)
     except asyncio.CancelledError:
@@ -266,12 +277,12 @@ async def generate(legacy, sid, mid, messages, sink, on_route, *, on_plain_route
     if context.catalog:
         route = routes[0]
         on_route(route)
-        return await run(legacy, route, messages, context, sink)
+        return await run(legacy, route, messages, context, sink, inline=inline)
     # Internal-only Web turns keep route fallback and steering available until
     # the first structured action. A stopped/corrected job cannot write later.
     for route in routes:
         (on_plain_route or on_route)(route)
-        result = await run(legacy, route, messages, context, sink, before_call=lambda: on_route(route))
+        result = await run(legacy, route, messages, context, sink, inline=inline, before_call=lambda: on_route(route))
         if result['outcome'] == 'route_unsupported':
             continue
         if result['outcome'] == 'tools_unsupported':
