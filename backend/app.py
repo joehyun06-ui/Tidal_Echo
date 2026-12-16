@@ -752,6 +752,8 @@ def _summary_meta(meta: dict) -> dict:
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
     text, meta = msg["text"], msg["meta"]
+    if isinstance(meta, dict) and "pending_eligible" in meta:
+        meta = {k:v for k,v in meta.items() if k != "pending_eligible"}
     # Relationship snapshots belong to the generation receipt. Never copy them
     # into chat history or SSE. The owner reads current names via /app/relationship.
     frozen = meta.get("web_context_v1") if isinstance(meta, dict) else None
@@ -2709,6 +2711,9 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "pending_windows" in body:
+        from backend.pending_thoughts import narrow
+        receipt_meta["pending_eligible"] = await asyncio.to_thread(narrow, DB_PATH, api_session, body["pending_windows"])
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="empty text")
     msg = await dispatch_human_message(

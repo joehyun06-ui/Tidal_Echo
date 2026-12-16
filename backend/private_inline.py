@@ -1,4 +1,4 @@
-"""Optional shared note followed by an optional private diary, in one answer.
+"""Optional pending thought, shared note and private diary, in one answer.
 
 Split before processing public heart cards. Once a private boundary is seen,
 nothing after it can become public, even after a bad close or a second tag.
@@ -8,21 +8,22 @@ from dataclasses import dataclass
 import json
 import re
 
-from . import trace_inline, web_private_room as room, web_nest_gifts as gifts
+from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
+LATER, END_LATER = "<gt-later>", "</gt-later>"
 NOTE, END_NOTE = "<gt-note>", "</gt-note>"
 OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_note|gt_private|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_later|gt_note|gt_private|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-private>", "gtprivate>", "gt-note>", "gtnote>"))
-FIELDS = ("gt_note", "gt_private", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_later", "gt_note", "gt_private", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None):
+def project(raw, *, live=False, notes=None, thoughts=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -32,22 +33,27 @@ def project(raw, *, live=False, notes=None):
         tail = raw[tag.start():].rstrip()
         if live or not body or raw[tag.start()-1] != "\n":
             return body, None
-        if tail.startswith(NOTE):
-            shared, end, rest = tail[len(NOTE):].partition(END_NOTE)
-            if (not end or len(shared) > 6000 or TAG.search(shared)
-                    or (rest and not rest.startswith("\n" + OPEN))):
+        # Only release complete, ordered frames after checking the entire suffix.
+        outputs = []
+        for start, close, size, dest in ((LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+            if not tail.startswith(start):
+                continue
+            value, end, rest = tail[len(start):].partition(close)
+            if not end or len(value) > size or TAG.search(value) or (rest and not rest.startswith("\n")):
                 return body, None
             tail = rest[1:]
-            if tail and (not tail.endswith(CLOSE) or TAG.search(tail[len(OPEN):-len(CLOSE)])):
+            if dest is not None:
+                outputs.append((dest, value))
+        candidate = None
+        if tail:
+            if not tail.startswith(OPEN) or not tail.endswith(CLOSE) or len(tail)>12000+len(OPEN)+len(CLOSE):
                 return body, None
-            if notes is not None:
-                notes.append(shared)
-        if (tail.startswith(OPEN)
-                and tail.endswith(CLOSE) and len(tail) <= 12000 + len(OPEN) + len(CLOSE)):
             candidate = tail[len(OPEN):-len(CLOSE)]
-            if not TAG.search(candidate):
-                return body, candidate
-        return body, None
+            if TAG.search(candidate):
+                return body, None
+        for dest,value in outputs:
+            dest.append(value)
+        return body,candidate
     if live:
         # Hold delimiters across arbitrary token boundaries. Do not expose
         # an unfinished object while its initial key could still be private.
@@ -74,9 +80,8 @@ def private_arguments(args, nonce):
             or bool(BARE.search(payload.replace('\\"', '"'))))
 
 
-def separate_note(data, diary, nonce):
+def separate(data, diary, nonce):
     """Reject a copied private paragraph. Never read an earlier diary entry."""
-    shared = gifts.fields(data)
     if diary is not None:
         cmd = json.loads(diary, object_pairs_hook=room.distinct)
         if cmd.get("gt_private") != nonce or set(cmd) - {"gt_private", "write", "decisions"}:
@@ -85,20 +90,26 @@ def separate_note(data, diary, nonce):
         if not isinstance(paragraphs, list):
             return None
         parts = ["".join(p.split()).casefold() for p in paragraphs]
-        for key in ("text", "title", "url"):
-            value = "".join(shared[key].split()).casefold()
+        for key in ("text", "title", "url", "trigger", "quote"):
+            value = "".join(data.get(key, "").split()).casefold()
             if value and any(p and (p in value or value in p) for p in parts):
                 return None
-    return shared
+    return data
+
+
+def separate_note(data, diary, nonce):
+    return separate(gifts.fields(data), diary, nonce)
 
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer
+    plan: room.Plan | gifts.Offer | later.Offer
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
     shared: dict | None = None
+    pending: later.Offer | None = None
+    action: dict | None = None
 
     @property
     def sid(self):
@@ -112,16 +123,20 @@ class Joint:
     def instruction(self):
         hint = getattr(self.heart, "instruction", self.heart)
         parts = [hint]
+        if self.pending:
+            parts.append(self.pending.instruction)
         if self.offer:
             parts.append(self.offer.instruction)
-        if not isinstance(self.plan, gifts.Offer):
+        if isinstance(self.plan, room.Plan):
             parts.append(self.plan.instruction)
+        if self.pending and (self.offer or isinstance(self.plan, room.Plan)):
+            parts.append("可选标记只出现在最终正文后的独立行，按 gt-later、gt-note、gt-private 排列。不可互相复制。")
         return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
-        notes = []
-        self.shared = None
-        safe, self.candidate = project(raw, notes=notes)
+        notes, thoughts = [], []
+        self.shared = self.action = None
+        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts)
         if notes and self.offer:
             try:
                 data = json.loads(notes[0], object_pairs_hook=room.distinct)
@@ -129,6 +144,16 @@ class Joint:
                     self.shared = separate_note(data, self.candidate, self.offer.nonce)
             except Exception:
                 pass
+        if thoughts and self.pending:
+            try:
+                command = json.loads(thoughts[0], object_pairs_hook=room.distinct)
+                data = later.fields(command, self.pending)
+                if separate(data, self.candidate, self.pending.nonce):
+                    self.action = command
+                if self.shared and data.get("text") and later.norm(data["text"]) in later.norm(self.shared["text"]):
+                    self.shared = self.action = None
+            except Exception:
+                self.action = None
         if hasattr(self.heart, "finish"):
             return self.heart.finish(safe)
         return trace_inline.split(safe)[0]
@@ -136,18 +161,23 @@ class Joint:
     def commit(self, reply, db=None):
         candidate, self.candidate = self.candidate, None
         shared, self.shared = self.shared, None
-        if not isinstance(self.plan, gifts.Offer):
+        action, self.action = self.action, None
+        if isinstance(self.plan, room.Plan):
             room.commit(self.plan, reply, candidate, db)
         if self.offer and shared:
             gifts.commit(self.offer, shared, reply, db)
+        if self.pending and action:
+            later.commit(self.pending, action, reply, db)
 
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = None
+    plan = offer = pending = None
     if provider == "api" or native:
         plan = await room.prepare(path, sid, mid, native)
         offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
-    joint = plan or offer
+        existing = plan or offer
+        pending = await asyncio.to_thread(later.offer, path, sid, mid, native, existing.nonce if existing else None)
+    joint = plan or offer or pending
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
-    return Joint(joint, hint, offer=offer) if joint else hint
+    return Joint(joint, hint, offer=offer, pending=pending) if joint else hint

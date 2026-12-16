@@ -247,6 +247,9 @@ def save(path, b):
 
 
 def install_relay(relay):
+    from . import pending_thoughts
+    pending_thoughts.install_relay(relay)
+
     @relay.app.api_route("/app/nest", methods=["GET", "POST"])
     async def nest(request: Request):
         relay.check_auth(request)
