@@ -5,8 +5,9 @@ The Supabase wake bridge remains responsible for phone-activity input, durable
 wake-run bookkeeping, policy values, and the historical ntfy side channel.
 GuiTing's real chat moved to the Render relay SQLite, so this launcher replaces
 the stale Supabase recent-chat/idle fields with a read-only snapshot of a stable
-ordinary/API relay session before each agent run. Accepted wake messages are then
-written into that same ordinary session through an authenticated localhost
+relay session before each agent run. An explicitly selected Codex window uses
+the native loop and a separate delivery receipt, never the API path.
+Accepted wake messages are written into the selected session through a localhost
 endpoint, which fans them out to GuiTing and deduplicates by wake run id.
 
 ntfy failure stays non-fatal: the canonical relay is the user-visible source of
@@ -30,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import autonomous_wake_session_guard
+from backend import autonomous_wake_session_guard, codex_wake
 
 import autonomous_wake_worker as worker
 
@@ -38,6 +39,8 @@ import autonomous_wake_worker as worker
 _original_bridge = worker._bridge
 _run_min_idle_seconds: dict[str, int] = {}
 _run_api_session: dict[str, str] = {}
+_run_target = {}
+_native = {}
 
 
 def _relay_database_path() -> Path:
@@ -187,8 +190,11 @@ async def _deliver_canonical_relay(
     message: str,
     model: str,
     api_session: str,
+    native: bool = False,
 ) -> dict[str, Any]:
     url, token = _relay_endpoint()
+    if native:
+        url = url.removesuffix("/out") + "/codex/out"
     payload = {
         "run_id": run_id,
         "message": message,
@@ -255,6 +261,8 @@ async def _mark_bridge_failed(client, config, run_id: str, category: str) -> Non
 def _clear_run(run_id: str) -> None:
     _run_min_idle_seconds.pop(run_id, None)
     _run_api_session.pop(run_id, None)
+    _run_target.pop(run_id, None)
+    _native.pop(run_id, None)
 
 
 async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
@@ -262,8 +270,33 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
     run_id = str(body.get("run_id") or "")
 
     if op == "prepare":
+        path = _relay_database_path()
+        pref = codex_wake.target(path)
+        if pref["mode"] == "paused":
+            return {"status": "silent"}
         result = await _original_bridge(client, config, body)
         if result.get("status") != "ready" or result.get("duplicate") is True:
+            return result
+        result.pop("_nest_save", None)
+        result.pop("_codex_decide", None)
+        if pref["mode"] == "codex":
+            try:
+                floor = int(result.get("min_contact_idle_seconds") or 0)
+                t = await asyncio.to_thread(codex_wake.ticket, path, pref, floor, run_id)
+            except Exception:
+                await _mark_bridge_failed(client,config,run_id,"no_canonical_user_context")
+                return {"status":"silent"}
+            # Only policy and phone activity go to the native owner. It reads
+            # the selected window itself and independently verifies the ticket.
+            from backend import web_nest_gifts
+            if not worker._contact_required(result):
+                offer = await asyncio.to_thread(web_nest_gifts.offer, path, pref["sid"],
+                                                run_id=run_id, last_event=t["last"])
+                if offer:
+                    result["_nest_save"] = lambda item: codex_wake.save_note(path,t,offer,item)
+            result["_codex_decide"] = lambda state: codex_wake.request_decision(client,t,state,result,worker)
+            _native[run_id] = t
+            _run_target[run_id] = pref
             return result
         context = _canonical_context()
         if not context["has_user_context"]:
@@ -286,8 +319,8 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             min_idle = 0
         _run_min_idle_seconds[run_id] = max(0, min(min_idle, 86400))
         _run_api_session[run_id] = str(context["api_session"] or "")
+        _run_target[run_id] = pref
         # Only this local launcher can grant note creation. A remote JSON value cannot.
-        result.pop("_nest_save", None)
         floor = _run_min_idle_seconds[run_id]
         if (context.get("shareable") and context.get("api_session") and context["idle_seconds"] >= floor
                 and not worker._contact_required(result)):
@@ -301,7 +334,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             if ticket:
                 def save_note(item):
                     latest = _canonical_context()
-                    if (latest["shareable"] and latest["api_session"] == ticket.sid
+                    if (codex_wake.target(path) == pref and latest["shareable"] and latest["api_session"] == ticket.sid
                             and latest["last_event"] == context["last_event"] and latest["idle_seconds"] >= floor):
                         return web_nest_gifts.commit(ticket, item)
                     return False
@@ -318,19 +351,30 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         return await _original_bridge(client, config, body)
 
     try:
-        context = _canonical_context()
-        min_idle = _run_min_idle_seconds.get(run_id, 0)
-        prepared_session = _run_api_session.get(run_id, "")
-        current_session = str(context["api_session"] or "")
-        if current_session != prepared_session:
+        path = _relay_database_path()
+        pref = _run_target.get(run_id)
+        if not pref or codex_wake.target(path) != pref:
             await _mark_bridge_failed(client, config, run_id, "active_session_changed")
             raise RuntimeError("active_session_changed")
-        if (
-            not context["has_user_context"]
-            or int(context["idle_seconds"]) < min_idle
-        ):
-            await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
-            raise RuntimeError("recent_user_activity")
+        native = pref["mode"] == "codex"
+        if native:
+            prepared_session = pref["sid"]
+            try:
+                await asyncio.to_thread(codex_wake.ready_to_send, path, _native[run_id],
+                                        body["model"], body["message"])
+            except Exception:
+                await _mark_bridge_failed(client, config, run_id, "active_session_changed")
+                raise RuntimeError("active_session_changed") from None
+        else:
+            context = _canonical_context()
+            min_idle = _run_min_idle_seconds[run_id]
+            prepared_session = _run_api_session[run_id]
+            if str(context["api_session"] or "") != prepared_session:
+                await _mark_bridge_failed(client, config, run_id, "active_session_changed")
+                raise RuntimeError("active_session_changed")
+            if not context["has_user_context"] or int(context["idle_seconds"]) < min_idle:
+                await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
+                raise RuntimeError("recent_user_activity")
 
         notification_failed = False
         try:
@@ -346,6 +390,8 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
                 "notification_failed": True,
             }
 
+        if native and (result.get("duplicate") or result.get("ok") is False):
+            raise RuntimeError("delivery_not_accepted")
         if result.get("status") != "delivered":
             return result
 
@@ -355,6 +401,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             message=str(body.get("message") or ""),
             model=str(body.get("model") or ""),
             api_session=prepared_session,
+            native=native,
         )
         if notification_failed:
             result["notification_failed"] = True

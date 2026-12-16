@@ -8,7 +8,7 @@ from .web_codex_fork import _pin
 from .web_session_fork import ForkError
 
 
-async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None):
+async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None, wake=False):
     foundation = runtime.foundation
     if not runtime.generation_enabled:
         raise ForkError("rewrite_unavailable", 503)
@@ -38,7 +38,11 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
             notifications=frozenset({"item/completed", "turn/completed"}), handler=receive)
         protocol = CodexGenerationProtocol(foundation.generation.config, CodexGenerationHardeningTransport(scope))
         try:
-            selection = await protocol.qualify(pin["model"], pin["reasoning_effort"])
+            if wake:
+                from .codex_generation_protocol import ModelSelection
+                selection = ModelSelection(pin["model"], pin["reasoning_effort"], pin["model_provider"])
+            else:
+                selection = await protocol.qualify(pin["model"], pin["reasoning_effort"])
             thread = await protocol.start_thread(api_session=sid, attempt_id=request_id, persona=instruction,
                                                  selection=selection, ephemeral=True)
             if thread.model_provider != pin["model_provider"]:
@@ -64,4 +68,8 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
             except TimeoutError:
                 pass
             finally:
+                if wake and thread and getattr(runtime, "progress", None):
+                    for key in tuple(runtime.progress.turns):
+                        if key[0] == thread.thread_id:
+                            runtime.progress.turns.pop(key, None)
                 await scope.close()

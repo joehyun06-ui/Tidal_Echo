@@ -171,6 +171,7 @@ class GenerationControls:
 class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
     def __init__(self, *, progress_callback, upload_dir=None, usage_collector=None, compaction_collector=None, **kwargs):
         super().__init__(**kwargs)
+        self.wake_slot = asyncio.Lock()
         self.upload_dir = Path(upload_dir) if upload_dir is not None else None
         self.controller.upload_dir = self.upload_dir
         self.progress = ReplyProgress()
@@ -237,9 +238,11 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
         # One owner of the native generation slot: no parallel worker can race
         # a compaction with turn/start or a control operation.
         while True:
-            worked = await self.compactions.run_once()
-            if not worked:
-                worked = await self.worker.run_once()
+            # Don't claim a durable foreground job in the middle of an ephemeral wake.
+            async with self.wake_slot:
+                worked = await self.compactions.run_once()
+                if not worked:
+                    worked = await self.worker.run_once()
             if not worked:
                 await asyncio.sleep(self.config.poll_interval_seconds)
 

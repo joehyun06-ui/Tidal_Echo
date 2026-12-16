@@ -134,6 +134,8 @@ def _prefix(conn, store_path, session_id, body, *, edit_version=False):
     else:
         kept = rows
     bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows, edit_version=edit_version)
+    if mode == "regenerate" and bindings.get(selected["id"], "").startswith("wake:"):
+        raise ForkError("fork_prompt_missing")
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
     draft = _branch_draft(selected, body) if mode == "branch" else {}
     return kept, bindings, voice_metadata, draft, prompt if mode != "branch" or draft.get("draft_attachments") else None
@@ -169,6 +171,9 @@ def prefix_bindings(conn, store_path, session_id, rows, *, edit_version=False):
             elif edit_version and job and job["status"] == "completed" and job["assistant_message_id"]:
                 bindings[row["id"]] = "rewrite:stored-" + str(job["canonical_message_id"])
             meta = json.loads(row["meta"])
+            if (not copied and not job and row["direction"] == "out" and meta.get("autonomous") is True
+                    and meta.get("source") == "autonomous_wake" and meta.get("wake_provider") == "codex"):
+                bindings[row["id"]] = "wake:" + str(row["id"])
             if voice.is_voice(row, meta):
                 if job and job["status"] == "completed" and job["canonical_message_id"] == row["id"]:
                     voice_metadata[row["id"]] = voice.copy_metadata(meta, job["input_digest"])
@@ -186,6 +191,10 @@ def history_units(rows, bindings):
     while offset < len(rows):
         question = rows[offset]
         bound = bindings.get(question["id"], "")
+        if question["direction"] == "out" and bound.startswith("wake:"):
+            # A standalone wake is a visible message, not a question/answer pair.
+            offset += 1
+            continue
         if question["direction"] != "in" or not bound:
             raise ForkError("codex_fork_history_unavailable")
         if bound.startswith("prompt:"):
@@ -518,6 +527,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             meta = {"api_session": target, "source": "web_fork", "provider": "codex",
                                     "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
                             text, binding = row["text"], bindings[row["id"]]
+                            if binding.startswith("wake:"):
+                                meta.update(autonomous=True,wake_provider="codex")
                             source_meta = json.loads(row["meta"])
                             if voice.is_voice(row, source_meta):
                                 meta.update(voice_metadata.get(row["id"]) or voice.copy_metadata(source_meta, None))

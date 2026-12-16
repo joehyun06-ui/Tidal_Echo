@@ -19,6 +19,8 @@ from backend.usage_ledger_entrypoint import install_relay as install_ledger_rela
 
 codex_canary_relay_integration.install(bridge.relay_app)
 install_generation_routes(bridge.relay_app)
+from backend import codex_wake
+codex_wake.install_relay(bridge.relay_app)
 api_web_generation_relay.install(bridge.relay_app)
 from backend.web_session_context_routes import install_relay as install_context
 install_context(bridge.relay_app)

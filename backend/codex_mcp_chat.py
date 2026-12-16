@@ -275,6 +275,12 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
 
         job = self.chat_mcp.active
         sid, mid = job["api_session"], job["canonical_message_id"]
+        from .codex_wake import preceding
+        lead = await asyncio.to_thread(preceding, self.runtime.relay_db, sid, mid)
+        if lead:
+            body = text.text if isinstance(text, ImageMessageInput) else text
+            if len(lead) + len(body) <= 1_048_576:
+                text = replace(text, text=lead+body) if isinstance(text, ImageMessageInput) else lead+body
 
         async def writer(instruction, material, limit):
             return await generate(self.runtime, sid, "trace-" + str(mid), instruction,

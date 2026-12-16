@@ -102,6 +102,8 @@ app = FastAPI(
     openapi_url=None,
 )
 install_generation_routes(app, legacy, INTEGRATION, RUNTIME, api_runtime=API_GENERATIONS)
+from backend import codex_wake
+codex_wake.install_loop(app, legacy, INTEGRATION, RUNTIME)
 from backend.web_session_context_routes import install_loop as install_context
 install_context(app, legacy, INTEGRATION)
 from backend.web_context_budget_routes import install_loop as install_budget

@@ -267,12 +267,14 @@ def _build_model_messages(
     context: dict[str, Any],
     config: WakeWorkerConfig,
     state: sinus_wake.WakeState,
+    *, persona: str | None = None,
 ) -> list[dict[str, str]]:
     # Imported lazily: the worker receives the same provider environment as
     # api_loop but does not expose another HTTP server.
-    from examples import api_loop
-
-    messages: list[dict[str, str]] = [{"role": "system", "content": api_loop.PERSONA}]
+    if persona is None:
+        from examples import api_loop
+        persona = api_loop.PERSONA
+    messages: list[dict[str, str]] = [{"role": "system", "content": persona}]
 
     recent = context.get("recent_messages")
     if isinstance(recent, list):
@@ -463,6 +465,8 @@ async def _decide(
     config: WakeWorkerConfig,
     state: sinus_wake.WakeState,
 ) -> tuple[WakeDecision, str]:
+    if callable(context.get("_codex_decide")):
+        return await context["_codex_decide"](state)
     require_message = _contact_required(context)
     messages = _build_model_messages(context, config, state)
     raw, model = await _invoke_model(messages, config)
