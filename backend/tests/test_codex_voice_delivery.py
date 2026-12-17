@@ -116,7 +116,7 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("本轮语音", guide(requests[-1]))
             self.assertIn("无需调用工具", guide(requests[-1]))
             await voice.produce(self.relay, reply, sid)
-            tts.assert_awaited_once_with(KEY, CFG, "晚安。")
+            tts.assert_awaited_once_with(KEY, {**CFG, "model_id": "eleven_v4"}, "[softly, unhurried] 晚安。")
             await turn("晚安", False)
             self.assertIn("本轮文字", guide(requests[-1]))
             await el.operate(

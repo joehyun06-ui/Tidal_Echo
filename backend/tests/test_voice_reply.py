@@ -213,7 +213,7 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
                 "voice_reply", self.complete(next_mid, sid)["message"]["meta"]
             )
         await self.wait()
-        self.assertEqual(self.calls, [(KEY, CFG, "我在。慢慢说。")] * 2)
+        self.assertEqual(self.calls, [(KEY, {**CFG, "model_id": "eleven_v4"}, "[gently reassuring] 我在。慢慢说。")] * 2)
         self.assertNotIn(SOUND[:1024], self.path.read_bytes())
 
     async def test_existing_connection_stays_off_and_disables_means_no_relay(self):
@@ -236,6 +236,43 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
         self.fetch(mid, code=401)
         await self.wait()
         self.assertFalse(self.calls)
+
+    async def test_v4_only_speaks_the_private_copy_for_both_providers(self):
+        self.enable()
+        cfg = {**CFG, "model_id": "eleven_v4"}
+        text = "Really? You’re still awake?"
+        script = "[quietly amused, natural conversational delivery] Really? ... You’re still awake? [small chuckle]"
+        for sid in ("s", "c"):
+            if sid == "c":
+                self.change("save", profile={**CFG, "model_id": "eleven_flash_v2_5"})
+            saved = self.client.get(URL).json()
+            self.assertEqual(saved["chat_model_id"], "eleven_v4")
+            self.assertEqual(saved["profile"]["model_id"], "eleven_flash_v2_5" if sid == "c" else "eleven_multilingual_v2")
+            mid, meta = self.message("我想听语音，sensitive-demo", sid)
+            reply = self.complete(mid, sid, text)["message"]
+            self.assertTrue(self.complete(mid, sid, text)["duplicate"])
+            self.assertEqual(reply["text"], text)
+            await self.wait()
+            self.assertEqual(self.calls[-1], (KEY, cfg, script))
+            self.assertEqual(self.client.get(URL).json(), saved)
+            self.assertNotIn("quietly amused", context.prompt(meta))
+            self.assertNotIn("small chuckle", json.dumps(reply))
+            self.assertNotIn("small chuckle", str(self.fetch(reply["id"], sid)))
+            self.assertEqual(self.fetch(reply["id"], sid, "play"), SOUND)
+            with self.store.db() as db:
+                self.assertEqual(db.execute("SELECT text FROM messages WHERE id=?", (reply["id"],)).fetchone()[0], text)
+                self.assertNotIn("quietly amused", "".join(db.iterdump()))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_v4_voice_cues_use_fixed_directions_not_raw_requests(self):
+        self.enable()
+        self.change("save", profile={**CFG, "model_id":"eleven_v4"})
+        prompt = "我想听语音，小声说，private-42 [shouting]"
+        mid, _ = self.message(prompt, "c")
+        self.complete(mid, "c", "Come closer.")
+        await self.wait()
+        self.assertEqual(self.calls[0][2], "[in a low, intimate voice] Come closer.")
+        self.assertNotIn("private-42", self.calls[0][2])
 
     async def test_filtered_text_interruption_and_copies_remain_text(self):
         self.enable()

@@ -9,6 +9,8 @@ import unicodedata
 from contextlib import closing
 from pathlib import Path
 
+from . import web_voice_performance as performance
+
 # Only whole first-person requests and imperatives qualify. No model decides
 # whether to spend credit, and examples, reported speech and negation fail shut.
 _REQUEST = re.compile(
@@ -280,7 +282,8 @@ def source_for(db, mid, sid, *, replay=False):
     rev = frozen.get("voice_request") if isinstance(frozen, dict) else None
     if type(rev) is not int or rev < 1:
         return None
-    return int(parent), rev, stamp, spoken(row["text"])
+    tone = None if replay else performance.direction(source["text"])
+    return int(parent), rev, stamp, spoken(row["text"]), tone
 
 
 def claim(path, mid, sid):
@@ -291,7 +294,7 @@ def claim(path, mid, sid):
         source = source_for(db, mid, sid)
         if not source:
             return None
-        parent, rev, stamp, text = source
+        parent, rev, stamp, text, direction = source
         if not text or not 0 <= time.time() - stamp < MAX_WAIT or revision(db) != rev:
             return None
         row = el.state(db)
@@ -302,7 +305,7 @@ def claim(path, mid, sid):
             (mid, parent, sid, rev),
         ).rowcount:
             return None
-        return row, text
+        return row, text, direction
 
 
 def finish(path, mid, sid, rev, result):
@@ -328,16 +331,23 @@ async def produce(path, mid, sid):
         job = await asyncio.to_thread(claim, path, mid, sid)
         if not job:
             return
-        row, text = job
+        row, text, direction = job
         result = None
         try:
             vault = await asyncio.to_thread(el.cipher, el.key_file(path))
             key = vault.decrypt(row["token"]).decode("ascii")
-            cfg = el.profile(json.loads(row["config"]))
+            # The saved model is for previews. Preserve the voice, tuning and
+            # the original profile/revision, including for older accounts.
+            cfg = {**el.profile(json.loads(row["config"])), "model_id": performance.MODEL}
             if key in text or key in cfg["voice_id"]:
                 return
             await asyncio.to_thread(el.current, path, row["revision"])
-            sound = await asyncio.wait_for(el.synthesize(key, cfg, text), timeout=35)
+            # The canonical answer is already saved. Render a transient copy
+            # here only, after the one-time claim, never in the reply stream.
+            script = performance.script(text, direction)
+            if key in script:
+                return
+            sound = await asyncio.wait_for(el.synthesize(key, cfg, script), timeout=35)
             # The relay explicitly requests CBR mp3_44100_128 (16,000 bytes/s).
             result = (
                 max(1, round(len(sound) / 16000)),
@@ -400,7 +410,7 @@ def read(path, data):
         el.require(active, "voice_off", 403)
         source = source_for(db, mid, sid, replay=True)
         el.require(source, "unavailable", 404)
-        parent, requested_revision, stamp, _ = source
+        parent, requested_revision, stamp, _, _ = source
         row = None
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='web_voice_clips'"

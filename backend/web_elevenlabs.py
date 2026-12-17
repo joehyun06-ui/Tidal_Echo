@@ -13,6 +13,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from . import web_voice_performance as performance
 from . import web_voice_reply as replies
 from .web_mcp_credentials import cipher
 from .web_mcp_settings import SettingsError
@@ -22,7 +23,7 @@ from .web_session_context import ContextError
 HEADERS = {"Cache-Control": "private, no-store, no-transform", "X-Content-Type-Options": "nosniff"}
 ORIGIN = "https://api.elevenlabs.io"
 VOICE_ID = re.compile(r"[A-Za-z0-9_-]{8,80}")
-MODELS = ("eleven_multilingual_v2", "eleven_flash_v2_5")
+MODELS = ("eleven_multilingual_v2", "eleven_flash_v2_5", performance.MODEL)
 MAX_MP3 = 3 * 1024 * 1024
 DEFAULT = {"voice_id": "", "model_id": MODELS[0], "speed": 100, "stability": 50, "similarity": 75}
 
@@ -74,6 +75,7 @@ def public(row):
         "connected": bool(row["token"]),
         "enabled": bool(row["enabled"]),
         "chat_enabled": bool(row.get("chat_enabled", 0)),
+        "chat_model_id": performance.MODEL,
         "verified": row["verified"],
         "profile": profile(json.loads(row["config"])) if row["config"] else DEFAULT.copy(),
     }
@@ -230,6 +232,13 @@ async def voices(key, cursor):
 
 
 async def synthesize(key, cfg, text):
+    settings = {
+        "similarity_boost": cfg["similarity"] / 100,
+        "stability": cfg["stability"] / 100,
+    }
+    # Eleven v4 uses the script's delivery cues and punctuation for pacing.
+    if cfg["model_id"] != performance.MODEL:
+        settings["speed"] = cfg["speed"] / 100
     return await remote(
         key,
         "/v1/text-to-speech/" + cfg["voice_id"],
@@ -237,11 +246,7 @@ async def synthesize(key, cfg, text):
         payload={
             "text": text.strip(),
             "model_id": cfg["model_id"],
-            "voice_settings": {
-                "speed": cfg["speed"] / 100,
-                "similarity_boost": cfg["similarity"] / 100,
-                "stability": cfg["stability"] / 100,
-            },
+            "voice_settings": settings,
         },
     )
 
@@ -310,6 +315,9 @@ async def operate(path, data):
         result = await voices(key, data["cursor"])
     else:
         require(key not in text and key not in cfg["voice_id"], "text")
+        if cfg["model_id"] == performance.MODEL:
+            text = performance.script(text.strip())
+            require(key not in text, "text")
         await asyncio.to_thread(reserve, path, rev, once)
         try:
             result = await synthesize(key, cfg, text)

@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from backend import web_elevenlabs as el
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+
+from backend import web_elevenlabs as el
 
 ROUTE = "/app/elevenlabs"
 KEY = "offline-" + "test-only" * 4
@@ -236,6 +237,24 @@ class Voice(unittest.TestCase):
         self.handler = timeout
         self.post("preview", 502, **SAMPLE)
         self.post("preview", 409, **SAMPLE)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_v4_preview_uses_performance_script_and_supported_settings_only(self):
+        self.enable()
+        cfg = {**CFG, "model_id": "eleven_v4"}
+        self.post("save", profile=cfg)
+        text = "Really? You’re still awake?"
+        self.assertEqual(self.post("preview", **{**SAMPLE, "profile": cfg, "text": text}), SOUND)
+        self.assertEqual(
+            json.loads(self.calls[-1].content),
+            {
+                "model_id": "eleven_v4",
+                "text": "[quietly amused, natural conversational delivery] Really? ... You’re still awake? [small chuckle]",
+                "voice_settings": {"stability": 0.36, "similarity_boost": 0.8},
+            },
+        )
+        self.assertEqual(self.read()["profile"], cfg)
+        self.assertNotIn(b"small chuckle", self.path.read_bytes())
         self.assertEqual(len(self.calls), 2)
 
     def test_disconnect_during_preview_discards_audio(self):
