@@ -105,6 +105,13 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
     from .web_session_context import prompt_parts
     _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
     fixed, tail = prompt_parts(meta)
+    # Questions about voice delivery are text-only, but still need the app
+    # capability to answer accurately. Leave frozen prompts and history intact.
+    from . import web_voice_reply as voice
+    if isinstance(text, str) and voice.TOPIC.search(text):
+        mode = voice.delivery_mode(legacy.RELAY_DB, sid, mid)
+        if mode in ("text", "off"):
+            tail = (tail + "\n" + voice.delivery_guide(mode)).strip()
     if fixed:
         # Only new Web snapshots opt into the compact layout. History is
         # already filtered by session, deletion, before_id and history_n.

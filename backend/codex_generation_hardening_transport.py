@@ -91,9 +91,14 @@ class CodexGenerationHardeningTransport:
             # Application-owned routing only. No names or user content enter
             # this channel, and the original message digest stays unchanged.
             guide = self.chat_mcp.turn_guide(params)
+            voice = self.chat_mcp.voice_guide(params)
+            context = {}
             if guide:
-                params = {**params, "additionalContext": {
-                    "guiting_remarks": {"kind": "application", "value": guide}}}
+                context["guiting_remarks"] = {"kind": "application", "value": guide}
+            if voice:
+                context["guiting_voice"] = {"kind": "application", "value": voice}
+            if context:
+                params = {**params, "additionalContext": context}
         if method not in {"thread/start", "thread/resume", "thread/fork"}:
             return await self._transport.request(method, params)
         rewritten = dict(params)

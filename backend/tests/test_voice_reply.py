@@ -137,6 +137,14 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
     def test_requests_not_examples_negations_or_discussions(self):
         for text in (
             "我想听语音",
+            "哥哥我想听你发语音",
+            "给我发个语音听听",
+            "我想听英文语音",
+            "发语音给我听",
+            "用语音说一句英文",
+            "用英语给我发条语音",
+            "给我发一条英文语音吧",
+            "我想听语音呀🥺",
             "哥哥，给我发条语音吧",
             "你能不能发条语音",
             "发条语音说晚安",
@@ -153,6 +161,16 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(vr.requested(text), text)
         for text in (
             "不要语音",
+            "你能发语音吗？",
+            "你会发语音吗",
+            "你现在可以发语音了吗",
+            "归汀有没有其他语音触发方式",
+            "你检查一下有没有语音生成和发送工具",
+            "我想听语音，开关在哪",
+            "我想听语音，怎么开启",
+            "我想听语音，先别发",
+            "我想听语音，看看你有没有工具",
+            "我想听语音，能不能先别说话",
             "不用语音回我",
             "我不想听语音",
             "“我想听语音”是什么意思",
@@ -253,6 +271,43 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.fetch(reply)["status"], "failed")
             self.fetch(reply, action="play", code=409)
             self.assertEqual(tts.await_count, 1)
+
+    async def test_capability_question_is_text_and_legacy_clip_still_plays(self):
+        self.enable()
+        mid, _ = self.message("你能发语音吗？")
+        api_input = SimpleNamespace(
+            RELAY_DB=self.path,
+            build_ingest_messages=lambda text, **kw: [{"role": "user", "content": text}],
+        )
+        messages = api.input_messages(api_input, "s", mid, "你能发语音吗？")
+        self.assertIn("本轮文字", messages[-2]["content"])
+        self.assertNotIn(KEY, str(messages))
+        self.assertNotIn("voice_reply", self.complete(mid)["message"]["meta"])
+        await self.wait()
+        self.assertFalse(self.calls)
+
+        # A pre-fix release allowed that question to produce a saved clip.
+        with patch.object(vr, "requested", return_value=True):
+            prior, _ = self.message("你能发语音吗？")
+            old = self.complete(prior)["message"]["id"]
+            await self.wait()
+        self.assertEqual(self.fetch(old, action="play"), SOUND)
+        await vr.produce(self.path, old, "s")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_delivery_state_is_bound_to_canonical_turn(self):
+        self.enable()
+        mid, _ = self.message("我想听语音", "c")
+        self.assertEqual(vr.delivery_mode(self.path, "c", mid), "voice")
+        self.assertIsNone(vr.delivery_mode(self.path, "other", mid))
+        for flag in ("private", "whisper", "version_copy", "branch_origin", "web_deleted"):
+            private, _ = self.message("我想听语音", "c", **{flag: True})
+            self.assertIsNone(vr.delivery_mode(self.path, "c", private))
+        self.change("enable_chat", enabled=False)
+        self.assertEqual(vr.delivery_mode(self.path, "c", mid), "off")
+        self.change("enable_chat", enabled=True)
+        self.assertEqual(vr.delivery_mode(self.path, "c", mid), "text")
+        self.assertFalse(self.calls)
 
     async def test_reconnect_does_not_offer_deleted_audio_as_pending(self):
         self.enable()

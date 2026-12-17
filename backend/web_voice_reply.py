@@ -7,22 +7,24 @@ import sqlite3
 import time
 import unicodedata
 from contextlib import closing
+from pathlib import Path
 
 # Only whole first-person requests and imperatives qualify. No model decides
 # whether to spend credit, and examples, reported speech and negation fail shut.
 _REQUEST = re.compile(
     r"(?:(?:哥哥|宝贝|宝宝|亲爱的|老公|欧欧|papa|亲亲|那个|那就|那|好呀|嗯|请你|请|你|现在|这次|这回|"
-    r"这一条|下一条|下条|这条|下一句|这句|可不可以|可以|能不能|能|麻烦你|我现在|我也|我好|我很|我有点)){0,4}"
+    r"这一条|下一条|下条|这条|下一句|这句|可不可以|可以|能不能|能|麻烦你|我现在|我也|我好|我很|我有点|用英[文语]|用中文)){0,4}"
     r"(?:"
     r"(?:我)?(?:想|要|想要|好想|想再|很想|想要再)听(?:一下|听)?(?:一?[段条个])?(?:你的?|你发的)?"
-    r"(?:语音(?:条|消息|回复|版)?|声音|说话|用语音说(?:晚安|早安))"
-    r"|(?:给我|帮我)?(?:发给我|发我|发|来|回我|回|说|录给我|录)(?:一?[段条个]|封)?语音(?:条|消息|回复)?"
+    r"(?:(?:发(?:一?[段条个])?)?(?:英[文语]|中文)?语音(?:条|消息|回复|版)?|声音|说话|用语音说(?:晚安|早安))"
+    r"|(?:给我|帮我)?(?:发给我|发我|发|来|回我|回|说|录给我|录)(?:一?[段条个]|封)?(?:英[文语]|中文)?语音(?:条|消息|回复)?"
     r"|(?:给我|请)?(?:用|换成|发个|发条|直接用)?语音(?:版|条)?(?:回(?:复|答)?我?|说|跟我说|发给我|回复给我|给我)"
     r"|(?:用语音|语音回复|语音版|语音条|发语音)"
     r"|(?:下一条|下一句|这次)(?:回复)?(?:就)?(?:发|给我发|用)(?:一?[条段个])?语音(?:条|消息)?"
     r"|(?:让我|给我)听(?:听|一下)?(?:你的?|一条)?(?:声音|语音)"
     r")"
     r"(?:(?:说(?:一句|声)?|跟我说|给我说|跟我道)?(?:晚安|早安|好梦|想我|我爱你|想你了|我想你了)|哄我睡觉|哄哄我)?"
+    r"(?:说?(?:一句|几句|一段)?(?:英[文语]|中文)|给我听听?|听听)?"
     r"(?:可以吗|好不好|好吗|行吗|嘛|嘛嘛|啊|呀|吗|吧|呢|啦|哦|好嘛|呗|一下|给我|~){0,3}",
     re.IGNORECASE,
 )
@@ -37,6 +39,15 @@ _SKIP = re.compile(
     r"[「」“”\"『』‘’<>]|[\x60]|https?://|(?:don['’]?t|do not|never|cancel|instead|for example)\b",
     re.IGNORECASE,
 )
+_CAPABILITY = re.compile(
+    r"(?:(?:哥哥|宝宝|宝贝|老公|你|归汀|这里|现在|目前|已经|还|到底)){0,5}"
+    r"(?:能|会|可以|支持|能否|可不可以|能不能)(?:直接|用)?(?:发|发送|回|回复|生成)?"
+    r"语音(?:条|消息|回复)?(?:了)?(?:吗|么|嘛|呢)?"
+)
+_DISCUSSION = re.compile(
+    r"有没有工具|语音工具|检查工具|开关|怎么(?:开|打开|触发|使用)|设置在哪|如何(?:开启|触发)|先别|别说话"
+)
+TOPIC = re.compile(r"语音|声音|elevenlabs|\bvoice\b", re.IGNORECASE)
 HINT = (
     "仅这一轮，用户明确想听语音。归汀会把你最终回复的正文合成为一条语音消息。"
     "直接说给对方听，沿用对话语言和你平常的口吻，简短自然，建议一到四句，最多400字。"
@@ -48,7 +59,7 @@ MAX_WAIT = 75
 _tasks = set()
 
 
-def requested(text):
+def requested(text, *, replay=False):
     if not isinstance(text, str) or not 1 <= len(text) <= 500:
         return False
     text = unicodedata.normalize("NFKC", text).strip()
@@ -60,8 +71,19 @@ def requested(text):
     ):
         return False
     # Permit a subject after the request, or a request at the end of a sentence.
-    parts = [p.strip() for p in re.split(r"[,。.!?\n;…，！？]+", text) if p.strip()]
+    parts = [
+        p.strip().rstrip("🥺🥹😚😘❤️💕").rstrip()
+        for p in re.split(r"[,。.!?\n;…，！？]+", text)
+        if p.strip()
+    ]
     if not parts or len(parts) > 6:
+        return False
+    # An old V131 clip can predate this distinction. Listening to saved audio
+    # cannot initiate a provider request so preserve its original eligibility.
+    if not replay and (
+        _DISCUSSION.search(text)
+        or any(_CAPABILITY.fullmatch(re.sub(r"\s+", "", p)) for p in parts)
+    ):
         return False
     return any(
         _REQUEST.fullmatch(re.sub(r"\s+", "", p)) or _EN.fullmatch(p)
@@ -97,6 +119,66 @@ def private(meta):
             "version_copy",
         )
     )
+
+
+# Only fixed application text enters the native developer context. Neither a
+# tool call nor a model decision can set the frozen user consent flag.
+_DELIVERY = {
+    "off": "按需语音回复未开启。本轮文字。问起时可提示在「设置 → 声音与试听」保存声音并开启「按需语音回复」。",
+    "text": "按需语音回复已开启。本轮文字。问起语音时说明可以直接说「我想听语音」或「给我发条语音」，只有那条回复会转成语音条。",
+    "voice": "按需语音回复已开启。本轮语音。归汀将把本轮最终正文合成为一条语音。直接说想让对方听到的话，遵循对方的语言要求，简短自然。无需查找插件或解释限制。不要声称已发送。",
+}
+
+
+def delivery_guide(mode):
+    if mode not in _DELIVERY:
+        return None
+    return (
+        "语音条由归汀聊天服务自动合成和发送，无需调用工具，插件清单不决定该能力。"
+        + _DELIVERY[mode]
+        + "只按本轮状态判断。无关时不提。"
+    )
+
+
+def delivery_mode(path, sid, mid):
+    """Look up only the bound Web input and current activation, never the key or voice."""
+    try:
+        uri = Path(path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT meta,text FROM messages WHERE id=? AND direction='in' AND kind='user'",
+                (mid,),
+            ).fetchone()
+            if not row:
+                return None
+            meta = json.loads(row[0])
+            if (
+                not isinstance(meta, dict)
+                or meta.get("channel") != "web"
+                or meta.get("source") != "relay"
+                or meta.get("api_session") != sid
+                or private(meta)
+                or not isinstance(meta.get("web_context_v1"), dict)
+            ):
+                return None
+            active = revision(db)
+            frozen = meta["web_context_v1"].get("voice_request")
+            if not active:
+                if (
+                    frozen
+                    or TOPIC.search(row[1] or "")
+                    or db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='web_elevenlabs'"
+                    ).fetchone()
+                ):
+                    return "off"
+                return None
+            if type(frozen) is int and frozen == active and requested(row[1]):
+                return "voice"
+            return "text"
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return None
 
 
 def spoken(text):
@@ -152,7 +234,7 @@ def clear(db):
         db.execute("DELETE FROM web_voice_clips")
 
 
-def source_for(db, mid, sid):
+def source_for(db, mid, sid, *, replay=False):
     """Recheck the canonical pair. Branch copies cannot authorize a new charge."""
     row = db.execute(
         """SELECT text,meta FROM messages WHERE id=?
@@ -191,7 +273,7 @@ def source_for(db, mid, sid):
         or original.get("channel") != "web"
         or original.get("source") != "relay"
         or private(original)
-        or not requested(source["text"])
+        or not requested(source["text"], replay=replay)
     ):
         return None
     frozen = original.get("web_context_v1")
@@ -316,7 +398,7 @@ def read(path, data):
         db.execute("BEGIN")
         active = revision(db)
         el.require(active, "voice_off", 403)
-        source = source_for(db, mid, sid)
+        source = source_for(db, mid, sid, replay=True)
         el.require(source, "unavailable", 404)
         parent, requested_revision, stamp, _ = source
         row = None

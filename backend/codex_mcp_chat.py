@@ -10,6 +10,7 @@ import time
 
 from . import codex_generation_store as jobs
 from . import web_mcp_chat as mcp
+from . import web_voice_reply as voice
 from . import web_remark_tool as remarks, web_moment_tool as moment
 from .codex_generation_subscription_reliability import ResubscribingCodexGenerationWorker
 
@@ -92,6 +93,7 @@ class Manager:
         self.store = NativeStore(relay_db, generation_path)
         self.active = None
         self.context = None
+        self.delivery = None
         self.running = set()
         self.seen = set()
         self.deadline = 0
@@ -103,8 +105,15 @@ class Manager:
     def definitions(self):
         return copy.deepcopy(TOOLS)
 
+    def _owns_turn(self, params):
+        return bool(self.active and not self.stopping and params.get('clientUserMessageId')
+                    and params.get('clientUserMessageId') == self.active['client_message_id'])
+
+    def voice_guide(self, params):
+        return voice.delivery_guide(self.delivery) if self._owns_turn(params) else None
+
     def turn_guide(self, params):
-        if not self.active or self.stopping or params.get('clientUserMessageId') != self.active['client_message_id']:
+        if not self._owns_turn(params):
             return None
         if self.unregistered:
             return ('本窗尚未注册工具，不能改备注。用户询问时可提示在聊天工具的「插件」中选择'
@@ -136,6 +145,8 @@ class Manager:
         self.stopping = False
         self.deadline = time.monotonic() + 900
         sid, mid = job['api_session'], job['canonical_message_id']
+        self.delivery = None
+        self.delivery = await asyncio.to_thread(voice.delivery_mode, self.store.path, sid, mid)
         self.unregistered = not self.supported(sid)
         if self.unregistered:
             if self.store.read(sid)['plugin_ids']:
@@ -147,6 +158,7 @@ class Manager:
 
     async def finish(self):
         active, self.active = self.active, None
+        self.delivery = None
         tasks = tuple(self.running)
         for task in tasks:
             task.cancel()
@@ -200,7 +212,15 @@ class Manager:
                 if params['tool'] == 'guiting_plugin_list':
                     if args:
                         raise mcp.McpError('invalid_arguments')
-                    return output({'tools': self.context.definitions() if self.context else [], 'untrusted_external_content': True})
+                    result = {'tools': self.context.definitions() if self.context else [], 'untrusted_external_content': True}
+                    # A delivery feature, never a callable tool or authorization to spend.
+                    if self.delivery:
+                        result['voice_reply'] = {
+                            'enabled': self.delivery != 'off',
+                            'this_turn': self.delivery == 'voice',
+                            'description': voice.delivery_guide(self.delivery),
+                        }
+                    return output(result)
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
                 if params['tool'] == remarks.NAME:

@@ -169,7 +169,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
         codex_mcp_chat.install(self.runtime)
 
         async def dispatch(text):
-            snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore")
+            snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore", text=text)
             meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
             with sqlite3.connect(self.relay) as db:
                 mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
