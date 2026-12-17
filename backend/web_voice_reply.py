@@ -318,7 +318,7 @@ def read(path, data):
         el.require(active, "voice_off", 403)
         source = source_for(db, mid, sid)
         el.require(source, "unavailable", 404)
-        parent, _, stamp, _ = source
+        parent, requested_revision, stamp, _ = source
         row = None
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='web_voice_clips'"
@@ -330,6 +330,9 @@ def read(path, data):
                 f"SELECT {fields} FROM web_voice_clips WHERE mid=? AND sid=? AND source_id=?",
                 (mid, sid, parent),
             ).fetchone()
+        # Before claim() runs there may be no row yet. A changed revision
+        # rules out a new claim, e.g. after disconnect clears all clips.
+        el.require(row is not None or requested_revision == active, "unavailable", 404)
         status = row["status"] if row else "pending"
         if status == "pending" and time.time() - stamp >= MAX_WAIT:
             status = "failed"

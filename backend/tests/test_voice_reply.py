@@ -254,6 +254,21 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
             self.fetch(reply, action="play", code=409)
             self.assertEqual(tts.await_count, 1)
 
+    async def test_reconnect_does_not_offer_deleted_audio_as_pending(self):
+        self.enable()
+        source, _ = self.message()
+        reply = self.complete(source)["message"]["id"]
+        await self.wait()
+        self.change("enable_chat", enabled=False)
+        self.change("enable_chat", enabled=True)
+        self.assertEqual(self.fetch(reply, action="play"), SOUND)
+        self.change("disconnect")
+        self.enable()
+        self.fetch(reply, code=404)
+        self.fetch(reply, action="play", code=404)
+        await vr.produce(self.path, reply, "s")
+        self.assertEqual(len(self.calls), 1)
+
     async def test_midflight_revoke_and_deletion(self):
         self.enable()
         started = asyncio.Event()
