@@ -1,0 +1,342 @@
+"""Owner-operated ElevenLabs settings and short, explicit sound checks.
+
+Isolated from chat and recording. No user-supplied hosts, remote audio URLs,
+chat lookup, automatic speech or voice edits in the provider's workspace.
+"""
+
+import asyncio
+import json
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+import httpx
+from cryptography.fernet import InvalidToken
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+
+from .web_mcp_credentials import cipher
+from .web_mcp_settings import SettingsError
+from .web_relationship_routes import body_of
+from .web_session_context import ContextError
+
+HEADERS = {"Cache-Control": "private, no-store, no-transform", "X-Content-Type-Options": "nosniff"}
+ORIGIN = "https://api.elevenlabs.io"
+VOICE_ID = re.compile(r"[A-Za-z0-9_-]{8,80}")
+MODELS = ("eleven_multilingual_v2", "eleven_flash_v2_5")
+MAX_MP3 = 3 * 1024 * 1024
+DEFAULT = {"voice_id": "", "model_id": MODELS[0], "speed": 100, "stability": 50, "similarity": 75}
+
+
+class VoiceError(Exception):
+    def __init__(self, code="invalid", status=400):
+        super().__init__(code)
+        self.code, self.status = code, status
+
+
+def require(condition, code="invalid", status=400):
+    if not condition:
+        raise VoiceError(code, status)
+
+
+def profile(raw):
+    require(isinstance(raw, dict) and raw.keys() == DEFAULT.keys())
+    require(
+        isinstance(raw["voice_id"], str)
+        and VOICE_ID.fullmatch(raw["voice_id"])
+        and not raw["voice_id"].lower().startswith("sk_"),
+        "voice",
+    )
+    require(raw["model_id"] in MODELS)
+    for name, lo, hi in (("speed", 70, 120), ("stability", 0, 100), ("similarity", 0, 100)):
+        require(type(raw[name]) is int and lo <= raw[name] <= hi)
+    return raw
+
+
+def database(path):
+    db = sqlite3.connect(path, timeout=4)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def state(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='web_elevenlabs'").fetchone():
+        row = db.execute("SELECT * FROM web_elevenlabs WHERE id=1").fetchone()
+        if row:
+            return dict(row)
+    return {"revision": 0, "enabled": 0, "token": None, "verified": 0, "config": None}
+
+
+def public(row):
+    return {
+        "ok": True,
+        "contract_version": 1,
+        "revision": row["revision"],
+        "connected": bool(row["token"]),
+        "enabled": bool(row["enabled"]),
+        "verified": row["verified"],
+        "profile": profile(json.loads(row["config"])) if row["config"] else DEFAULT.copy(),
+    }
+
+
+def current(path, revision=None):
+    with closing(database(path)) as db:
+        row = state(db)
+    if revision is not None:
+        require(row["revision"] == revision, "changed", 409)
+    return row
+
+
+def key_file(path):
+    # Never share keys with plugins, the private diary or other integrations.
+    return Path(str(path) + ".elevenlabs")
+
+
+def save(path, row, **changes):
+    with closing(database(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        require(state(db)["revision"] == row["revision"], "changed", 409)
+        db.execute("""CREATE TABLE IF NOT EXISTS web_elevenlabs (
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, enabled INTEGER NOT NULL,
+            token BLOB, verified INTEGER NOT NULL, config TEXT)""")
+        db.execute(
+            """INSERT OR REPLACE INTO web_elevenlabs (id, revision, enabled, token, verified, config)
+            VALUES(1, :revision, :enabled, :token, :verified, :config)""",
+            {**row, **changes, "revision": row["revision"] + 1},
+        )
+        return public(state(db))
+
+
+def reserve(path, revision, once):
+    """Claim a preview before network I/O. A lost response must not cost a second call."""
+    now = int(time.time())
+    with closing(database(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        live = state(db)
+        require(live["revision"] == revision and live["enabled"], "changed", 409)
+        db.execute("""CREATE TABLE IF NOT EXISTS web_elevenlabs_checks (
+            attempt TEXT PRIMARY KEY, stamp INTEGER NOT NULL, active INTEGER NOT NULL)""")
+        db.execute("DELETE FROM web_elevenlabs_checks WHERE stamp<?", (now - 86400,))
+        require(
+            not db.execute("SELECT 1 FROM web_elevenlabs_checks WHERE attempt=?", (once,)).fetchone(),
+            "duplicate",
+            409,
+        )
+        require(
+            not db.execute(
+                "SELECT 1 FROM web_elevenlabs_checks WHERE (active=1 AND stamp>?) OR stamp>?",
+                (now - 60, now - 2),
+            ).fetchone(),
+            "busy",
+            429,
+        )
+        db.execute("INSERT INTO web_elevenlabs_checks VALUES(?,?,1)", (once, now))
+
+
+def finish(path, once):
+    with closing(database(path)) as db, db:
+        db.execute("UPDATE web_elevenlabs_checks SET active=0 WHERE attempt=?", (once,))
+
+
+def provider_error(status, audio):
+    if status in (401, 402, 403):
+        return VoiceError("tts_denied" if audio else "access", 403)
+    if status == 429:
+        return VoiceError("limit", 429)
+    if status in (400, 404, 422):
+        return VoiceError("voice" if audio else "access", 422)
+    return VoiceError("upstream", 502)
+
+
+async def remote(key, endpoint, *, params=None, payload=None):
+    audio = payload is not None
+    headers = {"xi-api-key": key, "Accept": "audio/mpeg" if audio else "application/json"}
+    # Never follow redirects or send auth to a returned URL. No implicit retries.
+    async with (
+        httpx.AsyncClient(
+            timeout=httpx.Timeout(22, connect=6), follow_redirects=False, trust_env=False
+        ) as client,
+        client.stream(
+            "POST" if audio else "GET", ORIGIN + endpoint, headers=headers, params=params, json=payload
+        ) as response,
+    ):
+        if response.status_code != 200:
+            raise provider_error(response.status_code, audio)
+        mime = response.headers.get("content-type", "").split(";")[0].lower().strip()
+        require(mime in (("audio/mpeg", "audio/mp3") if audio else ("application/json",)), "upstream", 502)
+        buf = bytearray()
+        async for chunk in response.aiter_bytes(65536):
+            require(len(buf) + len(chunk) <= (MAX_MP3 if audio else 2 * 1024 * 1024), "upstream", 502)
+            buf.extend(chunk)
+    if audio:
+        require(
+            len(buf) > 16 and (buf.startswith(b"ID3") or buf[0] == 255 and buf[1] & 224 == 224),
+            "upstream",
+            502,
+        )
+        return bytes(buf)
+    try:
+        data = json.loads(buf)
+    except (ValueError, RecursionError):
+        raise VoiceError("upstream", 502) from None
+    require(isinstance(data, dict), "upstream", 502)
+    return data
+
+
+async def verify(key):
+    data = await remote(key, "/v1/user")
+    require(any(isinstance(data.get(k), str) and data[k] for k in ("user_id", "workspace_id")), "access", 403)
+
+
+def safe_cursor(value):
+    return (
+        isinstance(value, str)
+        and len(value) <= 1024
+        and (not value or value.isascii() and value.isprintable())
+    )
+
+
+async def voices(key, cursor):
+    require(safe_cursor(cursor))
+    params = {"page_size": 100, "include_total_count": "false"}
+    if cursor:
+        params["next_page_token"] = cursor
+    result = await remote(key, "/v2/voices", params=params)
+    rows = result.get("voices")
+    require(isinstance(rows, list) and len(rows) <= 500, "upstream", 502)
+    out = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        name, vid = item.get("name"), item.get("voice_id")
+        if (
+            isinstance(vid, str)
+            and VOICE_ID.fullmatch(vid)
+            and isinstance(name, str)
+            and name.strip()
+            and name.isprintable()
+            and key not in name
+            and key not in vid
+        ):
+            out[vid] = name.strip()[:90]
+    nxt = result.get("next_page_token") if result.get("has_more") else ""
+    require(safe_cursor(nxt) and key not in nxt and (not nxt or nxt != cursor), "upstream", 502)
+    return {"ok": True, "voices": [{"id": k, "name": v} for k, v in out.items()], "cursor": nxt}
+
+
+async def operate(path, data):
+    require(isinstance(data, dict) and isinstance(data.get("action"), str))
+    action = data["action"]
+    keys = {
+        "connect": {"key"},
+        "verify": set(),
+        "disconnect": set(),
+        "enable": {"enabled"},
+        "voices": {"cursor"},
+        "save": {"profile"},
+        "preview": {"profile", "text", "attempt"},
+    }
+    require(action in keys and set(data) == {"action", "revision"} | keys[action])
+    rev = data["revision"]
+    require(type(rev) is int and 0 <= rev < 2**53)
+    row = await asyncio.to_thread(current, path, rev)
+    if action == "connect":
+        require(not row["token"], "changed", 409)
+        key = data["key"]
+        require(isinstance(key, str) and re.fullmatch(r"[!-~]{16,512}", key), "key")
+        await verify(key)
+        vault = await asyncio.to_thread(cipher, key_file(path), create=True)
+        return await asyncio.to_thread(
+            save,
+            path,
+            row,
+            token=vault.encrypt(key.encode()),
+            verified=int(time.time()),
+            enabled=0,
+            config=None,
+        )
+    require(row["token"], "disconnected", 409)
+    if action == "disconnect":
+        return await asyncio.to_thread(save, path, row, token=None, verified=0, enabled=0, config=None)
+    if action == "enable":
+        require(type(data["enabled"]) is bool)
+        return await asyncio.to_thread(save, path, row, enabled=int(data["enabled"]))
+    if action == "save":
+        return await asyncio.to_thread(save, path, row, config=json.dumps(profile(data["profile"])))
+    if action == "preview":
+        require(row["enabled"], "disabled", 403)
+        cfg = profile(data["profile"])
+        text, once = data["text"], data["attempt"]
+        require(
+            isinstance(text, str)
+            and 1 <= len(text.strip()) <= len(text) <= 120
+            and not re.search(r"[<>\x00-\x1f\x7f\ud800-\udfff]", text),
+            "text",
+        )
+        require(isinstance(once, str) and re.fullmatch(r"[a-f0-9]{32}", once))
+    vault = await asyncio.to_thread(cipher, key_file(path))
+    key = vault.decrypt(row["token"]).decode("ascii")
+    if action == "verify":
+        await verify(key)
+        return await asyncio.to_thread(save, path, row, verified=int(time.time()))
+    if action == "voices":
+        result = await voices(key, data["cursor"])
+    else:
+        require(key not in text and key not in cfg["voice_id"], "text")
+        await asyncio.to_thread(reserve, path, rev, once)
+        try:
+            result = await remote(
+                key,
+                "/v1/text-to-speech/" + cfg["voice_id"],
+                params={"output_format": "mp3_44100_128"},
+                payload={
+                    "text": text.strip(),
+                    "model_id": cfg["model_id"],
+                    "voice_settings": {
+                        "speed": cfg["speed"] / 100,
+                        "similarity_boost": cfg["similarity"] / 100,
+                        "stability": cfg["stability"] / 100,
+                    },
+                },
+            )
+        finally:
+            await asyncio.to_thread(finish, path, once)
+    # A late result must not survive disconnection, suspension or account change.
+    await asyncio.to_thread(current, path, rev)
+    return result
+
+
+def error(code, status):
+    return JSONResponse({"ok": False, "error": code}, status_code=status, headers=HEADERS)
+
+
+def install(relay):
+    @relay.app.api_route("/app/elevenlabs", methods=["GET", "POST"])
+    async def handle(request: Request):
+        if not request.headers.get("authorization", "").startswith("Bearer "):
+            return error("unauthorized", 401)
+        relay.check_auth(request)
+        try:
+            require(not request.query_params)
+            if request.method == "GET":
+                result = public(await asyncio.to_thread(current, relay.DB_PATH))
+            else:
+                require(
+                    request.headers.get("content-type", "").split(";")[0].strip().lower()
+                    == "application/json"
+                )
+                data = await body_of(request)
+                result = await asyncio.wait_for(operate(relay.DB_PATH, data), timeout=32)
+            if isinstance(result, bytes):
+                return Response(result, media_type="audio/mpeg", headers=HEADERS)
+            return JSONResponse(result, headers=HEADERS)
+        except VoiceError as exc:
+            return error(exc.code, exc.status)
+        except ContextError as exc:
+            return error("invalid", exc.status)
+        except (httpx.HTTPError, TimeoutError):
+            return error("network", 502)
+        except (InvalidToken, SettingsError, OSError, sqlite3.Error, ValueError, TypeError):
+            return error("storage", 503)

@@ -14,6 +14,7 @@ from backend import codex_canary_relay_integration
 from backend.codex_generation_routes import install_relay as install_generation_routes
 from backend import p3_relay_app as bridge
 from backend import api_web_generation_relay
+from backend import web_elevenlabs
 from backend.usage_ledger_entrypoint import install_relay as install_ledger_relay
 
 
@@ -22,6 +23,7 @@ install_generation_routes(bridge.relay_app)
 from backend import codex_wake
 codex_wake.install_relay(bridge.relay_app)
 api_web_generation_relay.install(bridge.relay_app)
+web_elevenlabs.install(bridge.relay_app)
 from backend.web_session_context_routes import install_relay as install_context
 install_context(bridge.relay_app)
 from backend.web_context_budget_routes import install_relay as install_budget
