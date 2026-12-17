@@ -179,6 +179,8 @@ def complete_codex_web_generation(
                 conn.execute("COMMIT")
                 return {"message": existing, "duplicate": True}
             from .web_model_routing import receipt
+            from .web_voice_reply import mark
+            mark(conn, source_meta, meta, text)
             route_receipt = receipt(source_meta)
             if route_receipt:
                 meta["model_route"] = route_receipt

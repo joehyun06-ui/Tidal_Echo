@@ -273,6 +273,8 @@ class Store:
                 from .web_public_process import snapshot
                 from .web_model_routing import receipt
                 source_meta = json.loads(source["meta"])
+                from .web_voice_reply import mark
+                mark(conn, source_meta, meta, text)
                 route_receipt = receipt(source_meta)
                 if route_receipt:
                     meta["model_route"] = route_receipt

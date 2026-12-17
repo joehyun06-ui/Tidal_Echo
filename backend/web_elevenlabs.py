@@ -1,8 +1,4 @@
-"""Owner-operated ElevenLabs settings and short, explicit sound checks.
-
-Isolated from chat and recording. No user-supplied hosts, remote audio URLs,
-chat lookup, automatic speech or voice edits in the provider's workspace.
-"""
+"""Owner-operated ElevenLabs settings, previews and explicitly requested voice replies."""
 
 import asyncio
 import json
@@ -17,6 +13,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from . import web_voice_reply as replies
 from .web_mcp_credentials import cipher
 from .web_mcp_settings import SettingsError
 from .web_relationship_routes import body_of
@@ -76,6 +73,7 @@ def public(row):
         "revision": row["revision"],
         "connected": bool(row["token"]),
         "enabled": bool(row["enabled"]),
+        "chat_enabled": bool(row.get("chat_enabled", 0)),
         "verified": row["verified"],
         "profile": profile(json.loads(row["config"])) if row["config"] else DEFAULT.copy(),
     }
@@ -101,10 +99,15 @@ def save(path, row, **changes):
         db.execute("""CREATE TABLE IF NOT EXISTS web_elevenlabs (
             id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, enabled INTEGER NOT NULL,
             token BLOB, verified INTEGER NOT NULL, config TEXT)""")
+        if "chat_enabled" not in {column[1] for column in db.execute("PRAGMA table_info(web_elevenlabs)")}:
+            db.execute("ALTER TABLE web_elevenlabs ADD COLUMN chat_enabled INTEGER NOT NULL DEFAULT 0")
+        if "token" in changes:
+            changes["chat_enabled"] = 0
+            replies.clear(db)
         db.execute(
-            """INSERT OR REPLACE INTO web_elevenlabs (id, revision, enabled, token, verified, config)
-            VALUES(1, :revision, :enabled, :token, :verified, :config)""",
-            {**row, **changes, "revision": row["revision"] + 1},
+            """INSERT OR REPLACE INTO web_elevenlabs (id, revision, enabled, token, verified, config, chat_enabled)
+            VALUES(1, :revision, :enabled, :token, :verified, :config, :chat_enabled)""",
+            {"chat_enabled": 0, **row, **changes, "revision": row["revision"] + 1},
         )
         return public(state(db))
 
@@ -226,6 +229,23 @@ async def voices(key, cursor):
     return {"ok": True, "voices": [{"id": k, "name": v} for k, v in out.items()], "cursor": nxt}
 
 
+async def synthesize(key, cfg, text):
+    return await remote(
+        key,
+        "/v1/text-to-speech/" + cfg["voice_id"],
+        params={"output_format": "mp3_44100_128"},
+        payload={
+            "text": text.strip(),
+            "model_id": cfg["model_id"],
+            "voice_settings": {
+                "speed": cfg["speed"] / 100,
+                "similarity_boost": cfg["similarity"] / 100,
+                "stability": cfg["stability"] / 100,
+            },
+        },
+    )
+
+
 async def operate(path, data):
     require(isinstance(data, dict) and isinstance(data.get("action"), str))
     action = data["action"]
@@ -234,6 +254,7 @@ async def operate(path, data):
         "verify": set(),
         "disconnect": set(),
         "enable": {"enabled"},
+        "enable_chat": {"enabled"},
         "voices": {"cursor"},
         "save": {"profile"},
         "preview": {"profile", "text", "attempt"},
@@ -260,6 +281,10 @@ async def operate(path, data):
     require(row["token"], "disconnected", 409)
     if action == "disconnect":
         return await asyncio.to_thread(save, path, row, token=None, verified=0, enabled=0, config=None)
+    if action == "enable_chat":
+        require(type(data["enabled"]) is bool)
+        require(not data["enabled"] or bool(row["config"]), "voice_required", 409)
+        return await asyncio.to_thread(save, path, row, chat_enabled=int(data["enabled"]))
     if action == "enable":
         require(type(data["enabled"]) is bool)
         return await asyncio.to_thread(save, path, row, enabled=int(data["enabled"]))
@@ -287,20 +312,7 @@ async def operate(path, data):
         require(key not in text and key not in cfg["voice_id"], "text")
         await asyncio.to_thread(reserve, path, rev, once)
         try:
-            result = await remote(
-                key,
-                "/v1/text-to-speech/" + cfg["voice_id"],
-                params={"output_format": "mp3_44100_128"},
-                payload={
-                    "text": text.strip(),
-                    "model_id": cfg["model_id"],
-                    "voice_settings": {
-                        "speed": cfg["speed"] / 100,
-                        "similarity_boost": cfg["similarity"] / 100,
-                        "stability": cfg["stability"] / 100,
-                    },
-                },
-            )
+            result = await synthesize(key, cfg, text)
         finally:
             await asyncio.to_thread(finish, path, once)
     # A late result must not survive disconnection, suspension or account change.
@@ -313,6 +325,37 @@ def error(code, status):
 
 
 def install(relay):
+    # Called by the production relay after both Web completion handlers are installed.
+    # Keep generation off the delivery path. Replays and passive reads cannot schedule it.
+    original = getattr(relay, "telegram_completion_for", None)
+    if original:
+        def completed(message):
+            result = original(message)
+            if result and not result.get("duplicate"):
+                replies.schedule(relay.DB_PATH, result["message"])
+            return result
+
+        relay.telegram_completion_for = completed
+
+    @relay.app.post("/app/elevenlabs/voice")
+    async def voice(request: Request):
+        if not request.headers.get("authorization", "").startswith("Bearer "):
+            return error("unauthorized", 401)
+        relay.check_auth(request)
+        try:
+            require(not request.query_params)
+            require(request.headers.get("content-type", "").split(";")[0].strip().lower() == "application/json")
+            result = await asyncio.to_thread(replies.read, relay.DB_PATH, await body_of(request))
+            if isinstance(result, bytes):
+                return Response(result, media_type="audio/mpeg", headers=HEADERS)
+            return JSONResponse(result, headers=HEADERS)
+        except VoiceError as exc:
+            return error(exc.code, exc.status)
+        except ContextError as exc:
+            return error("invalid", exc.status)
+        except (sqlite3.Error, InvalidToken, SettingsError, OSError, ValueError, TypeError):
+            return error("unavailable", 503)
+
     @relay.app.api_route("/app/elevenlabs", methods=["GET", "POST"])
     async def handle(request: Request):
         if not request.headers.get("authorization", "").startswith("Bearer "):

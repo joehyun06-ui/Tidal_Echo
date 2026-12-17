@@ -239,6 +239,11 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
         from .web_worlds import freeze
         from . import web_relationship
         value[web_relationship.META] = web_relationship.freeze(conn)
+        from . import web_voice_reply
+        if web_voice_reply.requested(text):
+            speech_revision = web_voice_reply.revision(conn)
+            if speech_revision:
+                value["voice_request"] = speech_revision
         world = freeze(conn, sid)
         if world:
             value["world"] = world
@@ -320,6 +325,14 @@ def prompt_parts(meta):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "voice_request" in value:
+        from .web_voice_reply import HINT
+        original = dict(value)
+        voice = original.pop("voice_request")
+        if value.get("version") != CURRENT_VERSION or type(voice) is not int or voice <= 0:
+            raise ContextError("context_snapshot_invalid", 409)
+        fixed, tail = prompt_parts({META_KEY: original})
+        return fixed, tail + "\n" + HINT
     if isinstance(value, dict) and "remarks" in value:
         from . import web_relationship
         if value.get("version") != CURRENT_VERSION:
