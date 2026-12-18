@@ -4,6 +4,8 @@ from hashlib import sha256
 import sqlite3
 import uuid
 
+from .trace_prose import repeats_reply
+
 
 @contextmanager
 def connect(path):
@@ -34,11 +36,18 @@ def initialize(conn):
             {when} BEGIN DELETE FROM thoughts WHERE message_id=OLD.id OR prompt_id=OLD.id; END""")
 
 
-def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None, summary=None):
+def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None,
+          summary=None, legacy_text=None):
     # Cross-process handoff. Only seal() can attach a completed, canonical reply.
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         initialize(conn)
+        # The legacy planner reads a shorter prefix and has no observation
+        # table. Still reject a changed prompt in the same write transaction.
+        if legacy_text is not None and not conn.execute(
+                "SELECT 1 FROM messages WHERE id=? AND substr(text,1,1800)=?",
+                (mid, legacy_text)).fetchone():
+            return
         if expected_text is not None:
             if not conn.execute("""SELECT 1 FROM messages m JOIN trace_observations j ON j.mid=m.id
                     WHERE m.id=? AND j.sid=? AND substr(m.text,1,4000)=? AND j.writing='valid'""",
@@ -62,8 +71,16 @@ def seal(conn, reply_id, meta):
         if meta["finish_reason"] != "completed":
             conn.execute("DELETE FROM thoughts WHERE " + where, args)
             return
-        row = conn.execute("SELECT id FROM thoughts WHERE " + where, args).fetchone()
+        row = conn.execute("SELECT id,content,summary FROM thoughts WHERE " + where, args).fetchone()
         if row:
+            # Both inline and separate writers have the canonical answer only
+            # here. Discard a duplicate, never edit or retry the spoken reply.
+            answer = conn.execute("SELECT text FROM messages WHERE id=?", (reply_id,)).fetchone()
+            if not answer or repeats_reply(row[1], answer[0]):
+                conn.execute("DELETE FROM thoughts WHERE id=?", (row[0],))
+                return
+            if repeats_reply(row[2], answer[0]):
+                conn.execute("UPDATE thoughts SET summary=NULL WHERE id=?", (row[0],))
             conn.execute("UPDATE thoughts SET message_id=? WHERE id=?", (reply_id, row[0]))
             conn.execute("UPDATE messages SET meta=json_set(meta,'$.thought_id',?) WHERE id=?", (row[0], reply_id))
     except sqlite3.Error:

@@ -13,6 +13,7 @@ import time
 
 from . import trace_journal as journal
 from .inner_trace import LIMIT
+from .trace_prose import REACTION, SYNOPSIS, validated_summary
 from .thought_store import stage
 from .trace_state import AXES
 
@@ -134,9 +135,9 @@ class Inline:
                      '键限' + ",".join(AXES) + '。')
         return (
             '【本轮心迹】仅在最终回复开头写一行<gt-heart>{"voice":"心声","summary":"概括"}</gt-heart>，'
-            '换行后照常用原语言回复，正文必写。'
-            f'心声是可公开的简体中文第一人称角色片段，取当前话题一个细节，允许留空，至多{limit}字。'
-            '不写推理、策略、工具或虚构往事。概括至多40字。' + notes + self.direction
+            '换行后照常用原语言回复，正文必写。心迹可公开展示，段落换行在 JSON 内写成 \\n。\n'
+            + REACTION + f'只设上限，至多{limit}字。\n' + SYNOPSIS + notes
+            + ('\n仅供正式回复参考。' + self.direction if self.direction else '')
         )
 
     def finish(self, raw):
@@ -152,7 +153,7 @@ class Inline:
         return body
 
     def _record(self, header):
-        from .trace_engine import clean, grounded, validate_voice, validated_summary
+        from .trace_engine import clean, grounded, validate_voice
         state, plan, extra = self.state, self.plan, self.extra
         item = self.events[-1]
         status, writing = 'rules', 'empty'
