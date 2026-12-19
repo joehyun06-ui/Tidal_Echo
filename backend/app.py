@@ -87,7 +87,7 @@ except Exception:  # a missing lib must not stop the relay from starting
 
 
 # --- identity (parameterized — set these to your own names) ----------------
-AI_NAME = os.environ.get("RELAY_AI_NAME", "AI")          # AI companion's display name (push title, narration)
+AI_NAME = os.environ.get("RELAY_AI_NAME", "晏川")        # AI companion's display name (push title, narration)
 HUMAN_NAME = os.environ.get("RELAY_HUMAN_NAME", "对方")   # how the AI is told about you in voice/call narration
 
 # --- core config / secrets (all from env) ----------------------------------

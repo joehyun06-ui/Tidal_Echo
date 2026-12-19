@@ -138,6 +138,16 @@ class ContinuationTests(unittest.TestCase):
         for included in ('visible project','synthetic text','附件未带入',f'消息 #{mid}') :self.assertIn(included,text)
         for excluded in ('disabled name','other conversation','private.invalid','secret'):self.assertNotIn(excluded,text)
         self.assertEqual(value['sources'],[{'message_id':mid,'truncated':False}]);self.assertFalse(value['partial'])
+    def test_continuation_names_only_apply_to_labels(self):
+        context.save(self.db, 'a', {'revision': 0, 'config': {**context.defaults(), 'assistant_name': '微光'}})
+        self.message('原文中的 AI 和对方')
+        reply = self.message('正文里的阿晏')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE messages SET direction='out', kind='reply' WHERE id=?", (reply,))
+        text = preview(self.db, 'a', '自定标题')['text']
+        self.assertIn('晏川的称呼：微光', text)
+        self.assertIn(' · 我]\n原文中的 AI 和对方', text)
+        self.assertIn(f'[消息 #{reply} · 2026-10-12T00:00:00Z · 晏川]\n正文里的阿晏', text)
     def test_utf16_budget_omission_and_newest_first_selection(self):
         config={**context.defaults(),**{k:'😀'*limit for k,limit in context.TEXT_LIMITS.items() if k!='timezone'}}
         context.save(self.db,'a',{'revision':0,'config':config})

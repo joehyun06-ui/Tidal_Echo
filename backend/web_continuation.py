@@ -18,7 +18,7 @@ def preview(path, sid, title):
     values = {**(state or {}), **(persona or {})}
     fields = [('mode','聊天模式'),('recent','最近的事'),('project','项目进度'),('agreements','本窗约定'),
               ('unresolved','未解决问题'),('short_term','短期状态'),('identity','核心身份'),
-              ('user_name','我的称呼'),('assistant_name','对方称呼'),('relationship','关系设定'),
+              ('user_name','我的称呼'),('assistant_name','晏川的称呼'),('relationship','关系设定'),
               ('tone','语气偏好'),('avoid','避免的表达')]
     units=lambda value:len(value.encode('utf-16-le'))//2
     # Preserve whole fields and label any omission, including all-astral settings.
@@ -47,7 +47,7 @@ def preview(path, sid, title):
         cut=len(row['text'])>1000
         if cut: content+='\n[本条仅摘录前 1000 字]'
         if isinstance(meta,dict) and meta.get('attachments'): content+='\n[附件未带入，请回原会话查看]'
-        entry=f"[消息 #{row['id']} · {row['ts']} · {'我' if row['direction']=='in' else '对方'}]\n{content}"
+        entry=f"[消息 #{row['id']} · {row['ts']} · {'我' if row['direction']=='in' else '晏川'}]\n{content}"
         if units(entry)>budget:
             truncated=True;break
         budget-=units(entry)+2;excerpts.append(entry);sources.append({'message_id':row['id'],'truncated':cut})
