@@ -1,7 +1,6 @@
 """Fail-closed routing guard for autonomous wake chat delivery.
 
-Autonomous wake is an ordinary/API surface. It must never inherit whichever Web
-session happens to be active and, under P3, it must never target any Web session
+API wake must never inherit whichever Web session happens to be active or target a session
 whose durable provider authority is Codex -- even after that Codex session has been
 retired. Missing pre-P3 provider fields are reconciled only against durable Codex
 store history; UI titles and presentation-level ``pinned`` metadata are never used.
@@ -30,6 +29,38 @@ class AutonomousWakeSessionError(RuntimeError):
     def __init__(self, category: str):
         super().__init__(category)
         self.category = category
+
+
+def selected_wake_version(conn: sqlite3.Connection, session: str) -> str:
+    """Follow only the pinned conversation's persisted choice in the caller's transaction."""
+    if not session:
+        return session
+    tables = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' "
+        "AND name IN ('web_message_versions','web_version_selections')"
+    ).fetchone()[0]
+    if not tables:  # Legacy relay, before any version support.
+        return session
+    if tables != 2:
+        raise AutonomousWakeSessionError("autonomous_wake_session_guard_unavailable")
+
+    from .web_session_context import root_id
+
+    root = root_id(conn, session)
+    row = conn.execute(
+        "SELECT version_id FROM web_version_selections WHERE root_id=?", (root,)
+    ).fetchone()
+    if row is None:
+        return session
+    chosen = row[0]
+    if not isinstance(chosen, str) or not _API_SESSION_RE.fullmatch(chosen):
+        raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
+    if chosen != root and not conn.execute(
+        "SELECT 1 FROM web_message_versions WHERE root_id=? AND version_id=? "
+        "AND mode IN ('edit','regenerate')", (root, chosen)
+    ).fetchone():
+        raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
+    return chosen
 
 
 def _generation_enabled(environ: Mapping[str, str]) -> bool:

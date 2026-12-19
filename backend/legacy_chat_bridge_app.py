@@ -160,7 +160,10 @@ async def autonomous_wake_out(request: Request):
         meta["model"] = model
     if api_session:
         meta["api_session"] = api_session
-    msg = relay_app.save_message("out", "reply", message, meta)
+    try:
+        msg = relay_app.save_message("out", "reply", message, meta)
+    except autonomous_wake_session_guard.AutonomousWakeSessionError as error:
+        return _error(409, error.category)
 
     await relay_app.broadcast(relay_app.app_subs, {"type": "typing", "active": False})
     await relay_app.broadcast(relay_app.app_subs, relay_app.app_payload(msg))

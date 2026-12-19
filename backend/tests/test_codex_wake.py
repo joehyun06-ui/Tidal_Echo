@@ -15,12 +15,14 @@ from fastapi import FastAPI, HTTPException
 
 from backend import codex_generation_store as store
 from backend import codex_wake as wake
+from backend import web_message_versions as versions
 from backend import web_nest as nest
 from backend.tests import test_private_inline as inline
 from backend.tests.test_autonomous_wake_canonical_relay import compat
+from backend.web_session_provider_authority import WebSessionProviderAuthority
 
 worker = compat.worker
-SID = "wake-native"
+SID = "codex-fork-" + "a" * 32
 TOKEN = "local-credential-for-a-loopback-test-only"
 RUN = "sinus-v1-codex-test"
 HELLO = "我刚想到，你上次没说完的那页，后来读完了吗？"
@@ -151,6 +153,104 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
                 "SELECT text,meta FROM messages WHERE json_extract(meta,'$.autonomous')=1"
             ).fetchall()
 
+    def select_regeneration(self):
+        # The fixture already has a pinned original and a live second native thread.
+        authority = WebSessionProviderAuthority(self.legacy)
+        edge = versions.prepare(authority, "source", dict(
+            request_id="a" * 32, message_id=4, mode="regenerate"
+        ), relay_db=self.relay)
+        self.assertEqual(edge["version_id"], SID)
+        self.legacy.cfg["sessions"].append({"id": SID, "provider": "codex"})
+        self.cfg.write_text(json.dumps(self.legacy.cfg))
+        self.select(sid="source", rev=1)
+        versions.finish(authority, SID, relay_db=self.relay, select=True)
+        return authority
+
+    async def test_wake_tracks_regeneration_and_preserves_both_histories(self):
+        authority = self.select_regeneration()
+        self.assertEqual(wake.settings(self.relay)["target"]["sid"], "source")
+        self.assertEqual(wake.target(self.relay)["sid"], SID)
+        with wake.connection(self.relay) as db:
+            before = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+        await self.run_wake()
+        self.assertIn("上回我只读到了中间", str(self.requests[-1]))
+        self.assertNotIn("typo", str(self.requests[-1]))
+        ((text, raw),) = self.outgoing()
+        self.assertEqual((text, json.loads(raw)["api_session"]), (HELLO, SID))
+        for sid in ("source", SID):
+            versions.select_version(authority, "source", {"version_id": sid}, relay_db=self.relay)
+            self.assertEqual(wake.target(self.relay)["sid"], sid)
+        with wake.connection(self.relay) as db:
+            after = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+        self.assertEqual(after[:-1], before)
+        self.assertEqual(after[-1]["text"], HELLO)
+        await self.send("还没读完。")
+        self.assertIn(HELLO, str(self.requests[-1]["input"]))
+
+    async def test_version_switch_interrupts_native_generation(self):
+        authority = self.select_regeneration()
+        cancelled = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with patch("backend.web_codex_rewrite.generate", side_effect=hold):
+            await asyncio.wait_for(self.run_wake(), 5)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(self.runtime.wake_slot.locked())
+        self.delivery.assert_not_called()
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_version_switch_after_decision_blocks_the_final_write(self):
+        authority = self.select_regeneration()
+        prepared = await compat._canonical_delivery_bridge(
+            self.http, self.config, {"op": "prepare", "run_id": RUN}
+        )
+        decision, model = await worker._decide(prepared, self.config, worker.sinus_wake.WakeState())
+        versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+        body = dict(message=decision.message, model=model, run_id=RUN)
+        with self.assertRaisesRegex(RuntimeError, "active_session_changed"):
+            await compat._canonical_delivery_bridge(self.http, self.config, dict(body, op="deliver"))
+        for sid in (SID, "source"):
+            r = await self.http.post("/internal/autonomous-wake/codex/out",
+                                    json=dict(body, api_session=sid), headers={"x-internal-token": TOKEN})
+            self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.outgoing(), [])
+        self.delivery.assert_not_called()
+
+    async def test_version_switch_revokes_a_pending_inbox_note(self):
+        authority = self.select_regeneration()
+        nest.save(self.relay, {"op": "giving", "rev": 0, "value": True})
+        prepared = await compat._canonical_delivery_bridge(
+            self.http, self.config, {"op": "prepare", "run_id": RUN}
+        )
+        try:
+            ticket = wake.web_nest_gifts.offer(
+                self.relay, SID, run_id=RUN, last_event=compat._native[RUN]["last"]
+            )
+            self.assertIsNotNone(ticket)
+            versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+            self.assertFalse(wake.web_nest_gifts.commit(ticket, QUIET["gift"]))
+            with self.assertRaises(ValueError):
+                prepared["_nest_save"](QUIET["gift"])
+            self.assertEqual(nest.read(self.relay, "note", "")["items"], [])
+        finally:
+            compat._clear_run(RUN)
+
+    async def test_unrelated_selection_never_falls_back_to_original_or_api(self):
+        self.select_regeneration()
+        with wake.connection(self.relay, True) as db:
+            db.execute("UPDATE web_version_selections SET version_id='normal' WHERE root_id='source'")
+        await self.run_wake()
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.outgoing(), [])
+        self.delivery.assert_not_called()
+        self.assertEqual(self.select("paused", "", 2)["target"]["mode"], "paused")
+
     async def test_native_delivery_real_app_server_and_dedup(self):
         await self.run_wake()
         self.assertEqual(len(self.requests), 2)
@@ -229,6 +329,7 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.relay_app.push_to_all.assert_not_called()
 
     async def test_silent_gift_is_local_and_optional(self):
+        self.select_regeneration()
         nest.save(self.relay, {"op": "giving", "rev": 0, "value": True})
         self.output = QUIET
         await self.run_wake()
@@ -241,6 +342,7 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         (letter,) = nest.read(self.relay, "note", "")["items"]
         self.assertEqual(letter["text"], "")
         self.assertEqual(letter["source"]["sessionId"], SID)
+        self.assertEqual(letter["source"]["conversationId"], "source")
         self.assertEqual(
             nest.save(self.relay, {"op": "view", "rev": 1, "id": letter["id"]})["item"]["text"], NOTE
         )

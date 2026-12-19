@@ -67,14 +67,14 @@ def _parse_utc(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _active_api_session() -> str:
-    """Return the stable autonomous-wake target, never the active Web window."""
+def _active_api_session(version: str = "") -> str:
+    """Resolve the configured API target or validate its selected alternative."""
     try:
         from examples import api_loop
 
         return autonomous_wake_session_guard.select_wake_api_session(
             api_loop.session_rows(),
-            os.environ,
+            {**os.environ, "AUTONOMOUS_WAKE_API_SESSION": version} if version else os.environ,
         )
     except autonomous_wake_session_guard.AutonomousWakeSessionError as error:
         raise RuntimeError(error.category) from None
@@ -96,7 +96,11 @@ def _canonical_context() -> dict[str, Any]:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN")
         if active_session:
+            chosen = autonomous_wake_session_guard.selected_wake_version(conn, active_session)
+            if chosen != active_session:
+                active_session = _active_api_session(chosen)
             rows = conn.execute(
                 """SELECT id,ts,direction,kind,text,meta
                    FROM messages

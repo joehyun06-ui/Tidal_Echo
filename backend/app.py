@@ -535,6 +535,12 @@ def init_db() -> None:
 def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
     ts = meta.get("ts") or now_iso()
     with db() as conn:
+        if direction == "out" and meta.get("source") == "autonomous_wake":
+            from backend.autonomous_wake_session_guard import AutonomousWakeSessionError, selected_wake_version
+            conn.execute("BEGIN IMMEDIATE")
+            sid = meta.get("api_session", "")
+            if selected_wake_version(conn, sid) != sid:
+                raise AutonomousWakeSessionError("active_session_changed")
         # API inputs use Store.accept. Only a fresh, context-admitted Web input
         # for the native path can consume a pending single-message selection here.
         if (direction == "in" and kind == "user" and meta.get("channel") == "web"

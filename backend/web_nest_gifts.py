@@ -55,6 +55,8 @@ def anchor(db, sid, mid, native, last_event, reply=None):
     else:
         # Check the latest event again inside the write transaction. A new reply
         # or input while the worker was deciding invalidates its quiet note.
+        from .autonomous_wake_session_guard import selected_wake_version
+        check(selected_wake_version(db, sid) == sid)
         latest = db.execute("""SELECT id FROM messages WHERE direction IN ('in','out')
             AND json_extract(meta,'$.api_session')=? ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
         check(latest and latest[0] == last_event)

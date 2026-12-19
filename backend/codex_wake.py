@@ -42,9 +42,18 @@ def selection(db):
     return dict(row)
 
 
+def effective_selection(db):
+    # Keep the visible conversation in settings. Bind each run to a concrete
+    # version so a switch invalidates its ticket, including at final commit.
+    pref = selection(db)
+    if pref["mode"] == "codex":
+        pref["sid"] = guard.selected_wake_version(db, pref["sid"])
+    return pref
+
+
 def target(path):
     with connection(path) as db:
-        return selection(db)
+        return effective_selection(db)
 
 
 def pin(sid):
@@ -132,7 +141,7 @@ def snapshot(db, pref, floor):
     """Recheck the version, native binding, and exact public tail on every boundary."""
     check(
         os.environ.get("AUTONOMOUS_WAKE_ENABLED") == "true"
-        and pref == selection(db)
+        and pref == effective_selection(db)
         and pref["mode"] == "codex"
         and type(floor) is int
         and 0 <= floor <= 86400
