@@ -153,9 +153,13 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
                 "SELECT text,meta FROM messages WHERE json_extract(meta,'$.autonomous')=1"
             ).fetchall()
 
-    def select_regeneration(self):
+    async def select_regeneration(self):
         # The fixture already has a pinned original and a live second native thread.
         authority = WebSessionProviderAuthority(self.legacy)
+        with wake.connection(self.relay, True) as db:
+            db.execute("""UPDATE messages SET meta=json_set(meta,'$.channel','web','$.source','relay')
+                          WHERE id IN (1,3,5)""")
+            db.execute("UPDATE messages SET text=? WHERE id=3", ("上回我只读到了中间。",))
         edge = versions.prepare(authority, "source", dict(
             request_id="a" * 32, message_id=4, mode="regenerate"
         ), relay_db=self.relay)
@@ -164,22 +168,36 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.cfg.write_text(json.dumps(self.legacy.cfg))
         self.select(sid="source", rev=1)
         versions.finish(authority, SID, relay_db=self.relay, select=True)
+        # The first question on SID is the automatic resubmission, then a real follow-up.
+        self.assertEqual(wake.target(self.relay)["sid"], "source")
+        await self.send("这是昨晚在新版本发的。")
+        self.assertEqual(wake.target(self.relay)["sid"], SID)
         return authority
 
-    async def test_wake_tracks_regeneration_and_preserves_both_histories(self):
-        authority = self.select_regeneration()
+    def send_on_original(self):
+        with wake.connection(self.relay, True) as db:
+            db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
+                       (store.now_iso(), "回到原版继续聊。", json.dumps(
+                           dict(api_session="source", channel="web", source="relay", user="human"))))
+        self.assertEqual(wake.target(self.relay)["sid"], "source")
+
+    async def test_search_keeps_wake_on_last_send_and_preserves_both_histories(self):
+        authority = await self.select_regeneration()
+        versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
         self.assertEqual(wake.settings(self.relay)["target"]["sid"], "source")
         self.assertEqual(wake.target(self.relay)["sid"], SID)
         with wake.connection(self.relay) as db:
             before = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
         await self.run_wake()
-        self.assertIn("上回我只读到了中间", str(self.requests[-1]))
-        self.assertNotIn("typo", str(self.requests[-1]))
+        self.assertIn("这是昨晚在新版本发的", str(self.requests[-1]))
+        self.assertNotIn("later", str(self.requests[-1]["input"]))
         ((text, raw),) = self.outgoing()
         self.assertEqual((text, json.loads(raw)["api_session"]), (HELLO, SID))
+        self.assertEqual(versions.public_state(authority, relay_db=self.relay)["selections"],
+                         [{"root_id": "source", "version_id": "source"}])
         for sid in ("source", SID):
             versions.select_version(authority, "source", {"version_id": sid}, relay_db=self.relay)
-            self.assertEqual(wake.target(self.relay)["sid"], sid)
+            self.assertEqual(wake.target(self.relay)["sid"], SID)
         with wake.connection(self.relay) as db:
             after = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
         self.assertEqual(after[:-1], before)
@@ -187,12 +205,14 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         await self.send("还没读完。")
         self.assertIn(HELLO, str(self.requests[-1]["input"]))
 
-    async def test_version_switch_interrupts_native_generation(self):
-        authority = self.select_regeneration()
+    async def test_only_a_send_on_another_version_interrupts_native_generation(self):
+        authority = await self.select_regeneration()
         cancelled = asyncio.Event()
 
         async def hold(*args, **kwargs):
             versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+            self.assertEqual(wake.target(self.relay)["sid"], SID)
+            self.send_on_original()
             try:
                 await asyncio.Event().wait()
             finally:
@@ -205,13 +225,15 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.delivery.assert_not_called()
         self.assertEqual(self.outgoing(), [])
 
-    async def test_version_switch_after_decision_blocks_the_final_write(self):
-        authority = self.select_regeneration()
+    async def test_send_on_other_version_after_decision_blocks_the_final_write(self):
+        authority = await self.select_regeneration()
         prepared = await compat._canonical_delivery_bridge(
             self.http, self.config, {"op": "prepare", "run_id": RUN}
         )
         decision, model = await worker._decide(prepared, self.config, worker.sinus_wake.WakeState())
         versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+        wake.ready_to_send(self.relay, compat._native[RUN], model, decision.message)
+        self.send_on_original()
         body = dict(message=decision.message, model=model, run_id=RUN)
         with self.assertRaisesRegex(RuntimeError, "active_session_changed"):
             await compat._canonical_delivery_bridge(self.http, self.config, dict(body, op="deliver"))
@@ -222,8 +244,8 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.outgoing(), [])
         self.delivery.assert_not_called()
 
-    async def test_version_switch_revokes_a_pending_inbox_note(self):
-        authority = self.select_regeneration()
+    async def test_send_on_another_version_revokes_a_pending_inbox_note(self):
+        authority = await self.select_regeneration()
         nest.save(self.relay, {"op": "giving", "rev": 0, "value": True})
         prepared = await compat._canonical_delivery_bridge(
             self.http, self.config, {"op": "prepare", "run_id": RUN}
@@ -234,6 +256,7 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(ticket)
             versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
+            self.send_on_original()
             self.assertFalse(wake.web_nest_gifts.commit(ticket, QUIET["gift"]))
             with self.assertRaises(ValueError):
                 prepared["_nest_save"](QUIET["gift"])
@@ -241,14 +264,17 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         finally:
             compat._clear_run(RUN)
 
-    async def test_unrelated_selection_never_falls_back_to_original_or_api(self):
-        self.select_regeneration()
+    async def test_unrelated_window_and_stale_view_cannot_redirect_wake(self):
+        await self.select_regeneration()
         with wake.connection(self.relay, True) as db:
             db.execute("UPDATE web_version_selections SET version_id='normal' WHERE root_id='source'")
+            db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
+                       (store.now_iso(), "OTHER-WINDOW", json.dumps(
+                           dict(api_session="normal", channel="web", source="relay"))))
         await self.run_wake()
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.outgoing(), [])
-        self.delivery.assert_not_called()
+        ((_, raw),) = self.outgoing()
+        self.assertEqual(json.loads(raw)["api_session"], SID)
+        self.assertNotIn("OTHER-WINDOW", str(self.requests[-1]))
         self.assertEqual(self.select("paused", "", 2)["target"]["mode"], "paused")
 
     async def test_native_delivery_real_app_server_and_dedup(self):
@@ -329,7 +355,8 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.relay_app.push_to_all.assert_not_called()
 
     async def test_silent_gift_is_local_and_optional(self):
-        self.select_regeneration()
+        authority = await self.select_regeneration()
+        versions.select_version(authority, "source", {"version_id": "source"}, relay_db=self.relay)
         nest.save(self.relay, {"op": "giving", "rev": 0, "value": True})
         self.output = QUIET
         await self.run_wake()

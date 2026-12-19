@@ -31,8 +31,33 @@ class AutonomousWakeSessionError(RuntimeError):
         self.category = category
 
 
+def _regeneration_replay(conn, sid, mid, parent, point):
+    """A retry can resubmit the original question as a real relay row."""
+    # Only the first fresh turn can be a replay. A saved rewrite already has a
+    # fresh answer. Count earlier turns even if they have since been hidden.
+    if conn.execute(
+        """SELECT 1 FROM messages WHERE id>? AND id<? AND kind IN ('user','voice','reply')
+           AND json_extract(meta,'$.api_session')=?
+           AND json_extract(meta,'$.branch_origin') IS NULL
+           AND NOT coalesce(json_extract(meta,'$.version_copy'),0)
+           ORDER BY id DESC LIMIT 1""", (point, mid, sid)
+    ).fetchone():
+        return False
+    # A failed retry can leave an empty version in which the user sends a
+    # different first question. Compare only with this fork's parent prompt.
+    row = conn.execute(
+        """SELECT p.text=m.text AND coalesce(json_extract(p.meta,'$.attachments'),'[]')
+                                    =coalesce(json_extract(m.meta,'$.attachments'),'[]')
+           FROM messages p JOIN messages m ON m.id=?
+           WHERE p.id<=? AND p.direction='in' AND p.kind IN ('user','voice')
+             AND json_extract(p.meta,'$.api_session')=?
+           ORDER BY p.id DESC LIMIT 1""", (mid, point, parent)
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def selected_wake_version(conn: sqlite3.Connection, session: str) -> str:
-    """Follow only the pinned conversation's persisted choice in the caller's transaction."""
+    """Route by the last committed Web send in this conversation, never its viewing state."""
     if not session:
         return session
     tables = conn.execute(
@@ -47,20 +72,41 @@ def selected_wake_version(conn: sqlite3.Connection, session: str) -> str:
     from .web_session_context import root_id
 
     root = root_id(conn, session)
-    row = conn.execute(
-        "SELECT version_id FROM web_version_selections WHERE root_id=?", (root,)
-    ).fetchone()
-    if row is None:
+    if not conn.execute("SELECT 1 FROM web_message_versions WHERE root_id=? LIMIT 1", (root,)).fetchone():
         return session
-    chosen = row[0]
-    if not isinstance(chosen, str) or not _API_SESSION_RE.fullmatch(chosen):
-        raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
-    if chosen != root and not conn.execute(
-        "SELECT 1 FROM web_message_versions WHERE root_id=? AND version_id=? "
-        "AND mode IN ('edit','regenerate')", (root, chosen)
-    ).fetchone():
-        raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
-    return chosen
+
+    # Relay ids order committed sends across all versions, including those from
+    # before this policy. No preference write, migration or client clock needed.
+    # Limit each lookup to one candidate, even when a long, unrelated history
+    # separates the newest send from the previous one.
+    through = conn.execute("SELECT max(id) FROM messages").fetchone()[0]
+    while through:
+        row = conn.execute(
+            """SELECT m.id, json_extract(m.meta,'$.api_session'), v.mode, v.parent_id, v.message_id
+               FROM messages m LEFT JOIN web_message_versions v
+                 ON v.version_id=json_extract(m.meta,'$.api_session')
+               WHERE m.id<=? AND m.direction='in' AND m.kind IN ('user','voice')
+                 AND (json_extract(m.meta,'$.api_session')=? OR v.root_id=?)
+                 AND json_extract(m.meta,'$.channel')='web' AND json_extract(m.meta,'$.source')='relay'
+                 AND json_extract(m.meta,'$.web_deleted') IS NULL
+                 AND json_extract(m.meta,'$.branch_origin') IS NULL
+                 AND NOT coalesce(json_extract(m.meta,'$.version_copy'),0)
+                 AND NOT coalesce(json_extract(m.meta,'$.autonomous'),0)
+               ORDER BY m.id DESC LIMIT 1""", (through, root, root)
+        ).fetchone()
+        if not row:
+            break
+        mid, sid, mode, parent, point = row
+        if not isinstance(sid, str) or not _API_SESSION_RE.fullmatch(sid):
+            raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
+        if sid != root:
+            if mode not in ("edit", "regenerate") or root_id(conn, parent) != root:
+                raise AutonomousWakeSessionError("autonomous_wake_target_invalid")
+            if mode == "regenerate" and _regeneration_replay(conn, sid, mid, parent, point):
+                through = mid - 1
+                continue
+        return sid
+    raise AutonomousWakeSessionError("no_canonical_user_context")
 
 
 def _generation_enabled(environ: Mapping[str, str]) -> bool:

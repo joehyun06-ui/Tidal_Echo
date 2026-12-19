@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from contextlib import closing
 
 from backend.tests._support import NoNetworkMixin, load_app, request
 
@@ -45,6 +46,39 @@ class WebSendReceiptTests(NoNetworkMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
         with self.module.db() as conn:
             self.assertEqual(conn.execute('SELECT count(*) FROM messages').fetchone()[0], 0)
+
+    async def test_wake_follows_only_committed_sends_even_after_reopening_search_results(self):
+        from backend import web_message_versions as versions
+        from backend.autonomous_wake_session_guard import selected_wake_version
+
+        async def post(sid, text, expected=200, **extra):
+            result = await request(self.module, "POST", "/app/send", headers=self.auth,
+                                   json=dict(session_id=sid, text=text, **extra))
+            self.assertEqual(result.status_code, expected)
+            return result.json().get("id")
+
+        def target():
+            with self.module.db() as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                return selected_wake_version(db, "a")
+
+        mid = await post("a", "original")
+        with closing(versions.connect(self.module.DB_PATH)) as db, db:
+            db.execute("INSERT INTO web_message_versions VALUES ('edit','a','a','edit',?,?,?)", (mid,) * 3)
+            db.execute("INSERT INTO web_version_selections VALUES ('a','edit')")
+        self.assertEqual(target(), "a")
+        await post("edit", "changed", client_request_id=self.rid)
+        with self.module.db() as db:
+            db.execute("UPDATE web_version_selections SET version_id='a'")
+        self.assertEqual(target(), "edit")
+        await post("a", "rejected", 400, client_request_id="invalid")
+        await post("elsewhere", "unrelated")
+        self.assertEqual(target(), "edit")
+        await post("a", "back here")
+        with self.module.db() as db:
+            db.execute("UPDATE web_version_selections SET version_id='edit'")
+        self.assertEqual(target(), "a")
 
     async def test_old_clients_and_authentication_remain_compatible(self):
         denied = await request(self.module, 'POST', '/app/send', json={'text': 'synthetic', 'client_request_id': self.rid})

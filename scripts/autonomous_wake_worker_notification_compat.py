@@ -68,7 +68,7 @@ def _parse_utc(value: object) -> datetime | None:
 
 
 def _active_api_session(version: str = "") -> str:
-    """Resolve the configured API target or validate its selected alternative."""
+    """Resolve the configured API target or validate the last send's version."""
     try:
         from examples import api_loop
 
@@ -106,6 +106,7 @@ def _canonical_context() -> dict[str, Any]:
                    FROM messages
                    WHERE direction IN ('in','out')
                      AND json_extract(meta, '$.api_session') = ?
+                     AND json_extract(meta, '$.web_deleted') IS NULL
                    ORDER BY id DESC LIMIT 120""",
                 (active_session,),
             ).fetchall()

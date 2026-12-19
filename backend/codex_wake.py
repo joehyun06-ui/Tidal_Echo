@@ -43,8 +43,8 @@ def selection(db):
 
 
 def effective_selection(db):
-    # Keep the visible conversation in settings. Bind each run to a concrete
-    # version so a switch invalidates its ticket, including at final commit.
+    # Pin the conversation in settings. A send on a different version
+    # invalidates this run even at final commit. Browsing never does.
     pref = selection(db)
     if pref["mode"] == "codex":
         pref["sid"] = guard.selected_wake_version(db, pref["sid"])
