@@ -6,19 +6,24 @@ question uses Responses API image content to restore history without a turn.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 import os
 import re
 import stat
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .codex_canary_ingress import CodexCanaryIngressError, read_web_message
+from .codex_canary_ingress import CodexCanaryIngressError, _connect_read_only, read_web_message
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 4
+# This window only covers the local relay -> job INSERT, never upload,
+# worker queueing time or inference. The relay stamps ts on the server.
+IMAGE_HANDOFF_WINDOW = dt.timedelta(seconds=60)
 _UPLOAD = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*uploads/(att-[A-Za-z0-9_-]{14}\.[A-Za-z0-9]{1,8})$")
 
 
@@ -48,6 +53,32 @@ class ImageMessageInput:
         return ([{"type": "text", "text": self.text}] if self.text else []) + [
             {"type": "localImage", "path": str(image.path)} for image in self.images
         ]
+
+
+def image_handoff_deadline(saved_at, meta):
+    from .continuity_context import web_image_prompt
+
+    if (meta.get("web_deleted") is not None or meta.get("version_copy") or meta.get("branch_origin")
+            or meta.get("api_generation_id") or meta.get("provider", "codex") != "codex"
+            or not meta.get("client_request_id") or not web_image_prompt(meta)):
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(saved_at)
+        return stamp + IMAGE_HANDOFF_WINDOW if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def admission_deadline(relay_db, mid, sid):
+    """Only called for a canonical image after the usual input checks."""
+    with closing(_connect_read_only(relay_db)) as conn:
+        row = conn.execute("SELECT ts,meta FROM messages WHERE id=?", (mid,)).fetchone()
+    if not row:
+        raise CodexCanaryIngressError("codex_canary_message_missing")
+    meta = json.loads(row["meta"])
+    if meta.get("api_session") != sid or meta.get("web_deleted") is not None:
+        raise CodexCanaryIngressError("codex_canary_input_contract_changed")
+    return image_handoff_deadline(row["ts"], meta)
 
 
 def _mime(data: bytes) -> str:

@@ -16,7 +16,7 @@ from typing import Mapping
 from . import codex_canary_ingress
 from . import codex_generation_provider_binding as provider_binding
 from . import codex_generation_store as store
-from .codex_generation_images import load_image_web_message
+from .codex_generation_images import ImageMessageInput, admission_deadline, load_image_web_message
 from .codex_generation_protocol import CodexGenerationProtocol, input_digest
 
 
@@ -142,6 +142,7 @@ class CodexCanaryController:
             raise CodexCanaryControllerError("codex_canary_session_unavailable")
         try:
             codex_canary_ingress.require_continuity_empty(continuity_status)
+            deadline = None
             if self.upload_dir is not None:
                 canonical_input = load_image_web_message(
                     self.relay_db, canonical_message_id=canonical_message_id,
@@ -149,6 +150,8 @@ class CodexCanaryController:
                     expected_text=ingress_text, include_context=True, allow_recording=True,
                 )
                 digest = input_digest(canonical_input)
+                if isinstance(canonical_input, ImageMessageInput):
+                    deadline = admission_deadline(self.relay_db, canonical_message_id, api_session)
             else:
                 digest = input_digest(ingress_text)
                 canonical_text = codex_canary_ingress.load_text_only_web_message(
@@ -168,6 +171,7 @@ class CodexCanaryController:
                 generation_id=generation_id,
                 client_message_id=client_message_id,
                 callback_identity=callback_identity,
+                admit_before=deadline,
             )
         except CodexCanaryControllerError:
             raise

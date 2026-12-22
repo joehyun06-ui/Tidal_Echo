@@ -389,6 +389,7 @@ def enqueue_job(
     generation_id: str,
     client_message_id: str,
     callback_identity: str,
+    admit_before: datetime | None = None,
 ) -> dict:
     api_session = _safe_id(api_session, "codex_generation_session_invalid")
     canonical_message_id = _safe_canonical_message_id(canonical_message_id)
@@ -409,6 +410,12 @@ def enqueue_job(
         if session is None or session["status"] != "active":
             conn.execute("ROLLBACK")
             raise CodexGenerationStoreError("codex_generation_session_not_pinned")
+        # Serialize the cutoff with the missing-image check. An existing
+        # receipt still takes the normal idempotency/identity checks below.
+        if admit_before is not None and datetime.now(timezone.utc) >= admit_before:
+            if not conn.execute("SELECT 1 FROM codex_generation_jobs WHERE canonical_message_id=?",
+                                (canonical_message_id,)).fetchone():
+                raise CodexGenerationStoreError("codex_image_not_queued")
         try:
             conn.execute(
                 """INSERT INTO codex_generation_jobs

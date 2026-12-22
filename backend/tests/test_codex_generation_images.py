@@ -1,5 +1,6 @@
 """Canonical uploads -> durable admission -> production worker -> App Server input."""
 import base64
+import datetime as dt
 import hashlib
 import json
 import sqlite3
@@ -160,6 +161,69 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((refused['id'], refused['status']), ('codex-gen-5','failed'))
             self.assertFalse(await self.runtime.worker.run_once())
             self.assertEqual(self.calls, [])
+
+    def stamp(self, mid, seconds_ago):
+        when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=seconds_ago)
+        with sqlite3.connect(self.relay) as conn:
+            conn.execute('UPDATE messages SET ts=? WHERE id=?', (when.isoformat(), mid))
+
+    async def test_lost_handoff_recovers_in_same_process_and_late_delivery_cannot_start(self):
+        sid = 'api-canary'
+        legacy = self.integration.legacy
+        legacy.check_internal_auth = lambda request: None
+        legacy.TRANSIENT_CONTINUITY_ENABLED = True
+        legacy.continuity_context = continuity_context
+        app = FastAPI()
+        install_loop(app, legacy, self.integration, self.runtime)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://loop') as client:
+            async def status():
+                result = await client.get('/loop/sessions/api-canary/generation')
+                self.assertEqual(result.status_code, 200)
+                return result.json()['generation']
+
+            for mid, caption in enumerate(('', '带配文'), 1):
+                # No handle_ingest or rejection: the forwarding request never arrived.
+                self.save(caption, mid=mid, client_request_id='web-request-'+str(mid))
+                self.stamp(mid, 55)
+                self.assertIsNone(await status())
+                self.stamp(mid, 61)
+                state = await status()
+                self.assertEqual((state['id'], state['status'], state['error']),
+                                 (f'codex-gen-{mid}', 'failed', 'codex_image_not_queued'))
+                self.assertTrue(state['terminal'])
+                with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, 'codex_image_not_queued'):
+                    await self.integration.handle_ingest({'id':mid,'session_id':sid,'text':caption})
+                self.assertFalse(await self.runtime.worker.run_once())
+                self.assertEqual(self.calls, [])
+
+            # A new send can proceed. The deadline must not affect an
+            # accepted job, even when its worker has not yet picked it up.
+            self.save(mid=3, client_request_id='next')
+            self.stamp(3, 0)
+            body = {'id':3, 'session_id':sid, 'text':''}
+            ack = await self.integration.handle_ingest(body)
+            self.stamp(3, 120)
+            self.assertEqual((await status())['status'], 'queued')
+            self.assertEqual((await self.integration.handle_ingest(body))['generation_id'], ack['generation_id'])
+            self.assertTrue(await self.runtime.worker.run_once())
+            self.assertEqual(len(self.calls), 1)
+            self.assertFalse(await self.runtime.worker.run_once())
+            self.assertEqual((await status())['status'], 'completed')
+            with sqlite3.connect(self.relay) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 3)
+
+    async def test_no_cutoff_for_text_copies_or_unrelated_inputs(self):
+        from backend.codex_generation_images import image_handoff_deadline
+        meta = dict(channel='web', source='relay', client_request_id='prompt', attachments=[self.attachment])
+        for extra in (dict(attachments=[]), dict(provider='api'), dict(api_generation_id='api-gen-1'),
+                      dict(client_request_id=None), dict(web_deleted=True), dict(version_copy=True),
+                      dict(branch_origin=1), dict(channel='telegram')):
+            self.assertIsNone(image_handoff_deadline('2026-01-01T00:00:00Z', {**meta, **extra}))
+        for timestamp in ('bad', None, '2026-01-01T00:00:00'):
+            self.assertIsNone(image_handoff_deadline(timestamp, meta))
+        self.save('test', attachments=[], client_request_id='plain')
+        ack = await self.integration.handle_ingest({'id':1,'session_id':'api-canary','text':'test'})
+        self.assertTrue(ack['queued'])
 
     async def test_image_replaced_or_missing_after_admission_never_dispatches(self):
         self.save('caption')

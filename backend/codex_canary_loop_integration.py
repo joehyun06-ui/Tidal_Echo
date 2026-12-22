@@ -121,7 +121,6 @@ class CodexCanaryLoopIntegration:
     def __init__(self, legacy, runtime) -> None:
         self.legacy = legacy
         self.runtime = runtime
-        self._started_at = dt.datetime.now(dt.timezone.utc)
         self._rejected_inputs = deque(maxlen=128)
         self._session_lock = RLock()
         historical = getattr(self.runtime.controller, "historical_provider", None)
@@ -286,7 +285,8 @@ class CodexCanaryLoopIntegration:
 
     def unqueued_image(self, conn, sid, latest):
         """Resolve the relay's human-only ACK without dispatching or changing history."""
-        from . import codex_generation_store as store, continuity_context
+        from . import codex_generation_store as store
+        from .codex_generation_images import image_handoff_deadline
 
         if latest and not latest["terminal"]:
             return None
@@ -299,22 +299,16 @@ class CodexCanaryLoopIntegration:
         ).fetchone()
         if not row or row["direction"] != "in" or row["kind"] != "user":
             return None
-        meta = json.loads(row["meta"])
-        if (meta.get("web_deleted") is not None or meta.get("version_copy") or meta.get("branch_origin")
-                or meta.get("api_generation_id") or meta.get("provider", "codex") != "codex"
-                or not meta.get("client_request_id") or not continuity_context.web_image_prompt(meta)):
+        cutoff = image_handoff_deadline(row["ts"], json.loads(row["meta"]))
+        if cutoff is None:
             return None
         mid = row["id"]
-        # A current-process ACK can race the in-flight handoff. Absence alone
-        # is never a failure. A previous process's in-memory forward cannot
-        # survive restart, and this process remembers explicit rejections.
-        if (sid, mid) not in self._rejected_inputs:
-            try:
-                if dt.datetime.fromisoformat(row["ts"]) >= self._started_at:
-                    return None
-            except (TypeError, ValueError):
-                return None
-        with closing(store.connect(self.runtime.controller.store_path)) as jobs:
+        if (sid, mid) not in self._rejected_inputs and dt.datetime.now(dt.timezone.utc) < cutoff:
+            return None
+        # A pre-deadline INSERT might still be committing. Take the same
+        # writer lock before checking for absence. No history or job writes.
+        with closing(store.connect(self.runtime.controller.store_path, timeout_seconds=0.25)) as jobs:
+            jobs.execute("BEGIN IMMEDIATE")
             if jobs.execute("SELECT 1 FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,)).fetchone():
                 return None
         return {"id": f"codex-gen-{mid}", "canonical_message_id": mid, "assistant_message_id": None,
