@@ -80,7 +80,7 @@ def recording_digest(attachments, upload_dir):
         raise error from None
 
 
-def verified_recording(row, meta, digest, upload_dir):
+def verified_recording(row, meta, digest, upload_dir, core_db=None):
     """Return the original model input, its transcript and the verified audio digest."""
     error = ForkError("rewrite_voice_transcript_unavailable")
     text = row["text"]
@@ -92,7 +92,7 @@ def verified_recording(row, meta, digest, upload_dir):
     if not bare.strip():
         raise error
     try:
-        background = prompt(meta)
+        background = prompt(meta, core_db)
     except ContextError:
         raise error from None
     prefixes = ("", background + "\n\n【当前用户消息】\n") if background else ("",)
@@ -107,18 +107,18 @@ def verified_recording(row, meta, digest, upload_dir):
     raise error
 
 
-def history_text(row, meta, digest, upload_dir):
-    return verified_recording(row, meta, digest, upload_dir)[0]
+def history_text(row, meta, digest, upload_dir, core_db=None):
+    return verified_recording(row, meta, digest, upload_dir, core_db)[0]
 
 
 def attachment_hash(attachment):
     return hashlib.sha256(json.dumps(attachment, sort_keys=True).encode()).hexdigest()
 
 
-def recording_for_resend(question, evidence, upload_dir, mode):
+def recording_for_resend(question, evidence, upload_dir, mode, core_db=None):
     """Bind only this recording to a fork. Receipts contain no audio or transcript."""
     meta = {**json.loads(question["meta"]), **evidence}
-    _, transcript, digest = verified_recording(question, meta, evidence.get(DIGEST_KEY), upload_dir)
+    _, transcript, digest = verified_recording(question, meta, evidence.get(DIGEST_KEY), upload_dir, core_db)
     recording = {"sha256": digest, "attachment_hash": attachment_hash(meta["attachments"][0])}
     if mode == "regenerate":
         recording["transcript_hash"] = hashlib.sha256(transcript.strip().encode()).hexdigest()

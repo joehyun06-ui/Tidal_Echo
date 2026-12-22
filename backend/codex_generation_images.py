@@ -172,7 +172,7 @@ def load_image_web_message(
     if include_context:
         from .web_session_context import prompt, ContextError
         try:
-            background = prompt(meta)
+            background = prompt(meta, relay_db)
         except ContextError:
             raise CodexCanaryIngressError("codex_canary_input_contract_changed") from None
         if background:

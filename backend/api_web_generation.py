@@ -104,7 +104,7 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
     from .web_history_budget import roll_history
     from .web_session_context import prompt_parts
     _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
-    fixed, tail = prompt_parts(meta)
+    fixed, tail = prompt_parts(meta, legacy.RELAY_DB)
     # Questions about voice delivery are text-only, but still need the app
     # capability to answer accurately. Leave frozen prompts and history intact.
     from . import web_voice_reply as voice

@@ -237,7 +237,10 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
         from .web_worlds import freeze
-        from . import web_relationship
+        from . import web_relationship, web_core_settings
+        refs = web_core_settings.freeze(conn, text)
+        if refs is not None:
+            value["core_refs"] = refs
         value[web_relationship.META] = web_relationship.freeze(conn)
         from . import web_voice_reply
         if web_voice_reply.requested(text):
@@ -320,11 +323,23 @@ def _compact_parts(value):
     return fixed, "接收时间，勿推断作息或情绪。" + _json(clock)
 
 
-def prompt_parts(meta):
+def prompt_parts(meta, core_db=None):
     """Stable user preferences and a turn-local tail. Never elevate either role."""
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "core_refs" in value:
+        from . import web_core_settings
+        if value.get("version") != CURRENT_VERSION:
+            raise ContextError("context_snapshot_invalid", 409)
+        original = dict(value)
+        refs = original.pop("core_refs")
+        fixed, tail = prompt_parts({META_KEY: original})
+        try:
+            preferences, skill = web_core_settings.render(core_db, refs)
+        except (web_core_settings.Error, sqlite3.Error, OSError):
+            raise ContextError("context_snapshot_invalid", 409) from None
+        return fixed + "\n" + preferences, tail + "\n" + skill
     if isinstance(value, dict) and "voice_request" in value:
         from .web_voice_reply import HINT
         original = dict(value)
@@ -370,5 +385,5 @@ def prompt_parts(meta):
             "时间间隔来自真实记录，不据此推断睡眠、情绪或未记录的活动。\n" + serialized + "\n【本轮上下文结束】")
 
 
-def prompt(meta):
-    return "\n".join(part for part in prompt_parts(meta) if part)
+def prompt(meta, core_db=None):
+    return "\n".join(part for part in prompt_parts(meta, core_db) if part)

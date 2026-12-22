@@ -763,8 +763,8 @@ def app_payload(msg: dict) -> dict:
     # Relationship snapshots belong to the generation receipt. Never copy them
     # into chat history or SSE. The owner reads current names via /app/relationship.
     frozen = meta.get("web_context_v1") if isinstance(meta, dict) else None
-    if isinstance(frozen, dict) and "remarks" in frozen:
-        meta = {**meta, "web_context_v1": {k: v for k, v in frozen.items() if k != "remarks"}}
+    if isinstance(frozen, dict) and ("remarks" in frozen or "core_refs" in frozen):
+        meta = {**meta, "web_context_v1": {k: v for k, v in frozen.items() if k not in ("remarks", "core_refs")}}
     if msg["kind"] == "thinking":
         # Preserve the pagination cursor even for legacy, unclassified rows.
         meta = meta if isinstance(meta, dict) else {}

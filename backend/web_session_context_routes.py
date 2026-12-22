@@ -99,9 +99,10 @@ def install_relay(relay):
     web_relationship_routes.install_relay(relay)
     web_moment_routes.install_relay(relay)
     web_private_room_routes.install_relay(relay)
-    from . import web_nest, web_keepsakes
+    from . import web_nest, web_keepsakes, web_core_settings
     web_nest.install_relay(relay)
     web_keepsakes.install_relay(relay)
+    web_core_settings.install_relay(relay)
 
     @relay.app.get("/app/sessions/{session_id}/context")
     async def read(session_id: str, request: Request):

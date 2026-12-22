@@ -271,7 +271,7 @@ async def prepare_voice_history(runtime, plan, voice_metadata):
         if voice.is_voice(question, meta):
             evidence = voice_metadata.get(question["id"], {})
             texts[question["id"]] = await asyncio.to_thread(voice.history_text, question, {**meta, **evidence},
-                evidence.get(voice.DIGEST_KEY), getattr(runtime, "upload_dir", None))
+                evidence.get(voice.DIGEST_KEY), getattr(runtime, "upload_dir", None), getattr(runtime, "relay_db", None))
     return texts
 
 
@@ -440,7 +440,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 upload_dir = getattr(runtime, "upload_dir", None)
                 if voice.is_voice(resend_prompt, json.loads(resend_prompt["meta"])):
                     recording = await asyncio.to_thread(voice.recording_for_resend, resend_prompt,
-                        voice_metadata.get(resend_prompt["id"], {}), upload_dir, body["mode"])
+                        voice_metadata.get(resend_prompt["id"], {}), upload_dir, body["mode"], relay_db)
                     if receipt and not rebuild and native.get("recording") != recording:
                         raise ForkError("fork_draft_changed")
                 elif not receipt or rebuild or draft.get("draft_attachments"):

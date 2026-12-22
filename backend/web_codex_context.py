@@ -28,7 +28,7 @@ def _snapshot(conn, sid, mid):
     if (meta.get("channel") != "web" or meta.get("source") != "relay" or meta.get("voice")
             or meta.get("attachments") or meta.get("transcribed") or meta.get("codex_recording")):
         raise ValueError
-    fixed, tail = prompt_parts(meta)
+    fixed, tail = prompt_parts(meta, conn)
     value = meta[META_KEY]
     if not fixed or not (value["state"] or value["relationship"]):
         raise ValueError

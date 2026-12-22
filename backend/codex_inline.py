@@ -94,7 +94,7 @@ async def _prepare(worker, job, session, persona):
     meta = json.loads(q["meta"])
     if history.voice.is_voice(q, meta):
         text = await asyncio.to_thread(history.voice.history_text, q, meta, job["input_digest"],
-                                       getattr(runtime, "upload_dir", None))
+                                       getattr(runtime, "upload_dir", None), runtime.relay_db)
         images = []
     else:
         text = q["text"]
