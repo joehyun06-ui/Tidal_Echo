@@ -8,13 +8,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from backend import codex_generation_store as store
+import httpx
+from fastapi import FastAPI
+
+from backend import codex_generation_store as store, continuity_context
 from backend.codex_canary_ingress import CodexCanaryIngressError
 from backend.codex_canary_loop_integration import CodexCanaryLoopIntegration, CodexCanaryLoopIntegrationError
 from backend.codex_generation_images import ImageMessageInput, MAX_IMAGE_BYTES, load_image_web_message
 from backend.codex_generation_live_reliability import enrich_generation_notification
 from backend.codex_generation_protocol import CodexGenerationConfig, CodexGenerationProtocol, input_digest
 from backend.codex_generation_streaming import StreamingCodexGenerationRuntime
+from backend.codex_generation_routes import install_loop
 from backend.tests.test_codex_canary_loop_integration import FakeLegacy
 from backend.tests.test_codex_generation_live_reliability import FakeProtocol
 from backend.tests import test_codex_generation_runtime as runtime_fixture
@@ -29,7 +33,8 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
         self.relay = self.root / 'relay.db'; self.path = self.uploads / 'att-abcdefghijklmA.png'; self.path.write_bytes(PNG)
         self.attachment = {'url':'/relay/uploads/' + self.path.name, 'kind':'image', 'mime':'image/png', 'size':len(PNG), 'name':'sample.png'}
         with sqlite3.connect(self.relay) as conn:
-            conn.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY, direction TEXT, kind TEXT, text TEXT, meta TEXT)')
+            conn.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY, direction TEXT, kind TEXT,
+                         text TEXT, meta TEXT, ts TEXT DEFAULT '2026-01-01T00:00:00+00:00')""")
         helper = runtime_fixture.CodexGenerationRuntimeTest(); self.config = helper.config(self.root, True)
         self.callback = AsyncMock(return_value=90)
         self.runtime = StreamingCodexGenerationRuntime(
@@ -62,12 +67,16 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
     def save(self, text='', attachments=None, mid=1, **meta_overrides):
         meta = {'api_session':'api-canary', 'channel':'web', 'source':'relay', 'attachments':attachments if attachments is not None else [self.attachment], **meta_overrides}
         with sqlite3.connect(self.relay) as conn:
-            conn.execute('INSERT OR REPLACE INTO messages VALUES (?, ?, ?, ?, ?)', (mid, 'in', 'user', text, json.dumps(meta)))
+            conn.execute('INSERT OR REPLACE INTO messages(id,direction,kind,text,meta) VALUES (?, ?, ?, ?, ?)',
+                         (mid, 'in', 'user', text, json.dumps(meta)))
 
     def load(self, **kwargs):
         return load_image_web_message(self.relay, canonical_message_id=1, api_session='api-canary', upload_dir=self.uploads, **kwargs)
 
     async def test_image_only_and_caption_followup_reach_real_protocol_once(self):
+        # Production enables the cross-channel check, unlike FakeLegacy defaults.
+        self.integration.legacy.TRANSIENT_CONTINUITY_ENABLED = True
+        self.integration.legacy.continuity_context = continuity_context
         for mid, text in enumerate(('', '看这张图'), 1):
             self.save(text, mid=mid)
             ack = await self.integration.handle_ingest({'id':mid, 'text':text, 'session_id':'api-canary'})
@@ -83,6 +92,74 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.runtime.worker.run_once())
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.callback.await_count, 2)
+
+    async def test_only_canonical_web_image_can_have_an_empty_caption(self):
+        self.integration.legacy.TRANSIENT_CONTINUITY_ENABLED = True
+        self.integration.legacy.continuity_context = continuity_context
+        for extra in ({'attachments': []}, {'channel': 'telegram', 'source': 'telegram'},
+                      {'attachments': [{'kind':'audio', 'mime':'audio/wav'}]}, {'web_deleted': True}):
+            self.save(**extra)
+            with self.assertRaises(continuity_context.ContinuityContextUnavailable):
+                continuity_context.derive_continuity_context(self.relay, 1, '')
+        self.save(attachments=[{**self.attachment, 'mime':'image/jpeg'}])
+        with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, 'codex_image_metadata_invalid'):
+            await self.integration.handle_ingest({'id':1, 'text':'', 'session_id':'api-canary'})
+        self.save('other channel', [], channel='telegram', source='telegram')
+        self.save(mid=2)
+        with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, 'continuity_unsupported'):
+            await self.integration.handle_ingest({'id':2, 'text':'', 'session_id':'api-canary'})
+        self.assertFalse(await self.runtime.worker.run_once())
+        self.assertEqual(self.calls, [])
+
+    async def test_old_receipt_without_job_recovers_but_live_handoff_and_active_turn_win(self):
+        sid = 'api-canary'
+        legacy = self.integration.legacy
+        legacy.check_internal_auth = lambda request: None
+        legacy.TRANSIENT_CONTINUITY_ENABLED = True
+        legacy.continuity_context = continuity_context
+        app = FastAPI()
+        install_loop(app, legacy, self.integration, self.runtime)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://loop') as client:
+            async def status():
+                response = await client.get('/loop/sessions/api-canary/generation')
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()['generation']
+
+            self.save(mid=1, client_request_id='a56b1a82-5e21-4e55-b192-b6c9dd9a9942')
+            stale = await status()
+            self.assertEqual(stale['id'], 'codex-gen-1')
+            self.assertEqual(stale['error'], 'codex_image_not_queued')
+            self.assertTrue(stale['terminal'])
+            self.assertFalse(stale['can_stop'])
+            self.assertFalse(await self.runtime.worker.run_once())
+            self.assertEqual(self.calls, [])
+            self.save(mid=2, client_request_id='other', api_session='other')
+            self.assertEqual((await status())['id'], 'codex-gen-1')
+            for flag in ('web_deleted','branch_origin','version_copy'):
+                self.save(mid=3, client_request_id='copy', **{flag: True})
+                self.assertIsNone(await status())
+
+            self.save(mid=3, client_request_id='new')
+            with sqlite3.connect(self.relay) as conn:
+                conn.execute("UPDATE messages SET ts='2100-01-01T00:00:00Z' WHERE id=3")
+            self.assertIsNone(await status())
+            await self.integration.handle_ingest({'id':3, 'text':'', 'session_id':sid})
+            self.save(mid=4, client_request_id='old')
+            self.assertEqual((await status())['status'], 'queued')
+            await self.runtime.controls.stop(sid, 'codex-gen-3')
+            self.assertEqual((await status())['id'], 'codex-gen-4')
+            self.assertFalse(await self.runtime.worker.run_once())
+
+            self.save(mid=5, client_request_id='current', attachments=[{**self.attachment, 'size': 1}])
+            with sqlite3.connect(self.relay) as conn:
+                conn.execute("UPDATE messages SET ts='2100-01-01T00:00:00Z' WHERE id=5")
+            self.assertEqual((await status())['id'], 'codex-gen-3')
+            with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, 'codex_image_metadata_invalid'):
+                await self.integration.handle_ingest({'id':5, 'text':'', 'session_id':sid})
+            refused = await status()
+            self.assertEqual((refused['id'], refused['status']), ('codex-gen-5','failed'))
+            self.assertFalse(await self.runtime.worker.run_once())
+            self.assertEqual(self.calls, [])
 
     async def test_image_replaced_or_missing_after_admission_never_dispatches(self):
         self.save('caption')

@@ -167,6 +167,18 @@ def _has_server_proven_image(meta: dict) -> bool:
     )
 
 
+def web_image_prompt(meta: dict) -> bool:
+    """Recognize a Web image prompt. Admission still verifies every upload."""
+    attachments = meta.get("attachments")
+    return (
+        meta.get("channel") == "web" and meta.get("source") == "relay"
+        and isinstance(attachments, list) and 1 <= len(attachments) <= 4
+        and all(isinstance(a, dict) and a.get("kind") == "image"
+                and a.get("mime") in ("image/jpeg", "image/png", "image/webp", "image/gif")
+                for a in attachments)
+    )
+
+
 def _telegram_image_only(text: str, meta: dict, provenance: tuple[str, str]) -> bool:
     return (
         provenance == ("telegram", "telegram")
@@ -270,13 +282,18 @@ def derive_continuity_context(
                 or current["direction"] != "in"
                 or current["kind"] != "user"
                 or type(current["text"]) is not str
-                or not current["text"].strip()
                 or _has_invalid_unicode(current["text"])
             ):
                 _unavailable()
 
             current_meta = _parse_meta(current["meta"])
             current_provenance = _canonical_provenance(current_meta)
+            # A captionless Web upload still has to pass the same handoff
+            # checks. Empty text is never selected as historical handoff data.
+            if not current["text"].strip() and not (
+                current["text"] == ingress_text == "" and web_image_prompt(current_meta)
+            ):
+                _unavailable()
             if (
                 current_provenance is None
                 or not _ingress_text_corresponds(

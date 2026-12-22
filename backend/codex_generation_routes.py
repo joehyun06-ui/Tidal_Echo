@@ -71,12 +71,19 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
     async def status(session_id: str, request: Request):
         legacy.check_internal_auth(request)
         try:
-            payload = check(session_id).status(session_id)
+            controls = check(session_id)
+            payload = controls.status(session_id)
             relay_db = getattr(legacy, "RELAY_DB", None)
-            if relay_db and payload.get("generation"):
+            if relay_db and (payload.get("generation") or controls is not api_runtime):
                 from .web_message_deletion import generation_visible
                 from .channel_store import connect
                 with closing(connect(relay_db)) as conn:
+                    if controls is not api_runtime:
+                        rejected = integration.unqueued_image(conn, session_id, payload.get("generation"))
+                        if rejected:
+                            payload = {**payload, "generation": rejected, "snapshot": None}
+                    if not payload.get("generation"):
+                        return payload
                     if not generation_visible(conn, session_id, payload["generation"]):
                         return {**payload, "generation": None, "snapshot": None}
                     from .web_public_process import add_live_facts

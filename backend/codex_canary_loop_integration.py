@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import uuid
+from collections import deque
 from collections.abc import Mapping
+from contextlib import closing
 from threading import RLock
 
 from . import web_session_provider_authority
@@ -118,6 +121,8 @@ class CodexCanaryLoopIntegration:
     def __init__(self, legacy, runtime) -> None:
         self.legacy = legacy
         self.runtime = runtime
+        self._started_at = dt.datetime.now(dt.timezone.utc)
+        self._rejected_inputs = deque(maxlen=128)
         self._session_lock = RLock()
         historical = getattr(self.runtime.controller, "historical_provider", None)
 
@@ -279,6 +284,42 @@ class CodexCanaryLoopIntegration:
                 session_id,
             )
 
+    def unqueued_image(self, conn, sid, latest):
+        """Resolve the relay's human-only ACK without dispatching or changing history."""
+        from . import codex_generation_store as store, continuity_context
+
+        if latest and not latest["terminal"]:
+            return None
+        after = max(latest["canonical_message_id"], latest.get("assistant_message_id") or 0) if latest else 0
+        row = conn.execute(
+            """SELECT id, ts, direction, kind, meta FROM messages
+               WHERE id > ? AND kind IN ('user','voice','reply')
+                 AND json_valid(meta) AND json_extract(meta,'$.api_session')=?
+               ORDER BY id DESC LIMIT 1""", (after, sid)
+        ).fetchone()
+        if not row or row["direction"] != "in" or row["kind"] != "user":
+            return None
+        meta = json.loads(row["meta"])
+        if (meta.get("web_deleted") is not None or meta.get("version_copy") or meta.get("branch_origin")
+                or meta.get("api_generation_id") or meta.get("provider", "codex") != "codex"
+                or not meta.get("client_request_id") or not continuity_context.web_image_prompt(meta)):
+            return None
+        mid = row["id"]
+        # A current-process ACK can race the in-flight handoff. Absence alone
+        # is never a failure. A previous process's in-memory forward cannot
+        # survive restart, and this process remembers explicit rejections.
+        if (sid, mid) not in self._rejected_inputs:
+            try:
+                if dt.datetime.fromisoformat(row["ts"]) >= self._started_at:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        with closing(store.connect(self.runtime.controller.store_path)) as jobs:
+            if jobs.execute("SELECT 1 FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,)).fetchone():
+                return None
+        return {"id": f"codex-gen-{mid}", "canonical_message_id": mid, "assistant_message_id": None,
+                "status": "failed", "error": "codex_image_not_queued", "terminal": True, "can_stop": False}
+
     async def handle_ingest(self, body: Mapping[str, object]):
         if not isinstance(body, dict):
             raise CodexCanaryLoopIntegrationError("invalid body", status_code=400)
@@ -345,6 +386,7 @@ class CodexCanaryLoopIntegration:
                 continuity_status=continuity_status,
             )
         except CodexCanaryControllerError as exc:
+            self._rejected_inputs.append((session_id, canonical_message_id))
             raise CodexCanaryLoopIntegrationError(exc.category, status_code=409) from None
         if accepted is None:
             raise CodexCanaryLoopIntegrationError(
