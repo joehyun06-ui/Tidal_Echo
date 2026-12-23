@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .web_context_budget import counter
+from .web_core_settings import has_resident
 from .web_session_context import META_KEY, prompt_parts
 
 
@@ -30,9 +31,13 @@ def _snapshot(conn, sid, mid):
         raise ValueError
     fixed, tail = prompt_parts(meta, conn)
     value = meta[META_KEY]
-    if not fixed or not (value["state"] or value["relationship"]):
+    resident = has_resident(conn, value.get("core_refs"))
+    if not fixed or not (value["state"] or value["relationship"] or resident):
         raise ValueError
-    return fixed, tail + BOUNDARY + row["text"], f"【本轮上下文】沿用上方设置#{value['revision']}。"
+    reference = f"【本轮上下文】沿用上方设置#{value['revision']}。"
+    if resident:
+        reference += "沿用常驻核心设定，按需资料仅以本轮提供的为准。"
+    return fixed, tail + BOUNDARY + row["text"], reference
 
 
 def _eligible(conn, sid, previous, size):
@@ -68,7 +73,7 @@ def resumed_input(relay_db, store_path, job, session, text, page):
     entire body must match the frozen message, including this turn's clock.
     """
     if (not isinstance(text, str) or not text.startswith("【本轮上下文#")
-            or not text.partition("】")[2].startswith("用户设置")):
+            or not text.partition("】")[2].startswith(("用户设置", "无本窗设置，旧设置停用。"))):
         return text
     try:
         sid = job["api_session"]

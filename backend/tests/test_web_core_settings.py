@@ -39,9 +39,11 @@ class Core(unittest.TestCase):
         self.legacy = SimpleNamespace(RELAY_DB=self.path,
             build_ingest_messages=lambda text, **kw:[{'role':'system','content':'base'}, {'role':'user','content':text}])
 
-    def save(self, kind, title, body, enabled=True, previous=None):
+    def save(self, kind, title, body, enabled=True, previous=None, triggers=None):
         data = dict(op='save', id=previous['id'] if previous else uuid4().hex,
                     rev=previous['rev'] if previous else 0, kind=kind, title=title, body=body, enabled=enabled)
+        if triggers is not None:
+            data['triggers'] = triggers
         r = self.a.post(PATH, json=data)
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()['file']
@@ -166,3 +168,129 @@ class Core(unittest.TestCase):
         self.assertIn('语音旧称呼',voice.history_text(row,meta,digest,path.parent,self.path))
         receipt = voice.recording_for_resend(row,{voice.DIGEST_KEY:digest},path.parent,'regenerate',self.path)
         self.assertEqual(receipt['transcript_hash'],hashlib.sha256(text.encode()).hexdigest())
+
+    def test_matching_and_preview_share_the_real_api_and_codex_turn(self):
+        self.save('prompt','常驻','常驻正文')
+        self.save('profile','书单','书单正文',triggers=['读书','Book Club','扩展词'])
+        self.save('prompt','语气','按需正文',triggers=['日记','C++','us'])
+        self.save('profile','未开','禁用正文',False,triggers=['读书'])
+        self.save('skill','日记','技能正文')
+        for text, expected in (
+                ('busy',set()), ('今天读书吗',{'书单'}), ('写日记聊读书',{'书单','语气'}),
+                ('ＢＯＯＫ  club',{'书单'}), ('聊聊US吧',{'语气'}), ('C++',{'语气'}),
+                ('/[日记] 读书',{'日记','书单'}), ('/日记',{'日记'}), ('早上好',set())):
+            with self.subTest(text=text):
+                projection = self.b.post(PATH,json={'op':'preview','text':text})
+                self.assertEqual(projection.status_code,200)
+                self.assertNotIn('正文',projection.text)
+                self.assertNotIn('扩展词',projection.text)
+                rows = projection.json()['preview']
+                self.assertEqual({r['title'] for r in rows if r['included']},expected|{'常驻'})
+                meta, codex, api = self.turn('case',text)
+                self.assertNotIn('正文',json.dumps(meta,ensure_ascii=False))
+                fixed, tail = context.prompt_parts(meta,self.path)
+                self.assertIn('常驻正文',fixed)
+                self.assertNotIn('书单正文',fixed)
+                self.assertNotIn('按需正文',fixed)
+                for value in (tail,api(),codex()):
+                    for title,body in [('书单','书单正文'),('语气','按需正文'),('日记','技能正文'),('未开','禁用正文')]:
+                        self.assertEqual(body in value,title in expected)
+                self.assertIn('常驻正文',api())
+                self.assertIn('常驻正文',codex())
+        for text in ('',None):
+            snap = context.snapshot(self.path,'case',text=text)
+            full = context.prompt({context.META_KEY:snap},self.path)
+            self.assertIn('常驻正文',full)
+            self.assertNotIn('书单正文',full)
+
+    def test_read_only_preview_no_turn_no_used_revision(self):
+        f = self.save('profile','资料','偏好列表',triggers=['Check','check','  记录  '])
+        self.assertTrue(f['on_demand'])
+        self.assertEqual(self.b.get(PATH+'/'+f['id']).json()['file']['triggers'],['Check','记录'])
+        self.assertNotIn('Check',self.b.get(PATH).text)
+        self.assertEqual(TestClient(self.relay.app).post(PATH,json={'op':'preview','text':'Check'}).status_code,401)
+        for data in ({'text':None},{'text':'a'*12001},{'text':'hi','enabled':False}):
+            self.assertEqual(self.a.post(PATH,json={'op':'preview',**data}).status_code,400)
+        for text, included in (('Check',True),('',False)):
+            row, = self.a.post(PATH,json={'op':'preview','text':text}).json()['preview']
+            self.assertEqual(row['included'],included)
+            self.assertEqual(row['bytes'],len('偏好列表'.encode()))
+            self.assertNotIn('used',row)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT sum(used) FROM web_core_documents").fetchone()[0],0)
+
+    def test_legacy_documents_and_older_clients_keep_their_effective_mode(self):
+        key = '1'*32
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TABLE web_core_documents (
+              rev INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,kind TEXT NOT NULL,
+              title TEXT NOT NULL,body TEXT NOT NULL,bytes INTEGER NOT NULL,enabled INTEGER NOT NULL,
+              updated TEXT NOT NULL,live INTEGER NOT NULL DEFAULT 1,used INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("INSERT INTO web_core_documents VALUES(1,?,'prompt','原有','原文',6,1,'now',1,0)",(key,))
+        old = self.b.get(PATH+'/'+key).json()['file']
+        self.assertFalse(old['on_demand'])
+        _, initial, _ = self.turn('a')
+        before = initial()
+        self.assertIn('原文',before)
+        f = self.save('prompt','原有','新版本',previous=old,triggers=['读书'])
+        for state in (False, True):
+            f = self.a.post(PATH,json=dict(op='toggle',id=key,rev=f['rev'],enabled=state)).json()['file']
+            self.assertTrue(f['on_demand'])
+        # Legacy edits omit the new field. An empty array explicitly switches to resident.
+        f = self.save('prompt','原有','改稿',previous=f)
+        self.assertTrue(f['on_demand'])
+        _, hit, _ = self.turn('a','读书')
+        frozen = hit()
+        self.assertIn('改稿',frozen)
+        self.assertNotIn('改稿',self.turn('a','聊聊')[1]())
+        self.assertEqual(before,initial())
+        f = self.save('prompt','原有','新版常驻',previous=f,triggers=[])
+        self.assertFalse(f['on_demand'])
+        self.assertIn('新版常驻',self.turn('a','闲聊')[1]())
+        self.assertEqual(hit(),frozen)
+        self.assertEqual(initial(),before)
+
+    def test_keyword_contract_is_bounded_and_skills_stay_explicit(self):
+        base = dict(op='save',id='a'*32,rev=0,kind='prompt',title='sample',body='123',enabled=True)
+        for value in (True, None, {}, [''], ['a,b'], ['x\nq'], ['x'*49], ['a']*17, [5], ['\u200b']):
+            self.assertEqual(self.b.post(PATH,json={**base,'triggers':value}).json()['error'],'triggers')
+        self.assertEqual(self.b.post(PATH,json={**base,'kind':'skill','triggers':['start']}).json()['error'],'triggers')
+        self.assertEqual(self.a.get(PATH).json()['files'],[])
+
+    def test_codex_uses_only_verified_resident_prefix_and_keeps_new_tail(self):
+        from backend.web_codex_context import resumed_input
+        resident = self.save('prompt','常驻','长篇常驻'*700)
+        self.save('profile','阅读','阅读偏好',triggers=['共读'])
+        _, original, _ = self.turn('a','你好')
+        _, next_turn, _ = self.turn('a','共读')
+        first, second = original(), next_turn()
+        item = dict(type='userMessage',clientId='c1',content=[dict(type='text',text=first)])
+        page = dict(data=[dict(id='t1',status='completed',items=[item])])
+        job = dict(id=2,thread_id='thread',api_session='a',canonical_message_id=2)
+        jobs = self.path.parent/'jobs.db'
+        with sqlite3.connect(jobs) as db:
+            db.execute("""CREATE TABLE codex_generation_jobs
+                (id,api_session,thread_id,status,turn_id,client_message_id,canonical_message_id,created_at)""")
+            db.execute("INSERT INTO codex_generation_jobs VALUES(1,'a','thread','completed','t1','c1',1,'2026-01-01')")
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE web_context_observations(session_id,payload)")
+            budget = dict(canonical_message_id=1,context_window=100000,context_tokens=800)
+            db.execute("INSERT INTO web_context_observations VALUES('a',?)",(json.dumps(budget),))
+        def resume(value):
+            return resumed_input(self.path,jobs,job,job,value,page)
+        short = resume(second)
+        self.assertNotIn('长篇常驻',short)
+        self.assertIn('阅读偏好',short)
+        self.assertIn('沿用常驻',short)
+        self.assertLess(len(short),len(second))
+        item['content'][0]['text'] = 'unverified'
+        self.assertEqual(resume(second),second)
+        item['content'][0]['text'] = first
+        page['data'][0]['items'].append(dict(type='contextCompaction'))
+        self.assertEqual(resume(second),second)
+        page['data'][0]['items'].pop()
+        self.save('prompt','常驻','另一个版本',previous=resident)
+        _, newer, _ = self.turn('a','共读')
+        job['canonical_message_id'] = 3
+        self.assertEqual(resume(newer()),newer())

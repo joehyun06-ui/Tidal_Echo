@@ -180,6 +180,25 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             return mid
         return foundation, selection, observed, dispatch
 
+    async def test_resumed_core_layers_keep_conditional_input_turn_local(self):
+        from backend import web_core_settings as core
+        from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
+        sid = 'resident-context-fixture'
+        foundation, _, observed, dispatch = await self.start_web_chat(sid)
+        budget = CodexBudgetObserver(self.relay, self.db)
+        foundation.runtime.scope(methods=frozenset(), notifications=NOTIFICATIONS, handler=budget.receive)
+        for i, (text, terms) in enumerate([('常驻规则' * 320, []), ('读书资料' * 100, ['共读'])]):
+            core.change(self.relay, dict(op='save', id=str(i)*32, rev=0, enabled=True,
+                title='fixture'+str(i), body=text, kind='prompt', triggers=terms))
+        for n, text in enumerate(['你好', '开始共读', '晚安', '继续共读', '早安'], start=1):
+            await dispatch(text)
+            self.assertEqual(len(observed), n)
+            latest = observed[-1][-1][1][0][1]
+            self.assertTrue(latest.endswith('【当前用户消息】\n' + text))
+            self.assertEqual('常驻规则' in latest, n in (1,5))
+            self.assertEqual('沿用常驻' in latest, n in (2,3,4))
+            self.assertEqual('读书资料' in latest, '共读' in text)
+
     async def test_resumed_web_context_reuses_only_recent_matching_settings(self):
         from backend import web_session_context as ctx
         from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
