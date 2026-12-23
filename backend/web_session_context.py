@@ -355,6 +355,18 @@ def prompt_parts(meta, core_db=None):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "listening" in value:
+        from .listening.playback import guidance
+        from .listening.sdk import ListenError
+        if value.get("version") != CURRENT_VERSION:
+            raise ContextError("context_snapshot_invalid", 409)
+        original = dict(value)
+        try:
+            song = guidance(original.pop("listening"))
+        except ListenError:
+            raise ContextError("context_snapshot_invalid", 409) from None
+        fixed, tail = prompt_parts({META_KEY: original}, core_db)
+        return fixed, tail + "\n" + song
     if isinstance(value, dict) and "core_refs" in value:
         from . import web_core_settings
         if value.get("version") != CURRENT_VERSION:

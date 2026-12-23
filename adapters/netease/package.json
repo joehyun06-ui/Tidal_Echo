@@ -1,0 +1,9 @@
+{
+  "name": "guiting-listening",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private NetEase Listen Together adapter for Guiting",
+  "dependencies": {
+    "NeteaseCloudMusicApi": "4.32.0"
+  }
+}

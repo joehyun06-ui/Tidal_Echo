@@ -103,6 +103,9 @@ def install_relay(relay):
     web_nest.install_relay(relay)
     web_keepsakes.install_relay(relay)
     web_core_settings.install_relay(relay)
+    from . import web_listening
+    # Read-only projections can expose session routes without a local store.
+    listening = web_listening.install_relay(relay) if getattr(relay, 'DB_PATH', None) else None
 
     @relay.app.get("/app/sessions/{session_id}/context")
     async def read(session_id: str, request: Request):
@@ -171,6 +174,10 @@ def install_relay(relay):
                 private = extra_meta.get('private') or extra_meta.get('whisper')
                 snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'),
                                             text=None if private else text, defer_documents=True)
+                if listening is not None and not private:
+                    song = listening.capture(api_session)
+                    if song:
+                        snapshot['listening'] = song
                 extra_meta = {**extra_meta, context.META_KEY: snapshot}
                 extra_meta.pop('client_timezone', None)
             except (context.ContextError, sqlite3.Error, OSError):

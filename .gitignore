@@ -8,6 +8,7 @@ relay.env
 *.pem
 *.key
 *.elevenlabs.mcp-key
+*.listening.mcp-key
 # Runtime data: the conversation DB and uploaded attachments are private
 relay.db
 relay.db-*
