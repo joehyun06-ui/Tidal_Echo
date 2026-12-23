@@ -8,7 +8,7 @@ import re
 import sqlite3
 import unicodedata
 
-from .web_session_context import root_id
+from .web_session_context import finalize_documents, root_id
 
 KEY = "web_model_route"
 TASKS = ("image", "translate", "code", "write", "long")
@@ -125,6 +125,8 @@ def settings(path, sid, provider, model, binding, *, effort=None, write=None):
 
 def attach(conn, sid, text, meta, provider):
     """Claim a one-turn override in the same writer transaction that inserts its source."""
+    # Shared admission point for API, Codex and voice, even without model overrides.
+    meta = finalize_documents(conn, sid, text, meta)
     if not exists(conn):
         return meta
     if not conn.in_transaction:

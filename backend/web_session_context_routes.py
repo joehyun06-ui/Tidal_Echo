@@ -170,7 +170,7 @@ def install_relay(relay):
             try:
                 private = extra_meta.get('private') or extra_meta.get('whisper')
                 snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'),
-                                            text=None if private else text)
+                                            text=None if private else text, defer_documents=True)
                 extra_meta = {**extra_meta, context.META_KEY: snapshot}
                 extra_meta.pop('client_timezone', None)
             except (context.ContextError, sqlite3.Error, OSError):

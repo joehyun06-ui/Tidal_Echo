@@ -17,6 +17,7 @@ from backend import web_core_settings as core
 from backend.api_web_generation import input_messages
 from backend.codex_generation_images import load_image_web_message
 from backend.codex_generation_protocol import input_digest
+from backend.tests._support import NoNetworkMixin, load_app, request
 
 PATH = '/app/core-settings'
 HEADERS = {'authorization':'Bearer fixture-core'}
@@ -39,11 +40,13 @@ class Core(unittest.TestCase):
         self.legacy = SimpleNamespace(RELAY_DB=self.path,
             build_ingest_messages=lambda text, **kw:[{'role':'system','content':'base'}, {'role':'user','content':text}])
 
-    def save(self, kind, title, body, enabled=True, previous=None, triggers=None):
+    def save(self, kind, title, body, enabled=True, previous=None, triggers=None, turns=None):
         data = dict(op='save', id=previous['id'] if previous else uuid4().hex,
                     rev=previous['rev'] if previous else 0, kind=kind, title=title, body=body, enabled=enabled)
         if triggers is not None:
             data['triggers'] = triggers
+        if turns is not None:
+            data['turns'] = turns
         r = self.a.post(PATH, json=data)
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()['file']
@@ -294,3 +297,171 @@ class Core(unittest.TestCase):
         _, newer, _ = self.turn('a','共读')
         job['canonical_message_id'] = 3
         self.assertEqual(resume(newer()),newer())
+
+    def preview(self, sid, text=''):
+        r = self.b.post(PATH, json={'op':'preview','api_session':sid,'text':text})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {f['title']: f['position'] for f in r.json()['preview']}
+
+    def test_duration_inclusive_independent_reset_and_no_preview_side_effects(self):
+        for n in (1, 3, 5, 10):
+            self.save('profile' if n == 5 else 'prompt', str(n), f'正文-{n}轮',
+                      triggers=['开始', f'触发{n}'], turns=n)
+        self.save('skill','开始','手选正文')
+        for k in range(1, 12):
+            text = {1:'开始', 3:'触发3', 4:'触发5'}.get(k, '继续')
+            expected = {}
+            for n in (1, 3, 5, 10):
+                start = 3 if n == 3 and k >= 3 else 4 if n == 5 and k >= 4 else 1
+                expected[str(n)] = k - start + 1 if k - start < n else 0
+            for _ in range(2):
+                self.assertEqual(self.preview('s', text), expected)
+                self.assertEqual(self.preview('other', '好'), dict.fromkeys(expected, 0))
+            self.turn('other','好')
+            meta, codex, api = self.turn('s',text)
+            self.assertNotIn('正文',json.dumps(meta,ensure_ascii=False))
+            self.assertNotIn('触发',json.dumps(meta,ensure_ascii=False))
+            for value in [api(), codex()]:
+                for n, position in expected.items():
+                    self.assertEqual(value.count(f'正文-{n}轮'), int(bool(position)), (k, n))
+                self.assertNotIn('手选正文', value)
+        self.assertIn('手选正文', self.turn('s','/开始')[1]())
+        self.assertEqual(self.preview('s','继续'), dict.fromkeys(expected, 0))
+
+    def test_only_live_revisions_carry_and_older_edits_keep_turns(self):
+        f = self.save('profile','主题','旧资料',triggers=['共读'],turns=5)
+        _, original, _ = self.turn('s','共读')
+        _, continuation, _ = self.turn('s','好')
+        before = original(), continuation()
+        self.assertTrue(all('旧资料' in x for x in before))
+        f = self.save('profile','主题','改稿',previous=f)
+        self.assertEqual(f['turns'],5)
+        self.assertEqual(self.preview('s'),{'主题':0})
+        self.turn('s','共读')
+        for enabled in (False, True):
+            f = self.b.post(PATH,json=dict(op='toggle',id=f['id'],rev=f['rev'],enabled=enabled)).json()['file']
+            self.assertEqual(f['turns'],5)
+            self.assertEqual(self.preview('s'),{'主题':0} if enabled else {})
+        self.turn('s','共读')
+        f = self.save('profile','主题','改稿',previous=f,triggers=[])
+        self.assertEqual(f['turns'],1)
+        self.assertFalse(f['on_demand'])
+        self.assertEqual(self.a.post(PATH,json=dict(op='delete',id=f['id'],rev=f['rev'])).status_code,200)
+        self.assertEqual((original(), continuation()),before)
+        self.assertEqual(self.preview('s'),{})
+
+    def test_private_and_copied_turns_and_deleted_sources(self):
+        self.save('prompt','读书','阅读专用正文',triggers=['读书'],turns=3)
+        meta, _, _ = self.turn('s','读书')
+        def insert(direction, kind, **flags):
+            with sqlite3.connect(self.path) as db:
+                db.execute('INSERT INTO messages(direction,kind,meta) VALUES (?,?,?)',
+                           (direction,kind,json.dumps({**meta, **flags})))
+        self.turn('s','好')
+        insert('out','reply')
+        for key in ('private','whisper','branch_origin','version_copy'):
+            insert('in','user',**{key:True})
+        insert('in','user',api_session='fork',branch_origin={'session_id':'s'})
+        self.assertEqual(self.preview('fork'),{'读书':0})
+        self.assertEqual(self.preview('s'),{'读书':3})
+        self.assertNotIn('阅读专用正文',context.prompt({context.META_KEY: context.snapshot(self.path,'s',text=None)},self.path))
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_deleted',1) WHERE id=2")
+        self.assertEqual(self.preview('s'),{'读书':3})
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_deleted',1) WHERE id=1")
+        self.assertEqual(self.preview('s'),{'读书':0})
+
+    def test_two_prepared_sends_use_insert_order_and_only_accepted_messages_count(self):
+        from backend.api_web_generation import Store, ApiGenerationError
+        from backend.web_model_routing import attach
+        self.save('prompt','阅读','合成阅读资料',triggers=['共读'],turns=3)
+        def prepare(text):
+            return dict(api_session='s',channel='web',source='relay',user='human',attachments=[],
+                        web_context_v1=context.snapshot(self.path,'s',text=text,defer_documents=True))
+        first, second, third = (prepare(text) for text in ['共读','嗯','继续'])
+        self.assertEqual(self.preview('s'),{'阅读':0})
+        store = Store(self.path)
+        store.initialize()
+        first = store.accept('s','共读',first)
+        self.assertNotIn('core_pending',first['meta'][context.META_KEY])
+        with self.assertRaises(ApiGenerationError):
+            store.accept('s','嗯',second)
+        self.assertEqual(self.preview('s'),{'阅读':2})
+        with store.db() as db:
+            db.execute("UPDATE api_web_generations SET status='completed'")
+        second = store.accept('s','嗯',second)
+        self.assertIn('合成阅读资料',context.prompt(second['meta'],self.path))
+        self.assertEqual(self.preview('s'),{'阅读':3})
+        with store.db() as db:
+            hidden = attach(db,'s','共读',{**third,'whisper':True},'codex')
+            self.assertNotIn('合成阅读资料',context.prompt(hidden,db))
+            accepted = attach(db,'s','继续',third,'codex')
+            self.assertIn('合成阅读资料',context.prompt(accepted,db))
+            db.execute("INSERT INTO messages(direction,kind,meta) VALUES ('in','user',?)",(json.dumps(accepted),))
+        self.assertEqual(self.preview('s'),{'阅读':0})
+
+    def test_valid_turns_only_and_no_implicit_multi_turn_skills(self):
+        base = dict(op='save',id='b'*32,rev=0,kind='profile',title='主题',body='内容',enabled=True,
+                    triggers=['共读'])
+        for n in [True, None, 0, -1, 2, 4, 10.0, 11, '5', {}, []]:
+            self.assertEqual(self.a.post(PATH,json={**base,'turns':n}).json()['error'],'turns')
+        for kind in ('skill','prompt','profile'):
+            self.assertEqual(self.a.post(PATH,json={**base,'kind':kind,'triggers':[],'turns':3}).status_code,400)
+        for sid in [None, 42, 'x'*257, 'x\ny']:
+            self.assertEqual(self.a.post(PATH,json={'op':'preview','text':'','api_session':sid}).status_code,400)
+        self.assertEqual(self.a.get(PATH).json()['files'],[])
+
+    def test_existing_keywords_stay_one_turn_before_and_after_first_write(self):
+        key = 'a' * 32
+        with sqlite3.connect(self.path) as db:
+            db.execute(core.TABLE.replace(', ' + core.TURNS_COLUMN, ''))
+            db.execute("""INSERT INTO web_core_documents (id,kind,title,body,bytes,enabled,updated,triggers)
+                          VALUES (?,'prompt','原文件','旧内容',9,1,'now','["共读"]')""", (key,))
+        self.assertEqual(self.a.get(PATH).json()['files'][0]['turns'], 1)
+        old = self.b.get(PATH+'/'+key).json()['file']
+        self.assertEqual(old['triggers'], ['共读'])
+        _, codex, _ = self.turn('s','共读')
+        before = codex()
+        self.assertEqual(self.preview('s'),{'原文件':0})
+        with sqlite3.connect(self.path) as db:
+            self.assertNotIn('turns',core.columns(db))
+        updated = self.save('prompt','原文件','新内容',previous=old,turns=10)
+        self.assertEqual(updated['turns'],10)
+        self.assertEqual(self.preview('s'),{'原文件':0})
+        self.assertEqual(codex(),before)
+        self.turn('s','共读')
+        self.assertEqual(self.preview('s'),{'原文件':2})
+
+
+class DurationAdmission(NoNetworkMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_send_finalizes_settings_in_both_providers_and_redacts_history(self):
+        from backend import api_web_generation_relay
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        app = load_app(root.name, telegram=False, brain='loop')
+        api_web_generation_relay.install(app)
+        routes.install_relay(app)
+        app.loop_json = lambda path: {'sessions':[dict(id=s, provider=s) for s in ('api','codex')]}
+        async def local_only(msg):
+            pass
+        app.forward_to_loop = local_only
+        headers = {'Authorization':'Bearer test-relay-secret'}
+        core.change(app.DB_PATH, dict(op='save', id='a'*32, rev=0, kind='profile', enabled=True,
+                                    title='阅读规则', body='合成阅读内容', triggers=['共读'], turns=3))
+        for sid in ('api','codex'):
+            for i, text in enumerate(['早上好', '共读', '嗯', '好', '晚安']):
+                r = await request(app,'POST','/app/send',headers=headers,json={'text':text,'session_id':sid})
+                self.assertEqual(r.status_code,200,r.text)
+                with app.db() as db:
+                    row = db.execute('SELECT meta FROM messages WHERE id=?',(r.json()['id'],)).fetchone()
+                    self.assertNotIn('core_pending',row[0])
+                    self.assertEqual('合成阅读内容' in context.prompt(json.loads(row[0]),db), i in (1,2,3))
+                    if sid == 'api':
+                        db.execute("UPDATE api_web_generations SET status='completed'")
+                        db.commit()
+            history = await request(app,'GET','/app/history?session_id='+sid,headers=headers)
+            self.assertEqual(history.status_code,200)
+            self.assertEqual(len(history.json()['messages']),5)
+            for hidden in ('core_pending','core_refs','合成阅读内容','阅读规则'):
+                self.assertNotIn(hidden,history.text)

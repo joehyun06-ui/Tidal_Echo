@@ -20,14 +20,16 @@ MAX_REQUEST = MAX_BYTES * 3 + 4096
 DOC_ID = re.compile(r"[0-9a-f]{32}")
 FIELDS = "id,rev,kind,title,enabled,bytes,updated"
 MAX_TRIGGERS = 16
+TURN_OPTIONS = (1, 3, 5, 10)
 TRIGGER_COLUMN = "triggers TEXT NOT NULL DEFAULT '[]'"
+TURNS_COLUMN = "turns INTEGER NOT NULL DEFAULT 1"
 COMMAND = re.compile(r"^/(?:\[([^\]\n]{1,80})\]|([^\s\[\]]{1,80}))(?=\s|$)")
 TABLE = """CREATE TABLE IF NOT EXISTS web_core_documents (
     rev INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, kind TEXT NOT NULL,
     title TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
     enabled INTEGER NOT NULL, updated TEXT NOT NULL,
     live INTEGER NOT NULL DEFAULT 1, used INTEGER NOT NULL DEFAULT 0,
-    """ + TRIGGER_COLUMN + ")"
+    """ + TRIGGER_COLUMN + ", " + TURNS_COLUMN + ")"
 
 
 class Error(ValueError):
@@ -45,13 +47,17 @@ def exists(conn):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_core_documents'").fetchone()
 
 
-def has_triggers(conn):
-    return any(row[1] == "triggers" for row in conn.execute("PRAGMA table_info(web_core_documents)"))
+def columns(conn):
+    return {row[1] for row in conn.execute("PRAGMA table_info(web_core_documents)")}
 
 
-def trigger_field(conn):
+def rule_fields(conn, *, triggers_only=False):
     # Old relays and read-only history keep working before the first write.
-    return "triggers" if has_triggers(conn) else "'[]' AS triggers"
+    names = columns(conn)
+    terms = "triggers" if "triggers" in names else "'[]' AS triggers"
+    if triggers_only:
+        return terms
+    return terms + (",turns" if "turns" in names else ",1 AS turns")
 
 
 @contextmanager
@@ -61,8 +67,11 @@ def database(path, write=False):
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if write:
             conn.execute(TABLE)
-            if not has_triggers(conn):
+            names = columns(conn)
+            if "triggers" not in names:
                 conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + TRIGGER_COLUMN)
+            if "turns" not in names:
+                conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + TURNS_COLUMN)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS web_core_live ON web_core_documents(id) WHERE live=1")
         yield conn
         conn.commit()
@@ -84,7 +93,7 @@ def validate_id(key):
 
 def read(path, key=None):
     with database(path) as conn:
-        fields = FIELDS + "," + trigger_field(conn)
+        fields = FIELDS + "," + rule_fields(conn)
         if key is not None:
             validate_id(key)
             row = exists(conn) and conn.execute(
@@ -134,8 +143,7 @@ def change(path, data):
         check(type(data.get("enabled")) is bool)
     if op == "save":
         fields.update(("kind", "title", "body"))
-        if "triggers" in data:
-            fields.add("triggers")
+        fields.update({"triggers", "turns"} & data.keys())
     check(set(data) == fields)
     key, rev = data["id"], data["rev"]
     validate_id(key)
@@ -152,6 +160,9 @@ def change(path, data):
             # silently turn a restricted document back into a global one.
             triggers = (validate_triggers(kind, data["triggers"]) if "triggers" in data
                         else old["triggers"] if old else "[]")
+            turns = data.get("turns", old["turns"] if old and triggers != "[]" else 1)
+            check(type(turns) is int and turns in TURN_OPTIONS and
+                  (turns == 1 or (kind != "skill" and triggers != "[]")), "turns")
             others = conn.execute(f"SELECT {FIELDS} FROM web_core_documents WHERE live=1 AND id<>?", (key,)).fetchall()
             check(len(others) < MAX_FILES, "full", 409)
             check(all(r["kind"] != kind or r["title"].casefold() != title.casefold() for r in others), "duplicate", 409)
@@ -168,9 +179,9 @@ def change(path, data):
         if op == "delete":
             return {"deleted": key}
         cursor = conn.execute("""INSERT INTO web_core_documents
-            (id,kind,title,body,bytes,enabled,updated,triggers) VALUES (?,?,?,?,?,?,?,?)""",
-            (key, kind, title, body, size, enabled, datetime.now(timezone.utc).isoformat(), triggers))
-        return {"file": item(conn.execute(f"SELECT {FIELDS},triggers FROM web_core_documents WHERE rev=?",
+            (id,kind,title,body,bytes,enabled,updated,triggers,turns) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (key, kind, title, body, size, enabled, datetime.now(timezone.utc).isoformat(), triggers, turns))
+        return {"file": item(conn.execute(f"SELECT {FIELDS},triggers,turns FROM web_core_documents WHERE rev=?",
                                          (cursor.lastrowid,)).fetchone())}
 
 
@@ -191,62 +202,117 @@ def matches(text, term):
     return re.search(left + re.escape(term) + right, text) is not None
 
 
-def selection(conn, text):
+def _revisions(refs):
+    # The original list remains the wire format unless this specific message
+    # triggered a multi-turn document. Never treat a carry as a new hit.
+    ids = refs.get("ids") if isinstance(refs, dict) else refs
+    check(type(ids) is list and len(ids) <= MAX_FILES and
+          all(type(v) is int and 0 < v < 2**53 for v in ids) and len(ids) == len(set(ids)))
+    if isinstance(refs, dict):
+        check(set(refs) == {"ids", "hits"} and type(refs["hits"]) is list and
+              0 < len(refs["hits"]) <= len(ids) and all(type(v) is int and v in ids for v in refs["hits"])
+              and len(refs["hits"]) == len(set(refs["hits"])))
+    return ids
+
+
+def _continuations(conn, sid, durations):
+    """Read only recent receipts in the exact window, never previous messages' text.
+
+    A deleted input still occupies its slot so deletion cannot extend a window.
+    Its hits are discarded. Fork copies, private turns and replies do not count.
+    """
+    if not (sid and durations) or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
+        return {}
+    previous = conn.execute("""SELECT CASE WHEN json_extract(meta,'$.web_deleted') IS NULL
+        THEN json_extract(meta,'$.web_context_v1.core_refs') END
+        FROM messages WHERE direction='in' AND kind IN ('user','voice')
+        AND json_extract(meta,'$.api_session')=?
+        AND json_extract(meta,'$.channel')='web' AND json_extract(meta,'$.source')='relay'
+        AND json_extract(meta,'$.branch_origin') IS NULL AND json_extract(meta,'$.version_copy') IS NULL
+        AND json_extract(meta,'$.private') IS NULL AND json_extract(meta,'$.whisper') IS NULL
+        ORDER BY id DESC LIMIT ?""", (sid, max(durations.values()) - 1))
+    result = {}
+    for position, (raw,) in enumerate(previous, start=2):
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            continue
+        try:
+            refs = json.loads(raw)
+            _revisions(refs)
+        except (ValueError, RecursionError):
+            continue
+        for rev in refs["hits"]:
+            if position <= durations.get(rev, 0):
+                result.setdefault(rev, position)
+    return result
+
+
+def selection(conn, text, sid=None):
     if not exists(conn):
-        return [], set()
-    rows = conn.execute(f"""SELECT {FIELDS},used,{trigger_field(conn)} FROM web_core_documents
+        return [], {}
+    rows = conn.execute(f"""SELECT {FIELDS},used,{rule_fields(conn)} FROM web_core_documents
         WHERE live=1 AND enabled=1 ORDER BY CASE kind WHEN 'prompt' THEN 0 WHEN 'profile' THEN 1 ELSE 2 END,title COLLATE NOCASE,id""").fetchall()
     cmd = selected_skill(text)
     if cmd and any(r["kind"] == "skill" and r["title"].casefold() == cmd for r in rows):
         text = COMMAND.sub("", text.lstrip(), count=1)
     query = folded(text) if isinstance(text, str) else ""
-    included = set()
+    positions, durations = {}, {}
     for row in rows:
         if row["kind"] == "skill":
             take = row["title"].casefold() == cmd
         else:
             terms = json.loads(row["triggers"])
             take = not terms or (query and any(matches(query, t) for t in terms))
+            if not take and row["turns"] in TURN_OPTIONS[1:] and row["used"]:
+                durations[row["rev"]] = row["turns"]
         if take:
-            included.add(row["rev"])
-    return rows, included
+            positions[row["rev"]] = 1
+    if isinstance(text, str) and durations:
+        positions.update(_continuations(conn, sid, durations))
+    return rows, positions
 
 
 def preview(path, data):
-    check(set(data) == {"op", "text"})
+    check(set(data) in ({"op", "text"}, {"op", "text", "api_session"}))
+    sid = data.get("api_session", "")
+    check(isinstance(sid, str) and len(sid) <= 256 and not re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", sid))
     text = data["text"]
     check(isinstance(text, str) and len(text) <= 12000 and not re.search(r"[\ud800-\udfff]", text))
     with database(path) as conn:
-        rows, included = selection(conn, text)
+        rows, included = selection(conn, text, sid)
         return {"preview": [{"kind": row["kind"], "title": row["title"], "bytes": row["bytes"],
+                             "turns": row["turns"], "position": included.get(row["rev"], 0),
                              "on_demand": bool(json.loads(row["triggers"])), "included": row["rev"] in included}
                             for row in rows if row["kind"] != "skill" or row["rev"] in included]}
 
 
-def freeze(conn, text):
-    rows, included = selection(conn, text)
+def freeze(conn, text, sid=None):
+    rows, included = selection(conn, text, sid)
     chosen = [r for r in rows if r["rev"] in included]
     if not chosen and (not exists(conn) or not conn.execute(
             "SELECT 1 FROM web_core_documents WHERE used=1 LIMIT 1").fetchone()):
         return None
     conn.executemany("UPDATE web_core_documents SET used=1 WHERE rev=?",
                      [(r["rev"],) for r in chosen if not r["used"]])
-    return [r["rev"] for r in chosen]
+    ids = [r["rev"] for r in chosen]
+    hits = [r["rev"] for r in chosen if r["turns"] > 1 and included[r["rev"]] == 1]
+    return {"ids": ids, "hits": hits} if hits else ids
 
 
 def has_resident(conn, refs):
     """Called only after validating and rendering the same frozen revisions."""
     if not refs:
         return False
+    refs = _revisions(refs)
     keys = ",".join("?" for _ in refs)
-    rows = conn.execute(f"SELECT {trigger_field(conn)} FROM web_core_documents "
+    rows = conn.execute(f"SELECT {rule_fields(conn, triggers_only=True)} FROM web_core_documents "
                         f"WHERE rev IN ({keys}) AND kind IN ('prompt','profile')", refs)
     return any(not json.loads(row[0]) for row in rows)
 
 
 def _render(conn, refs):
     primary, optional, skills = [], [], []
-    field = trigger_field(conn)
+    field = rule_fields(conn, triggers_only=True)
     for rev in refs:
         row = conn.execute(f"SELECT kind,title,body,{field} FROM web_core_documents WHERE rev=? AND enabled=1 AND used=1",
                            (rev,)).fetchone()
@@ -267,8 +333,7 @@ def _render(conn, refs):
 
 
 def render(source, refs):
-    check(type(refs) is list and len(refs) <= MAX_FILES and
-          all(type(v) is int and 0 < v < 2**53 for v in refs) and len(refs) == len(set(refs)))
+    refs = _revisions(refs)
     if isinstance(source, sqlite3.Connection):
         return _render(source, refs)
     check(source is not None)

@@ -180,6 +180,24 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             return mid
         return foundation, selection, observed, dispatch
 
+    async def test_resumed_core_duration_restarts_only_on_direct_match(self):
+        from backend import web_core_settings as core
+        from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS
+        sid = 'duration-context-fixture'
+        foundation, _, observed, dispatch = await self.start_web_chat(sid)
+        budget = CodexBudgetObserver(self.relay, self.db)
+        foundation.runtime.scope(methods=frozenset(), notifications=NOTIFICATIONS, handler=budget.receive)
+        core.change(self.relay, dict(op='save', id='a'*32, rev=0, enabled=True, kind='prompt',
+                    title='固定设定', body='固定规则'*250))
+        core.change(self.relay, dict(op='save', id='b'*32, rev=0, enabled=True, kind='profile',
+                    title='三轮示例', body='限定的阅读偏好', triggers=['共读'], turns=3))
+        for n, text in enumerate(['共读', '嗯', '继续共读', '好', '下一章', '早安'], start=1):
+            await dispatch(text)
+            self.assertEqual(len(observed), n)
+            latest = observed[-1][-1][1][0][1]
+            self.assertEqual('限定的阅读偏好' in latest, n <= 5)
+            self.assertEqual('沿用常驻' in latest, n in (2,3,4,6))
+
     async def test_resumed_core_layers_keep_conditional_input_turn_local(self):
         from backend import web_core_settings as core
         from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS

@@ -230,17 +230,44 @@ def delete(conn, sid):
         conn.execute("DELETE FROM web_session_context WHERE root_id=?", (sid,))
 
 
-def snapshot(path, sid, device_timezone=None, *, now=None, text=None):
+def _freeze_documents(conn, sid, text, value):
+    from . import web_core_settings
+    refs = web_core_settings.freeze(conn, text, sid)
+    if refs is not None:
+        value["core_refs"] = refs
+
+
+def finalize_documents(conn, sid, text, meta):
+    """Select in the transaction inserting a fresh Web input, after admission.
+
+    Two devices can otherwise prepare snapshots concurrently against the same
+    last message. Nothing is consumed by an uncommitted input or a replay.
+    """
+    value = meta.get(META_KEY)
+    if not isinstance(value, dict) or value.get("core_pending") is not True:
+        return meta
+    if (not conn.in_transaction or meta.get("api_session") != sid or meta.get("channel") != "web"
+            or meta.get("source") != "relay" or "core_refs" in value):
+        raise ContextError("context_snapshot_invalid", 409)
+    value = dict(value)
+    del value["core_pending"]
+    private = meta.get("private") or meta.get("whisper")
+    _freeze_documents(conn, sid, None if private else text, value)
+    return {**meta, META_KEY: value}
+
+
+def snapshot(path, sid, device_timezone=None, *, now=None, text=None, defer_documents=False):
     now = now or datetime.now(timezone.utc)
     with database(path) as conn:
         state = _get(conn, sid)
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
         from .web_worlds import freeze
-        from . import web_relationship, web_core_settings
-        refs = web_core_settings.freeze(conn, text)
-        if refs is not None:
-            value["core_refs"] = refs
+        from . import web_relationship
+        if defer_documents:
+            value["core_pending"] = True
+        else:
+            _freeze_documents(conn, sid, text, value)
         value[web_relationship.META] = web_relationship.freeze(conn)
         from . import web_voice_reply
         if web_voice_reply.requested(text):

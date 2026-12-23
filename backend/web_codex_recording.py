@@ -110,7 +110,8 @@ def _receive(legacy, integration, runtime, sid, body, operation):
                         voice=True, codex_recording=True, transcribed=True, transcript_source='retained' if reuse else body['source'],
                         recording_sha256=digest, attachments=[body['attachment']], client_request_id=rid,
                         voice_request_id=rid, voice_fingerprint=fingerprint)
-            meta[context.META_KEY] = context.snapshot(legacy.RELAY_DB, sid, body.get('timezone'), text=text)
+            meta[context.META_KEY] = context.snapshot(legacy.RELAY_DB, sid, body.get('timezone'),
+                                                      text=text, defer_documents=True)
             try:
                 if not reuse:
                     created_file = _stage_recording(directory, body)
