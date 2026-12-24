@@ -12,3 +12,10 @@ pywebpush==2.3.0
 py-vapid==1.9.4
 
 python-multipart==0.0.32
+
+# Private stdio Engawa MCP 0.3.0 (backend/vendor/engawa_mcp), no browser runtime.
+mcp==2.4.1
+feedparser==6.0.14
+ephem==4.2.1
+beautifulsoup4==4.15.0
+readability-lxml==0.9

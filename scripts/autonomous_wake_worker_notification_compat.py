@@ -284,6 +284,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             return result
         result.pop("_nest_save", None)
         result.pop("_codex_decide", None)
+        result.pop("_engawa_active", None)
         if pref["mode"] == "codex":
             try:
                 floor = int(result.get("min_contact_idle_seconds") or 0)
@@ -332,6 +333,14 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         _run_target[run_id] = pref
         # Only this local launcher can grant note creation. A remote JSON value cannot.
         floor = _run_min_idle_seconds[run_id]
+        from backend import engawa
+        if engawa.enabled() and context.get("shareable") and context.get("api_session"):
+            def current():
+                now = _canonical_context()
+                return (engawa.enabled() and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
+                        and now.get("shareable") and now["api_session"] == context["api_session"]
+                        and now.get("last_event") == context["last_event"])
+            result["_engawa_active"] = current
         if (context.get("shareable") and context.get("api_session") and context["idle_seconds"] >= floor
                 and not worker._contact_required(result)):
             from backend import web_nest_gifts

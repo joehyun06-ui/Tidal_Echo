@@ -159,6 +159,11 @@ def main() -> int:
         return 2
     # Preserve the existing independent Codex qualification gate.
     codex_entrypoints_enabled(os.environ)
+    # The owner's P3 deployment opts in. Standalone relay/test installations
+    # stay off unless deliberately enabled. Never prevent chat from booting.
+    from backend import engawa
+    os.environ.setdefault("GUITING_ENGAWA_ENABLED", "1")
+    engawa.preflight()
     original = render_start.child_commands
 
     def selected(config, executable=None):

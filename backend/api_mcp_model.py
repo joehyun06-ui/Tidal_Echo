@@ -69,8 +69,9 @@ def parse_calls(values, responses=False):
 async def round_trip(legacy, route, messages, definitions, sink, *, responses):
     streaming = bool(legacy.STREAM_OUTPUT)
     body = legacy._responses_body(route, messages, stream=streaming) if responses else legacy._chat_completion_body(route, messages, stream=streaming)
-    body['tools'] = [{'type': 'function', **d} if responses else {'type': 'function', 'function': d} for d in definitions]
-    body['parallel_tool_calls'] = False
+    if definitions:
+        body['tools'] = [{'type': 'function', **d} if responses else {'type': 'function', 'function': d} for d in definitions]
+        body['parallel_tool_calls'] = False
     if responses:
         body['include'] = ['reasoning.encrypted_content']
     body = usage_ledger_capture.prepare_body(body, responses=responses)
@@ -196,7 +197,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
     return text, usage, output, requested
 
 
-async def run(legacy, route, messages, context, sink, *, before_call=None, inline=False):
+async def run(legacy, route, messages, context, sink, *, before_call=None, inline=False, terminal_only=False):
     from .web_context_budget import usage_fields
     from .private_inline import Joint, private_arguments, project
     diary = isinstance(inline, Joint)
@@ -223,6 +224,9 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
             if not calls:
                 return {'outcome': 'success', 'text': all_text, 'model': route['model'], 'usage': usage,
                         'usage_complete': reports == requests, 'cache_complete': cache_complete, 'tried': []}
+            if terminal_only:
+                # Wake parses only the final decision JSON, never intermediate tool prose.
+                all_text = ''
             if iteration == 4 or len(seen) + len(calls) > 8 or any(c[0] in seen for c in calls):
                 raise McpError('tool_limit')
             if diary:

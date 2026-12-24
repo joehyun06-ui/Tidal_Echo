@@ -1,4 +1,4 @@
-"""Generate a replacement in a disposable, tool-free native thread."""
+"""Tool-free rewrites. Only a verified wake may bind an isolated Engawa reader."""
 import asyncio
 from contextlib import nullcontext, suppress
 
@@ -8,7 +8,8 @@ from .web_codex_fork import _pin
 from .web_session_fork import ForkError
 
 
-async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None, wake=False):
+async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None, wake=False,
+                   wake_active=None):
     foundation = runtime.foundation
     if not runtime.generation_enabled:
         raise ForkError("rewrite_unavailable", 503)
@@ -37,18 +38,30 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
         scope = foundation.runtime.scope(methods=GENERATION_RPC_METHODS,
             notifications=frozenset({"item/completed", "turn/completed"}), handler=receive)
         protocol = CodexGenerationProtocol(foundation.generation.config, CodexGenerationHardeningTransport(scope))
+        reader = None
         try:
             if wake:
                 from .codex_generation_protocol import ModelSelection
                 selection = ModelSelection(pin["model"], pin["reasoning_effort"], pin["model_provider"])
+                manager = getattr(runtime, "chat_mcp", None)
+                if manager and callable(wake_active) and manager.wake_reader is None:
+                    from .engawa_wake import NativeReader
+                    reader = NativeReader(wake_active)
+                    protocol.install_chat_mcp(reader)
+                    manager.wake_reader = reader
             else:
                 selection = await protocol.qualify(pin["model"], pin["reasoning_effort"])
             thread = await protocol.start_thread(api_session=sid, attempt_id=request_id, persona=instruction,
                                                  selection=selection, ephemeral=True)
             if thread.model_provider != pin["model_provider"]:
                 raise ForkError("rewrite_provider_unavailable")
+            if reader:
+                reader.thread = thread.thread_id
             turn = await protocol.start_turn(thread_id=thread.thread_id, client_message_id=request_id, text=passage,
                                             model=pin["model"], reasoning_effort=pin["reasoning_effort"])
+            if reader:
+                reader.turn = turn.turn_id
+                reader.ready.set()
             result = await done
             if result.get("id") != turn.turn_id or result.get("status") != "completed" or result.get("error"):
                 raise ForkError("rewrite_output_incomplete", 422)
@@ -57,6 +70,9 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
                 text = final[1]
             return {"outcome": "success", "text": text}
         finally:
+            if reader:
+                manager.wake_reader = None
+                await reader.close()
             try:
                 async with asyncio.timeout(2):
                     if thread and turn and (not done.done() or done.cancelled()):

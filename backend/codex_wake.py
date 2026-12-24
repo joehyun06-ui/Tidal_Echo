@@ -333,10 +333,16 @@ def idle(path, store_path, pref):
 
 async def while_idle(runtime, t, instruction, prompt, selected):
     """Let a foreground message interrupt a background turn, even in a different chat."""
-    from . import web_codex_rewrite
+    from . import engawa, web_codex_rewrite
 
     args = (runtime.relay_db, runtime.config.store_path, t["pref"])
     check(await asyncio.to_thread(idle, *args))
+    def current():
+        with connection(runtime.relay_db) as db:
+            verify(db, t)
+        return idle(*args)
+
+    extra = {"wake_active": current} if engawa.enabled() else {}
     task = asyncio.create_task(
         web_codex_rewrite.generate(
             runtime,
@@ -346,6 +352,7 @@ async def while_idle(runtime, t, instruction, prompt, selected):
             prompt,
             owned_session=selected,
             wake=True,
+            **extra,
         )
     )
     try:
@@ -361,7 +368,7 @@ async def while_idle(runtime, t, instruction, prompt, selected):
 
 
 async def decide(runtime, authority, body):
-    """Execute one model turn on the loop's signed-in shared Codex process."""
+    """Run a single isolated decision with optional local Engawa reads."""
     from scripts import autonomous_wake_worker as worker
 
     from . import sinus_wake
@@ -384,7 +391,7 @@ async def decide(runtime, authority, body):
         s = await asyncio.to_thread(reserve, path, t)
         selected = s["pin"]
         persona = runtime.worker._load_persona(selected)
-        # No API memories, private diary, tools or prior provider's scheduling text.
+        # No API memories, diary, chat tools or prior provider's scheduling text.
         context = {
             "recent_messages": s["history"],
             "idle_seconds": s["idle"],

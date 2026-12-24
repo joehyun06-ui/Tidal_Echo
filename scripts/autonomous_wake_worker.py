@@ -7,11 +7,8 @@ next wake. The scheduling contract follows sinus-rhythm semantics: every
 successful agent round selects ``next_wakeup_minutes`` plus a short neutral
 ``did`` baton; failures use a bounded fallback.
 
-The current API model is not yet an MCP-capable agent runtime, so the first
-version carries the ``schedule_wakeup(minutes, did)`` request in the model's
-strict structured result and applies it through ``backend.sinus_wake``. When a
-real MCP runtime is added, the same state store can be exposed as the MCP tool
-without changing the daemon or persisted state contract.
+Only canonical local wake grants can read Engawa. Scheduling and delivery
+remain application-owned and use the final structured decision exclusively.
 
 Contact policy is deliberately separate from wake scheduling. The agent may
 choose ``silent`` twice in a row; after two consecutive autonomous silent runs,
@@ -441,16 +438,21 @@ def _parse_model_decision(raw: object, *, require_message: bool = False, allow_g
 async def _invoke_model(
     messages: list[dict[str, str]],
     config: WakeWorkerConfig,
+    *, engawa_active=None,
 ) -> tuple[object, str]:
     from examples import api_loop
 
-    out = await api_loop.run_model(
-        messages,
-        emit_stream=False,
-        allow_fallback=True,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-    )
+    if callable(engawa_active):
+        from backend.engawa_wake import decide_api
+        out = await decide_api(api_loop, messages, config, engawa_active)
+    else:
+        out = await api_loop.run_model(
+            messages,
+            emit_stream=False,
+            allow_fallback=True,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+        )
     outcome = out.get("outcome")
     if outcome != "success":
         category = (
@@ -471,7 +473,8 @@ async def _decide(
         return await context["_codex_decide"](state)
     require_message = _contact_required(context)
     messages = _build_model_messages(context, config, state)
-    raw, model = await _invoke_model(messages, config)
+    active = context.get("_engawa_active")
+    raw, model = await _invoke_model(messages, config, **({"engawa_active":active} if callable(active) else {}))
     try:
         return _parse_model_decision(raw, require_message=require_message,
                                      allow_gift=callable(context.get("_nest_save"))), model
