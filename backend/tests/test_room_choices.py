@@ -296,7 +296,9 @@ class Api(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("paper", items(self.path))
         await self.send()
         self.assertIn("paper", items(self.path))
-        web_nest.save(self.path, {"op": "delete", "id": key, "rev": 4})
+        web_nest.save(self.path, {"op": "delete", "id": key, "rev": 4, "shelf": "note"})
+        self.assertEqual(items(self.path)["paper"]["value"], gifts.NOTE["text"])
+        web_nest.save(self.path, {"op": "delete", "id": key, "rev": 5, "shelf": "star"})
         self.assertNotIn("paper", items(self.path))
 
     async def test_unstar_during_generation_wins(self):

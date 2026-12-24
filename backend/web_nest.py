@@ -27,7 +27,15 @@ FILTERS = {"timeline": "on_line=1", "star": "starred=1", "home": "pinned=1",
 MAX_FILE = 2 * 1024 * 1024
 MAX_STORE = 128 * 1024 * 1024
 PAGE = 24
-FIELDS = "seq,id,kind,day,detail,rev,pinned,starred,on_line,created,filename,length(attachment) AS size"
+FIELDS = "seq,id,kind,detail,rev,pinned,starred,on_line,created,filename,length(attachment) AS size"
+PLACES = {"note": None, "timeline": "on_line", "star": "starred", "home": "pinned"}
+# Keep the original row (especially a sealed letter and its source) intact.
+# Existing records without a shelf override continue to use their original fields.
+LISTING = f"""WITH listing AS (
+    SELECT {FIELDS}, coalesce(s.display_day,n.day) AS day, s.fields, s.memo
+      FROM web_nest n LEFT JOIN web_nest_shelves s ON s.entry_id=n.id AND s.shelf=?
+     WHERE n.removed=0 AND coalesce(s.hidden_rev,0)=0
+)"""
 
 
 @contextmanager
@@ -44,6 +52,10 @@ def connect(path, write=False):
             attachment BLOB, initial TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)""")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS web_nest_pin ON web_nest(pinned) WHERE pinned=1")
         c.execute("CREATE INDEX IF NOT EXISTS web_nest_dates ON web_nest(day,seq)")
+        c.execute("""CREATE TABLE IF NOT EXISTS web_nest_shelves(
+            entry_id TEXT NOT NULL, shelf TEXT NOT NULL CHECK(shelf IN ('note','timeline','star','home')),
+            display_day TEXT, fields TEXT, memo TEXT NOT NULL DEFAULT '',
+            hidden_rev INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(entry_id,shelf))""")
         c.execute("""CREATE TABLE IF NOT EXISTS web_nest_giving(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rev INTEGER NOT NULL)""")
@@ -101,7 +113,7 @@ def validate(kind, b):
 
 
 def get_row(c, key):
-    row = c.execute(f"SELECT {FIELDS} FROM web_nest WHERE id=? AND removed=0", (ident(key),)).fetchone()
+    row = c.execute(f"SELECT {FIELDS},day FROM web_nest WHERE id=? AND removed=0", (ident(key),)).fetchone()
     check(row, "missing", 404)
     return unpack(row)
 
@@ -109,10 +121,24 @@ def get_row(c, key):
 def unpack(row):
     d = dict(row)
     d.update(json.loads(d.pop("detail")))
-    if d.get("creator") == "ai" and not d["viewed"]:
-        # A list refresh returns the envelope only, never the text or link.
-        d.update(title="", text="", url="")
+    fields, memo = d.pop("fields", None), d.pop("memo", None)
+    if d.get("creator") == "ai":
+        if not d["viewed"]:
+            # A refresh returns only the envelope, including after undo.
+            d.update(title="", text="", url="")
+        elif memo:
+            d["memo"] = memo
+    elif fields:
+        d.update(json.loads(fields))
     return d
+
+
+def at(c, key, shelf):
+    check(isinstance(shelf, str) and shelf in PLACES)
+    row = c.execute(LISTING + f"SELECT * FROM listing WHERE id=? AND {FILTERS[shelf]}",
+                    (shelf, key)).fetchone()
+    check(row, "missing", 404)
+    return unpack(row)
 
 
 def giving(c):
@@ -122,7 +148,7 @@ def giving(c):
 
 def read(path, tab, cursor):
     check(tab in FILTERS)
-    where = "removed=0 AND " + FILTERS[tab]
+    where = FILTERS[tab]
     args = ()
     if cursor:
         check(re.fullmatch(r"[0-9-]{10}:[0-9]{1,15}", cursor))
@@ -130,18 +156,23 @@ def read(path, tab, cursor):
         where += " AND (day,seq)<(?,?)"
         args = (day_key(day), int(seq))
     with connect(path) as c:
-        rows = c.execute(f"SELECT {FIELDS} FROM web_nest WHERE {where} ORDER BY day DESC,seq DESC LIMIT ?",
-                         (*args, PAGE + 1)).fetchall()
+        # Apply the shelf's date and visibility before pagination.
+        rows = c.execute(LISTING + f"SELECT * FROM listing WHERE {where} ORDER BY day DESC,seq DESC LIMIT ?",
+                         (tab, *args, PAGE + 1)).fetchall()
         result = [unpack(r) for r in rows[:PAGE]]
         more = f"{result[-1]['day']}:{result[-1]['seq']}" if len(rows) > PAGE else ""
         out = {"items": result, "next": more}
         if tab in ("home", "note"):
             out["giving"] = giving(c)
+        if tab == "note" and not cursor:
+            # A home pin is independent. Never reinsert a hidden inbox entry via the pin.
+            pinned = c.execute(LISTING + "SELECT * FROM listing WHERE pinned=1 AND kind='note'", (tab,)).fetchone()
+            out["pinned_note"] = unpack(pinned) if pinned else None
         if tab in ("home", "note") and not cursor and out["giving"]["enabled"]:
             # An invitation is independent of the user's pinned note. No read on fetch.
-            row = c.execute(f"""SELECT {FIELDS} FROM web_nest
-                WHERE removed=0 AND kind='note' AND json_extract(detail,'$.creator')='ai'
-                AND json_extract(detail,'$.viewed')=0 ORDER BY seq DESC LIMIT 1""").fetchone()
+            row = c.execute(LISTING + """SELECT * FROM listing
+                WHERE kind='note' AND json_extract(detail,'$.creator')='ai'
+                AND json_extract(detail,'$.viewed')=0 ORDER BY seq DESC LIMIT 1""", ("note",)).fetchone()
             if row:
                 item = unpack(row)
                 out["left"] = ({k: item[k] for k in ("id", "tag", "day", "source")}
@@ -190,6 +221,8 @@ def create(c, b, key):
     prior = c.execute("SELECT removed,initial FROM web_nest WHERE id=?", (key,)).fetchone()
     if prior:
         check(not prior[0] and prior[1] == fingerprint, "changed", 409)
+        check(not c.execute("SELECT 1 FROM web_nest_shelves WHERE entry_id=? AND shelf=? AND hidden_rev>0",
+                            (key, kind)).fetchone(), "changed", 409)
         return
     if raw:
         used = c.execute("SELECT coalesce(sum(length(attachment)),0) FROM web_nest").fetchone()[0]
@@ -200,6 +233,110 @@ def create(c, b, key):
     c.execute("""INSERT INTO web_nest(id,kind,day,detail,rev,pinned,starred,on_line,created,filename,attachment,initial)
                  VALUES(?,?,?,?,1,?,0,?,?,?,?,?)""",
               (key, kind, b["day"], detail, kind == "note", kind == "timeline", now(), name, raw, fingerprint))
+
+
+def set_copy(c, key, shelf, values):
+    # Copy only editable fields on explicit placement. Never copy a private memo,
+    # chat reference or generated letter body between shelves.
+    if values.get("creator") == "ai":
+        c.execute("DELETE FROM web_nest_shelves WHERE entry_id=? AND shelf=?", (key, shelf))
+        return
+    fields = dump({k: values[k] for k in ("tag", "title", "text", "url")})
+    c.execute("""INSERT INTO web_nest_shelves(entry_id,shelf,display_day,fields)
+                 VALUES(?,?,?,?) ON CONFLICT(entry_id,shelf) DO UPDATE SET
+                 display_day=excluded.display_day,fields=excluded.fields,hidden_rev=0,memo=''""",
+              (key, shelf, values["day"], fields))
+
+
+def remove(c, row, shelf):
+    key = row["id"]
+    check(shelf in ("note", "star", "timeline"))
+    at(c, key, shelf)
+    revision = row["rev"] + 1
+    c.execute("""INSERT INTO web_nest_shelves(entry_id,shelf,hidden_rev) VALUES(?,?,?)
+                 ON CONFLICT(entry_id,shelf) DO UPDATE SET hidden_rev=excluded.hidden_rev""",
+              (key, shelf, revision))
+    flag = PLACES[shelf]
+    if flag:
+        c.execute(f"UPDATE web_nest SET {flag}=0 WHERE id=?", (key,))
+    if shelf == "star":
+        from .web_room_choices import unpin
+        unpin(c, key)
+    c.execute("UPDATE web_nest SET rev=rev+1 WHERE id=?", (key,))
+    return {"deleted": key, "shelf": shelf, "rev": revision}
+
+
+def restore(c, key, b):
+    keys(b, "op", "id", "shelf", "rev")
+    shelf = b["shelf"]
+    check(shelf in ("note", "timeline", "star"))
+    # Only the deletion of this very placement can be undone. A later re-add
+    # invalidates it, but a change on a different shelf is harmless.
+    rev = number(b["rev"])
+    check(rev > 0)
+    updated = c.execute("""UPDATE web_nest_shelves SET hidden_rev=0
+                           WHERE entry_id=? AND shelf=? AND hidden_rev=?""", (key, shelf, rev))
+    check(updated.rowcount == 1, "changed", 409)
+    flag = PLACES[shelf]
+    if flag:
+        c.execute(f"UPDATE web_nest SET {flag}=1 WHERE id=?", (key,))
+    c.execute("UPDATE web_nest SET rev=rev+1 WHERE id=?", (key,))
+    return {"item": at(c, key, shelf)}
+
+
+def scoped(c, row, b):
+    key, op = row["id"], b["op"]
+    # Older clients do not identify their active screen. An ambiguous operation
+    # must not wipe a different copy, even before the PWA has been updated.
+    if "shelf" not in b:
+        check(op in ("edit", "delete") and not row["starred"] and
+              (row["kind"] == "timeline" or not row["on_line"]), "changed", 409)
+        b = dict(b, shelf=row["kind"])
+    shelf = b["shelf"]
+    check(shelf in ("note", "timeline", "star"))
+    if op == "delete":
+        keys(b, "op", "id", "rev", "shelf")
+        return remove(c, row, shelf)
+    current = at(c, key, shelf)
+    if op == "memo":
+        keys(b, "op", "id", "rev", "shelf", "memo")
+        check(current.get("creator") == "ai" and current["viewed"], "original", 409)
+        check(_valid_text(b["memo"], 600) and len(b["memo"].encode("utf-16-le")) <= 1200)
+        c.execute("""INSERT INTO web_nest_shelves(entry_id,shelf,memo) VALUES(?,?,?)
+                     ON CONFLICT(entry_id,shelf) DO UPDATE SET memo=excluded.memo""", (key, shelf, b["memo"].strip()))
+    else:
+        keys(b, "op", "id", "rev", "shelf", "tag", "title", "text", "day", "url")
+        check(current.get("creator") != "ai", "original", 409)
+        validate(current["kind"], b)
+        set_copy(c, key, shelf, b)
+    c.execute("UPDATE web_nest SET rev=rev+1 WHERE id=?", (key,))
+    return {"item": at(c, key, shelf)}
+
+
+def place(c, row, b):
+    key, op = row["id"], b["op"]
+    check(row["kind"] == "note" and row.get("viewed", True))
+    check(op in ("star", "timeline", "pin") and type(b.get("value")) is bool)
+    if "from" not in b:
+        b = dict(b, **{"from": "note"})
+    keys(b, "op", "id", "rev", "value", "pin", "from")
+    origin = at(c, key, b["from"])
+    shelf = "home" if op == "pin" else op
+    flag = PLACES[shelf]
+    check(bool(row[flag]) != b["value"], "changed", 409)
+    if op == "pin" and b["value"]:
+        pin(c, b["pin"])
+    else:
+        check(b["pin"] == "")
+    if b["value"]:
+        set_copy(c, key, shelf, origin)
+    elif op != "pin":
+        return remove(c, row, shelf)
+    c.execute(f"UPDATE web_nest SET {flag}=?,rev=rev+1 WHERE id=?", (b["value"], key))
+    if b["value"]:
+        return {"item": at(c, key, shelf)}
+    # The inbox copy may have been removed while the independent pin was kept.
+    return {"item": dict(origin, pinned=0, rev=row["rev"] + 1)}
 
 
 def save(path, b):
@@ -214,40 +351,35 @@ def save(path, b):
         key = ident(b.get("id"))
         if op == "create":
             create(c, b, key)
-        else:
-            row = get_row(c, key)
-            check(number(b.get("rev")) == row["rev"], "changed", 409)
-            if op == "delete":
-                keys(b, "op", "id", "rev")
-                from .web_room_choices import unpin
-                unpin(c, key)
-                c.execute("""UPDATE web_nest SET removed=1,pinned=0,starred=0,on_line=0,detail='{}',
-                             day='',created='',filename='',attachment=NULL,initial='',kind='' WHERE id=?""", (key,))
-                return {"deleted": key}
-            if op == "view":
-                keys(b, "op", "id", "rev")
-                check(row.get("creator") == "ai")
-                # Monotonic receipt. It never invalidates a concurrent star or pin.
-                c.execute("UPDATE web_nest SET detail=json_set(detail,'$.viewed',json('true')) WHERE id=?", (key,))
-            elif op == "edit":
-                check(row.get("creator") != "ai", "original", 409)
-                keys(b, "op", "id", "rev", "tag", "title", "text", "day", "url")
-                validate(row["kind"], b)
-                detail = dump({k: b[k] for k in ("tag", "title", "text", "url")} | {"source": row["source"]})
-                c.execute("UPDATE web_nest SET detail=?,day=?,rev=rev+1 WHERE id=?", (detail, b["day"], key))
-            else:
-                cols = {"star": "starred", "timeline": "on_line", "pin": "pinned"}
-                check(row.get("viewed", True))
-                keys(b, "op", "id", "rev", "value", "pin")
-                check(row["kind"] == "note" and op in tuple(cols) and type(b["value"]) is bool)
-                if op == "pin" and b["value"]:
-                    pin(c, b["pin"])
-                else:
-                    check(b["pin"] == "")
-                c.execute(f"UPDATE web_nest SET {cols[op]}=?,rev=rev+1 WHERE id=?", (b["value"], key))
-                if op == "star" and not b["value"]:
-                    from .web_room_choices import unpin
-                    unpin(c, key)
+            if b["kind"] in ("note", "timeline"):
+                return {"item": at(c, key, b["kind"])}
+            return {"item": get_row(c, key)}
+        row = get_row(c, key)
+        if op == "restore":
+            return restore(c, key, b)
+        check(number(b.get("rev")) == row["rev"], "changed", 409)
+        if op == "view":
+            keys(b, "op", "id", "rev")
+            check(row.get("creator") == "ai")
+            at(c, key, "note")
+            # Monotonic receipt. It never invalidates a concurrent star or pin.
+            c.execute("UPDATE web_nest SET detail=json_set(detail,'$.viewed',json('true')) WHERE id=?", (key,))
+            return {"item": at(c, key, "note")}
+        if op in ("star", "timeline", "pin"):
+            return place(c, row, b)
+        check(op in ("edit", "delete", "memo"))
+        if row["kind"] in ("note", "timeline"):
+            return scoped(c, row, b)
+        if op == "delete":
+            keys(b, "op", "id", "rev")
+            c.execute("""UPDATE web_nest SET removed=1,pinned=0,starred=0,on_line=0,detail='{}',
+                         day='',created='',filename='',attachment=NULL,initial='',kind='' WHERE id=?""", (key,))
+            return {"deleted": key}
+        check(op == "edit" and row.get("creator") != "ai", "original", 409)
+        keys(b, "op", "id", "rev", "tag", "title", "text", "day", "url")
+        validate(row["kind"], b)
+        detail = dump({k: b[k] for k in ("tag", "title", "text", "url")} | {"source": row["source"]})
+        c.execute("UPDATE web_nest SET detail=?,day=?,rev=rev+1 WHERE id=?", (detail, b["day"], key))
         return {"item": get_row(c, key)}
 
 

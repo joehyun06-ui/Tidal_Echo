@@ -132,8 +132,12 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         self.reply=lambda p:"下一回"
         await self.send()
         self.assertNotIn(NOTE["text"],str(self.calls))
-        nest.save(self.path,dict(op="delete",id=key,rev=3))
+        with self.assertRaisesRegex(Error, "changed"):
+            nest.save(self.path,dict(op="delete",id=key,rev=3))
+        nest.save(self.path,dict(op="delete",id=key,rev=3,shelf="note"))
         self.assertEqual(inbox(self.path)["items"],[pin])
+        for tab in ("timeline","star"):
+            self.assertEqual(nest.read(self.path,tab,"")["items"][0]["text"],NOTE["text"])
 
     async def test_revoked_during_call_bad_nonce_bad_json_and_abort(self):
         switch(self.path)
