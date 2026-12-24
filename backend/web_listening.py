@@ -11,6 +11,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from .listening import codex as music_tools
 from .listening.playback import Playback, clean
 from .listening.sdk import Adapter, ListenError, require
 from .web_mcp_chat_routes import ID
@@ -54,7 +55,7 @@ def nonce():
 def validate(data):
     fields = {
         'qr':set(), 'check':{'flow'}, 'bind':{'flow'}, 'cancel':{'flow'}, 'unlink':set(),
-        'follows':set(), 'wait':{'peer','session'}, 'stop':set(), 'session':{'session'},
+        'follows':set(), 'wait':{'peer','session'}, 'stop':set(), 'session':{'session'}, 'codex':{'session'},
         'pause':{'frame'}, 'resume':{'frame'}, 'next':{'frame'}, 'previous':{'frame'}, 'end':set(),
         'search':{'keywords'}, 'queue':{'frame','offset'},
         'enqueue':{'frame','song'}, 'jump':{'frame','song'},
@@ -103,6 +104,7 @@ class Listener:
         self.since = self.deadline = 0
         self.control_seq = 0
         self.matches = {}
+        self.controller = music_tools.Controller(self)
         self.join_check = 0
 
     async def init(self):
@@ -116,7 +118,7 @@ class Listener:
         result = dict(ok=True, version=1, rev=self.revision, phase=self.phase,
                       account=self.account['account'] if self.account else None,
                       peer=self.account.get('peer','') if self.account else '',
-                      issue=self.problem, session=self.session, playing=None)
+                      issue=self.problem, session=self.session, codex_session=self.controller.session, playing=None)
         if self.phase=='waiting':
             result['remaining'] = max(0, int(self.deadline-time.monotonic()))
         if self.phase=='live':
@@ -180,6 +182,7 @@ class Listener:
         self.phase, self.room, self.peer, self.session = 'idle','','',''
         self.track, self.last_beat, self.problem = Playback(),None,problem
         self.matches.clear()
+        self.controller.select('')
         self.control_seq = 0
         self.revision = nonce()
 
@@ -190,6 +193,8 @@ class Listener:
         account = dict(self.account,peer=peer)
         await asyncio.to_thread(store,self.path,account)
         self.account, self.peer, self.session = account,peer,sid
+        if sid!=self.controller.session:
+            self.controller.select('')
         self.phase, self.problem = 'waiting',''
         self.deadline, self.since = time.monotonic()+WAIT, int(time.time()*1000)
         self.revision = nonce()
@@ -295,7 +300,7 @@ class Listener:
         rows = [info.get(song,dict(id=song,title='曲目 '+song,artist='',album='',duration=0)) for song in page]
         return dict(queue=dict(items=rows,total=len(ids),offset=start,frame=frame))
 
-    async def enqueue(self, frame, song):
+    async def enqueue(self, frame, song, *, guard=None):
         require(self.matches.get(song,0)>time.monotonic(),'search_again',409)
         track = await self.checked_track(frame)
         require(song not in track.ids,'duplicate',409)
@@ -303,6 +308,8 @@ class Listener:
         require(track.writable(),'queue_unknown',409)
         version = track.queue['version']+1
         expected = [*track.ids,song]
+        if guard:
+            await guard()
         self.problem='sync'
         # The SDK accepts a full list. Build it exclusively from the fresh server
         # snapshot, append one ID, then check the result. Never retry a write.
@@ -321,7 +328,7 @@ class Listener:
                 raise
         raise ListenError('unconfirmed',409)
 
-    async def control(self, op, frame, song=None):
+    async def control(self, op, frame, song=None, *, guard=None):
         track = await self.checked_track(frame)
         command = {'pause':'PAUSE','resume':'PLAY','next':'GOTO','previous':'GOTO','jump':'GOTO'}[op]
         require(command!=track.status, 'changed',409)
@@ -330,6 +337,8 @@ class Listener:
         target = {'next':track.next, 'previous':track.previous, 'jump':song}.get(op,track.song)
         require(target,'order',409)
         expected = 'PAUSE' if command=='PAUSE' else 'PLAY'
+        if guard:
+            await guard()
         self.control_seq+=1
         self.problem='sync'
         await self.call('control',room=self.room,command=command,song=track.song,target=target,
@@ -346,6 +355,10 @@ class Listener:
     async def operate(self, body):
         op = validate(body)
         revision = body['rev']
+        # Revoke immediately, including while a tool is checking the remote room.
+        if revision==self.revision and self.controller.session and (
+                op in ('stop','unlink','end') or op in ('codex','session') and body['session']!=self.controller.session):
+            self.controller.select('')
         # Invalidate the wait synchronously before interrupting the read. A
         # queued session change or a failed unlink must not strand a cancelled
         # waiter or let a late invitation through. Joining is already a write.
@@ -378,8 +391,18 @@ class Listener:
             elif op=='stop':
                 require(self.phase=='waiting','changed',409)
                 self.reset()
+            elif op=='codex':
+                # Optional control is separate from the existing read-only sharing preference.
+                sid = body['session']
+                require(self.phase in ('idle','waiting','live'),'changed',409)
+                if sid and self.phase!='idle':
+                    self.session=sid
+                self.controller.select(sid)
+                self.revision=nonce()
             elif op=='session':
                 require(self.phase!='idle','changed',409)
+                if body['session']!=self.controller.session:
+                    self.controller.select('')
                 self.session, self.revision = body['session'], nonce()
             elif op=='end':
                 require(self.phase=='live','changed',409)
@@ -403,6 +426,7 @@ class Listener:
 
 def install_relay(relay):
     listener = Listener(relay.DB_PATH)
+    music_tools.install(relay, listener.controller)
     original_lifespan = relay.app.router.lifespan_context
 
     @asynccontextmanager

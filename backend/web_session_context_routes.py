@@ -171,12 +171,15 @@ def install_relay(relay):
 
     original = relay.dispatch_human_message
     async def dispatch(text, *, attachments=None, api_session='', existing_message=None, route=True, extra_meta=None):
+        grant = None
         if route and existing_message is None and api_session and relay.brain_target() == 'loop' and extra_meta and extra_meta.get('channel') == 'web' and extra_meta.get('source') == 'relay':
             try:
                 private = extra_meta.get('private') or extra_meta.get('whisper')
                 snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'),
                                             text=None if private else text, defer_documents=True)
                 if listening is not None and not private:
+                    if listening.controller.session==api_session:
+                        grant = listening.revision
                     song = listening.capture(api_session)
                     if song:
                         snapshot['listening'] = song
@@ -184,6 +187,9 @@ def install_relay(relay):
                 extra_meta.pop('client_timezone', None)
             except (context.ContextError, sqlite3.Error, OSError):
                 raise HTTPException(status_code=503, detail='context_storage_unavailable') from None
-        return await original(text, attachments=attachments, api_session=api_session, existing_message=existing_message, route=route, extra_meta=extra_meta)
+        message = await original(text, attachments=attachments, api_session=api_session, existing_message=existing_message, route=route, extra_meta=extra_meta)
+        if grant and isinstance(message,dict):
+            listening.controller.admit(api_session,message.get('id'),grant)
+        return message
     relay.dispatch_human_message = dispatch
     relay._WEB_SESSION_CONTEXT_INSTALLED = True
