@@ -148,6 +148,8 @@ def finish(authority, target, *, relay_db, select=False):
                     meta['version_usage'] = usage
                 conn.execute('UPDATE messages SET meta=? WHERE id=?', (json.dumps(meta, ensure_ascii=False), row['id']))
             if select:
+                from .web_handoff import invalidate
+                invalidate(conn, edge['root_id'], selected=target)
                 conn.execute('INSERT OR REPLACE INTO web_version_selections VALUES (?,?)', (edge['root_id'], target))
 
 
@@ -184,6 +186,9 @@ def select_version(authority, root_id, body, *, relay_db):
             (target['id'] != root_id and not any(e['root_id'] == root_id and e['version_id'] == target['id'] for e in state['versions']))):
         raise ForkError('version_selection_conflict')
     with closing(connect(relay_db)) as conn, conn:
+        from .web_handoff import invalidate
+        conn.execute("BEGIN IMMEDIATE")
+        invalidate(conn, root_id, selected=target['id'])
         conn.execute('INSERT OR REPLACE INTO web_version_selections VALUES (?,?)', (root_id, target['id']))
     return {'ok': True, 'root_id': root_id, 'version_id': target['id']}
 

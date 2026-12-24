@@ -534,6 +534,7 @@ def init_db() -> None:
 
 def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
     ts = meta.get("ts") or now_iso()
+    ticket = meta.pop("_gt_ticket", None) if direction == "in" and kind == "user" else None
     with db() as conn:
         if direction == "out" and meta.get("source") == "autonomous_wake":
             from backend.autonomous_wake_session_guard import AutonomousWakeSessionError, selected_wake_version
@@ -552,6 +553,12 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             "INSERT INTO messages (ts, direction, kind, text, meta) VALUES (?,?,?,?,?)",
             (ts, direction, kind, text, json.dumps(meta, ensure_ascii=False)),
         )
+        if ticket is not None:
+            from backend import web_handoff
+            try:
+                web_handoff.claim(conn, meta["api_session"], cur.lastrowid, "codex", ticket)
+            except web_handoff.Error as exc:
+                raise HTTPException(409, detail="handoff_changed") from exc
         conn.commit()
         mid = cur.lastrowid
     return {"id": mid, "ts": ts, "direction": direction, "kind": kind, "text": text, "meta": meta}
@@ -2717,6 +2724,11 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "handoff" in body:
+        if (not isinstance(body["handoff"], dict) or not text or attachments or not api_session
+                or not receipt_meta or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+            raise HTTPException(409, detail="handoff_changed")
+        receipt_meta["_gt_ticket"] = body["handoff"]
     if "pending_windows" in body:
         from backend.pending_thoughts import narrow
         receipt_meta["pending_eligible"] = await asyncio.to_thread(narrow, DB_PATH, api_session, body["pending_windows"])

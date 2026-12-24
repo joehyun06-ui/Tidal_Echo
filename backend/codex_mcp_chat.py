@@ -351,6 +351,8 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
             augmented = hint + "\n\n【当前用户消息】\n" + body
             if len(augmented) <= 1_048_576:
                 text = replace(text, text=augmented) if isinstance(text, ImageMessageInput) else augmented
+        from .web_handoff import codex_input
+        text = await asyncio.to_thread(codex_input, self.runtime.relay_db, sid, mid, text)
         await super()._dispatch_turn(job_id, session, text, persona)
 
     async def _process(self, job):

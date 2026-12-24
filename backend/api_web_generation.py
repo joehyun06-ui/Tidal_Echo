@@ -202,9 +202,16 @@ class Store:
                 raise ApiGenerationError("generation_unavailable", 503)
             now = time.time()
             from .web_model_routing import attach
+            ticket = meta.pop("_gt_ticket", None)
             meta = attach(conn, session_id, text, meta, "api")
             cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
             mid = cur.lastrowid
+            if ticket is not None:
+                from . import web_handoff
+                try:
+                    web_handoff.claim(conn, session_id, mid, "api", ticket)
+                except web_handoff.Error as exc:
+                    raise ApiGenerationError("handoff_changed") from exc
             meta = {**meta, "api_generation_id": f"api-gen-{mid}"}
             conn.execute("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), mid))
             conn.execute("INSERT INTO api_web_generations(message_id,session_id,status,created_at) VALUES (?,?,'queued',?)", (mid, session_id, now))
@@ -523,12 +530,14 @@ class ApiWebRuntime:
                 messages.insert(len(messages) - 1, {"role": "user", "content": hint})
             while True:
                 with capture_scope(self.usage_collector, sid, gid, receipts=receipts):
+                    from .web_handoff import api_input
+                    current_messages = await asyncio.to_thread(api_input, self.legacy.RELAY_DB, sid, mid, messages)
                     if correction.directions:
-                        provider = self.legacy.run_model(correction.input(messages), stream_id=gid,
+                        provider = self.legacy.run_model(correction.input(current_messages), stream_id=gid,
                             session_id=sid, emit_stream=True, progress_sink=sink, allow_fallback=False,
                             selected_route=correction.route)
                     else:
-                        provider = generate(self.legacy, sid, mid, messages, sink,
+                        provider = generate(self.legacy, sid, mid, current_messages, sink,
                             on_tool_route, on_plain_route=on_plain_route, **options,
                             **({"inline": inline} if inline else {}))
                     task = asyncio.create_task(provider)

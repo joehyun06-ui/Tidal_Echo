@@ -204,6 +204,8 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         if progress is not None:
             progress.private_threads.add(child["thread_id"])
     try:
+        from .web_handoff import codex_input
+        augmented = await asyncio.to_thread(codex_input, worker.runtime.relay_db, inline.sid, inline.mid, augmented)
         job = store.begin_turn_dispatch(worker.store_path, job_id=job_id,
             companion=(session["thread_id"], child["thread_id"], child["cwd"]))
         started = await worker.protocol.start_turn(thread_id=child["thread_id"],

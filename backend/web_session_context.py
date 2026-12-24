@@ -219,6 +219,8 @@ def copy_in_transaction(conn, source, target):
 
 
 def delete(conn, sid):
+    from .web_handoff import invalidate
+    invalidate(conn, sid)
     from .web_context_budget import delete as delete_observation
     from .web_model_routing import delete as delete_routing
     from .web_worlds import remove_room
