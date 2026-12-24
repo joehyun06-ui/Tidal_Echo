@@ -144,6 +144,59 @@ class NativeRoom(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         await self.owner('end')
         self.assertIsNone(self.room.receipt)
 
+    async def test_delayed_switch_single_write_room_recheck_and_same_sequence(self):
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.QUEUE,page=0)
+        original=self.fake.call
+        revision=self.room.revision
+        sent,release=asyncio.Event(),asyncio.Event()
+        reports=['','?']
+        async def delayed(op,*args,**kw):
+            if op=='control':
+                sent.set()
+                await release.wait()
+                await original(op,*args,**kw)
+                self.fake.song.update(seq=7)
+                raise music.ListenError('network',502)
+            if op=='status' and sent.is_set() and reports:
+                return dict(room=reports.pop(0))
+            return await original(op,*args,**kw)
+        self.fake.call=delayed
+        with patch.object(music,'SWITCH_CHECKS',(.01,.01,.01,.32)):
+            task=asyncio.create_task(self.run_tool(tools.SWITCH,target='next'))
+            await asyncio.wait_for(sent.wait(),3)
+            state=(await request(self.app,'GET',PATH,headers=HEADERS)).json()
+            self.assertEqual((state['phase'],state['switching'],state['playing']),('live',True,None))
+            self.assertIsNone(self.room.capture('chat'))
+            release.set()
+            result=await task
+        self.assertEqual((result['current'],result['play_status']),('346','PLAY'))
+        self.assertEqual(self.writes(),[('control','346')])
+        self.assertEqual(self.room.revision,revision)
+        self.assertEqual(self.room.controller.session,'chat')
+        self.assertEqual((await self.run_tool(tools.QUEUE,page=0))['current'],'346')
+        self.assertTrue(any(op=='heartbeat' and q['song']=='346' for op,q in self.fake.calls))
+        self.assertFalse(any(op=='end' for op,_ in self.fake.calls))
+        self.assertNotIn('当前句',str(self.room.capture('chat')))
+
+    async def test_unrelated_room_during_switch_clears_grant_without_rejoining(self):
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.QUEUE,page=0)
+        original=self.fake.call
+        async def changed(op,*args,**kw):
+            result=await original(op,*args,**kw)
+            if op=='control':
+                self.fake.room='another-room'
+            return result
+        self.fake.call=changed
+        result=await self.run_tool(tools.SWITCH,target='346')
+        self.assertEqual(result['status'],'unconfirmed')
+        self.assertEqual((self.room.phase,self.room.controller.session),('idle',''))
+        self.assertEqual(self.writes(),[('control','346')])
+        self.assertEqual([op for op,_ in self.fake.calls if op in ('end','join')],['join'])
+
     async def test_progress_without_sequence_allows_append_but_never_stale_skip(self):
         self.fake.song.update(seq=None)
         await self.begin()

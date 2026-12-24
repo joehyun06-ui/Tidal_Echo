@@ -26,6 +26,8 @@ HEADERS = {'Cache-Control':'private, no-store, no-transform',
 UID = re.compile(r'[1-9][0-9]{0,19}')
 WAIT = 600
 POLL = 3
+SWITCH_CHECKS = (.3, .65, 1.1, 1.5, 1.7)
+ROOM_ABSENCES = 3
 # Read only after a single write. Leave room for propagation and a second observation.
 ADD_CHECKS = (.35, 1.1, 1.4, 1.7, 1.8, 1.65)
 
@@ -111,6 +113,9 @@ class Listener:
         self.receipt = None
         self.controller = music_tools.Controller(self)
         self.join_check = 0
+        self.room_absences = 0
+        self.checking_room = False
+        self.clear_switch()
 
     async def init(self):
         if not self.initialized:
@@ -129,6 +134,8 @@ class Listener:
         if self.phase=='live':
             result['playing'] = self.track.public() if not self.problem else None
             result['last_enqueue'] = self.last_enqueue()
+            result['switching'] = bool(self.switch_target)
+            result['checking_room'] = self.checking_room
             if not self.track.fresh() and not self.problem:
                 result['issue']='sync'
         return result
@@ -191,6 +198,9 @@ class Listener:
         self.task = None
         self.phase, self.room, self.peer, self.session = 'idle','','',''
         self.track, self.last_beat, self.problem = Playback(),None,problem
+        self.room_absences = 0
+        self.checking_room = False
+        self.clear_switch()
         self.matches.clear()
         self.titles.clear()
         self.receipt = None
@@ -211,6 +221,39 @@ class Listener:
         self.deadline, self.since = time.monotonic()+WAIT, int(time.time()*1000)
         self.revision = nonce()
         self.task = asyncio.create_task(self.run())
+
+    def clear_switch(self):
+        self.switch_target = ''
+        self.switch_candidate = None
+        self.switch_until = 0
+
+    def same_room(self, remote, *, poll=False):
+        # Only normal, spaced polls count as evidence of room termination.
+        # Rapid control confirmations must never consume the grace period.
+        if remote==self.room:
+            self.room_absences = 0
+            self.checking_room = False
+            return True
+        if remote and remote!='?':
+            self.reset('other_room')
+            return False
+        self.problem = 'sync'
+        self.checking_room = True
+        self.switch_candidate = None
+        if remote=='?':
+            self.room_absences = 0
+            raise ListenError('sync',409)
+        if poll:
+            self.room_absences += 1
+            if self.room_absences >= ROOM_ABSENCES:
+                self.reset('ended')
+        return False
+
+    async def heartbeat(self):
+        track = self.track
+        if self.last_beat is None or time.monotonic()-self.last_beat >= 10:
+            await self.call('heartbeat',room=self.room,song=track.song,status=track.status,ms=track.position())
+            self.last_beat=time.monotonic()
 
     async def poll(self):
         if self.phase=='waiting':
@@ -234,28 +277,64 @@ class Listener:
             self.revision, self.join_check = nonce(), time.monotonic()+25
             await self.call('join', room=self.room, peer=self.peer)
         room = (await self.call('status'))['room']
-        if room!=self.room:
-            if room:
+        if self.phase=='live':
+            if not self.same_room(room,poll=True):
+                return
+        elif room!=self.room:
+            if room and room!='?':
                 self.reset('other_room')
-            elif self.phase=='live':
-                self.reset('ended')
             elif time.monotonic()>self.join_check:
                 self.reset('join_failed')
             return
-        if self.phase!='live':
+        else:
             self.phase, self.revision = 'live', nonce()
         await self.refresh()
         track = self.track
-        if self.last_beat is None or time.monotonic()-self.last_beat >= 10:
-            await self.call('heartbeat',room=self.room,song=track.song,status=track.status,ms=track.position())
-            self.last_beat=time.monotonic()
+        await self.heartbeat()
+        self.problem = ''
         if track.song and (track.metadata_at is None or
                 (not track.title or not track.lines) and time.monotonic()-track.metadata_at > 60):
-            track.metadata(await self.call('meta',song=track.song))
+            try:
+                track.metadata(await self.call('meta',song=track.song))
+            except ListenError as error:
+                # A title or lyric timeout is not a failed room poll.
+                if error.code not in ('network','limited','sync'):
+                    raise
+                track.metadata_at = time.monotonic()
 
     async def refresh(self):
         fresh = await self.call('playing',room=self.room,own=self.account['account']['id'])
-        require(self.track.update(fresh),'sync',409)
+        now = time.monotonic()
+        if self.switch_target and now>self.switch_until:
+            self.clear_switch()
+        target = self.switch_target
+        previous = self.track.song
+        if target and (fresh['song']!=target or fresh['status'] not in ('PLAY','PAUSE')):
+            # Never expose a stale command or an empty in-between frame as a
+            # completed transfer. Polls after a timeout still read the room.
+            self.switch_candidate = None
+            raise ListenError('sync',409)
+        if not self.track.update(fresh):
+            # Some transitions reuse the command sequence. Only the exact
+            # requested song, confirmed twice in the same room and playlist,
+            # can start a new playback clock. Never rewind a normal poll.
+            queue = fresh.get('queue')
+            require(target and target!=previous and queue and target in queue['ids'],'sync',409)
+            candidate = self.switch_candidate
+            observed = (queue,fresh['status'],fresh['seq'])
+            if not candidate or candidate[0]!=observed or now-candidate[1]>6:
+                self.switch_candidate = (observed,now)
+                raise ListenError('sync',409)
+            require(now-candidate[1]>=.25,'sync',409)
+            track = Playback()
+            require(track.update(fresh),'sync',409)
+            self.track = track
+        if target:
+            self.clear_switch()
+        if self.track.song!=previous:
+            self.last_beat = None
+            if self.track.song in self.titles:
+                self.track.title,self.track.artist = self.titles[self.track.song]
         if self.receipt:
             self.receipt.observe(self.track)
 
@@ -268,7 +347,7 @@ class Listener:
                 try:
                     await self.poll()
                     failures = 0
-                    if self.phase!='idle':
+                    if self.phase!='idle' and not self.checking_room:
                         self.problem = ''
                 except Exception as exc:
                     failures += 1
@@ -366,9 +445,7 @@ class Listener:
                         raise
                     continue
                 if receipt.stable(track,version,expected):
-                    if (await self.call('status'))['room']!=self.room:
-                        self.reset('ended')
-                        raise ListenError('changed',409)
+                    require(self.same_room((await self.call('status'))['room']),'changed',409)
                     require(track.fresh(),'sync',409)
                     receipt.state = 'confirmed'
                     return dict(added=song)
@@ -391,14 +468,42 @@ class Listener:
             await guard()
         self.control_seq+=1
         self.problem='sync'
-        await self.call('control',room=self.room,command=command,song=track.song,target=target,
-                        ms=0 if command=='GOTO' else track.position(),seq=self.control_seq)
-        # A successful command POST alone is not confirmation. Await a new authoritative state.
-        for delay in (.3,.65,1.25):
+        switching = command=='GOTO'
+        if switching:
+            self.switch_target = target
+            self.switch_candidate = None
+            self.switch_until = time.monotonic()+15
+        try:
+            await self.call('control',room=self.room,command=command,song=track.song,target=target,
+                            ms=0 if switching else track.position(),seq=self.control_seq)
+        except ListenError as error:
+            if not switching or error.code not in ('network','sync'):
+                self.clear_switch()
+                raise
+        # Exactly one command. All retries are observations, never a second skip.
+        for delay in SWITCH_CHECKS if switching else (.3,.65,1.25):
             await asyncio.sleep(delay)
-            await self.refresh()
-            if track.frame!=frame and track.song==target and track.status==expected:
+            try:
+                if switching and not self.same_room((await self.call('status'))['room']):
+                    if self.phase!='live':
+                        break
+                    continue
+                await self.refresh()
+            except ListenError as error:
+                if not switching or error.code not in ('network','sync'):
+                    raise
+                continue
+            track = self.track
+            if track.frame!=frame and track.song==target and (track.status==expected or
+                    (switching and track.status=='PAUSE')):
                 self.problem=''
+                if switching:
+                    try:
+                        await self.heartbeat()
+                    except ListenError as error:
+                        if error.code not in ('network','limited','sync'):
+                            raise
+                        self.last_beat = None
                 return
         raise ListenError('unconfirmed',409)
 

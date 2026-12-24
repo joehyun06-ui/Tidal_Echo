@@ -403,6 +403,71 @@ class Room(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.listener.problem,'elapsed')
         self.assertEqual(self.listener.phase,'idle')
 
+    async def test_transient_room_absence_preserves_grant_but_confirmed_end_clears_it(self):
+        await self.open_queue()
+        await self.call('codex',session='example')
+        revision=self.listener.revision
+        async with self.listener.lock:
+            for _ in range(2):
+                self.fake.room=''
+                await self.listener.poll()
+                pending=await self.call()
+                self.assertTrue(pending['checking_room'])
+                self.assertEqual((pending['phase'],pending['codex_session'],pending['playing']),('live','example',None))
+                self.assertIsNone(self.listener.capture('example'))
+            self.fake.room='chosen-room'
+            await self.listener.poll()
+            live=await self.call()
+            self.assertEqual((live['phase'],live['rev'],live['playing']['song_id']),('live',revision,'345'))
+            self.assertFalse(live['checking_room'])
+            self.fake.room=''
+            for _ in range(music.ROOM_ABSENCES):
+                await self.listener.poll()
+        self.assertEqual((self.listener.phase,self.listener.problem),('idle','ended'))
+        self.assertFalse(self.listener.controller.session)
+        self.assertEqual([op for op,_ in self.fake.calls if op in ('end','join')],['join'])
+
+    async def test_switch_never_accepts_single_conflicting_snapshot_or_replays_command(self):
+        first=await self.open_queue()
+        original=self.fake.call
+        async def stale(op,*args,**kw):
+            result=await original(op,*args,**kw)
+            if op=='control':
+                self.fake.song.update(seq=7)
+            return result
+        self.fake.call=stale
+        with patch.object(music,'SWITCH_CHECKS',(.01,)):
+            await self.call('next',409,frame=first['frame'])
+        self.assertTrue(self.listener.public()['switching'])
+        self.assertIsNone(self.listener.capture('example'))
+        self.assertEqual(self.listener.track.song,'345')
+        await asyncio.sleep(.3)
+        async with self.listener.lock:
+            await self.listener.poll()
+        self.assertEqual(self.listener.public()['playing']['song_id'],'346')
+        self.assertFalse(self.listener.public()['switching'])
+        self.assertEqual([op for op,_ in self.fake.calls if op in ('control','join','end')],['join','control'])
+
+    async def test_metadata_timeout_after_paused_switch_does_not_drop_room(self):
+        first=await self.open_queue()
+        original=self.fake.call
+        async def paused(op,*args,**kw):
+            if op=='meta':
+                raise music.ListenError('network',502)
+            result=await original(op,*args,**kw)
+            if op=='control':
+                self.fake.song.update(status='PAUSE')
+            return result
+        self.fake.call=paused
+        result=await self.call('next',frame=first['frame'])
+        self.assertEqual(result['playing']['status'],'PAUSE')
+        async with self.listener.lock:
+            await self.listener.poll()
+        state=self.listener.public()
+        self.assertEqual((state['phase'],state['issue'],state['playing']['song_id']),('live','','346'))
+        self.assertFalse(state['playing']['lyric'])
+        self.assertIsNone(self.listener.capture('example'))
+
     async def test_receipts_and_no_cross_window_lyrics(self):
         await self.armed()
         self.assertIsNone(self.listener.capture('elsewhere'))

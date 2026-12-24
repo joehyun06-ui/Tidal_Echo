@@ -49,6 +49,10 @@ test('only list-loop mode can target the actual next song',()=>{
   const data={playlist:{displayList:{result:[11,12,13]},playMode:'ORDER_LOOP'},
     playCommand:{serverSeq:'8',targetSongId:13,playStatus:'PLAY',progress:9500}};
   assert.deepEqual(playback({data}),{next:'11',song:'13',status:'PLAY',ms:9500,seq:8});
+  data.playCommand.playStatus=' pause ';
+  assert.equal(playback({data}).status,'PAUSE');
+  data.playCommand.playStatus='play';
+  assert.equal(playback({data}).status,'PLAY');
   data.playlist.playMode='SHUFFLE';
   assert.equal(playback({data}).next,'');
   data.playCommand.targetSongId=44;

@@ -62,7 +62,8 @@ function invitation(body, peer, own, since, now=Date.now()) {
 function playback(body) {
   const data = body.data || {}, c = data.playCommand || {}, p = data.playlist || {};
   const song = numeric(c.targetSongId);
-  const status = ['PLAY','PAUSE'].includes(c.playStatus) ? c.playStatus : 'UNKNOWN';
+  const normalized = typeof c.playStatus==='string' ? c.playStatus.trim().toUpperCase() : '';
+  const status = ['PLAY','PAUSE'].includes(normalized) ? normalized : 'UNKNOWN';
   const order = p.displayList?.result;
   const list = songIds(order) || [];
   const index = list.indexOf(song);

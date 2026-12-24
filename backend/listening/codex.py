@@ -220,7 +220,8 @@ class Controller:
         turn.uncertain = False
         turn.frame = room.track.frame
         return dict(status='success',executed=True,current=room.track.song,queue_size=len(room.track.ids),
-                    **({'added':target,'operation':ADD,'last_enqueue':room.last_enqueue()} if name==ADD else {}))
+                    **({'added':target,'operation':ADD,'last_enqueue':room.last_enqueue()} if name==ADD
+                       else {'operation':SWITCH,'play_status':room.track.status}))
 
 
 def install(relay, controller):
