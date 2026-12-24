@@ -34,6 +34,10 @@ class FakeAdapter:
         self.ack = True
         self.code = 803
 
+    def with_queue(self,**changes):
+        queue=dict(ids=['345','346'],mode='ORDER_LOOP',version=2,random=['346','345'],versions={'202':2})
+        self.song['queue']={**queue,**changes}
+
     async def call(self, op, cookie=None, **q):
         self.calls.append((op,q))
         if op=='qr':
@@ -51,7 +55,21 @@ class FakeAdapter:
         if op=='join':
             self.room=q['room']
         elif op=='playing':
-            return dict(self.song)
+            snap=dict(self.song)
+            if 'queue' in snap:
+                queue=snap['queue']
+                ids=queue['ids']
+                snap['next']=ids[(ids.index(snap['song'])+1)%len(ids)] if (
+                    queue['mode']=='ORDER_LOOP' and len(ids)>1 and snap['song'] in ids) else ''
+            return snap
+        elif op in ('search','details'):
+            ids=['347','346'] if op=='search' else list(reversed(q['ids']))
+            return [dict(id=s,title='模拟曲 '+s,artist='测试乐团',album='样例专辑',
+                         duration=90000,url='private') for s in ids]
+        elif op=='append':
+            if self.ack:
+                self.song['queue']=dict(self.song['queue'],ids=[*q['ids'],q['target']],
+                                        version=q['version'],versions={q['own']:q['version']})
         elif op=='heartbeat':
             assert q['room']==self.room
         elif op=='meta':
@@ -147,6 +165,121 @@ class Room(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         await self.call('wait',session='example',peer='301')
         await asyncio.sleep(.04)
         self.assertEqual((await self.call())['phase'],'live')
+
+    async def test_lookup_only_returns_metadata_and_never_shares_search_in_chat(self):
+        await self.call('search',409,keywords='测试')
+        await self.pair()
+        for term in ('', ' ', 'x'*65, 'x\ny'):
+            await self.call('search',400,keywords=term)
+        await self.call('search',400,keywords='测试',cookie='external')
+        result=await self.call('search',keywords='  测试三  ')
+        self.assertEqual(result['results'][0],dict(id='347',title='模拟曲 347',artist='测试乐团',
+                         album='样例专辑',duration=90000,queued=False))
+        self.assertNotIn('private',str(result))
+        self.assertEqual(self.fake.calls[-1],('search',dict(keywords='测试三')))
+        self.assertNotIn('results',await self.call())
+        await self.call('enqueue',409,song='347',frame='no-room')
+        await self.call('unlink')
+        self.assertFalse(self.listener.matches)
+
+    async def open_queue(self,**changes):
+        self.fake.with_queue(**changes)
+        await self.armed()
+        return (await self.call())['playing']
+
+    async def test_queue_add_without_interrupt_and_one_write_on_double_click(self):
+        playing=await self.open_queue()
+        self.assertTrue(playing['can_previous'] and playing['can_add'])
+        self.assertEqual(playing['queue_size'],2)
+        result=await self.call('search',keywords='测试三')
+        self.assertEqual([r['queued'] for r in result['results']],[False,True])
+        self.assertNotIn('347',str(self.listener.capture('example')))
+        frame=playing['frame']
+        self.assertEqual((await self.call('enqueue',409,song='346',frame=frame))['error'],'duplicate')
+        added=await self.call('enqueue',song='347',frame=frame)
+        self.assertEqual(added['added'],'347')
+        updated=added['playing']
+        self.assertEqual(updated['song_id'],playing['song_id'])
+        self.assertNotEqual(updated['frame'],frame)
+        self.assertGreaterEqual(updated['ms'],playing['ms'])
+        self.assertEqual(updated['queue_size'],3)
+        self.assertNotEqual(updated['queue_revision'],playing['queue_revision'])
+        self.assertEqual((await self.call('enqueue',409,song='347',frame=frame))['error'],'changed')
+        self.assertEqual((await self.call('enqueue',409,song='347',frame=updated['frame']))['error'],'duplicate')
+        writes=[q for op,q in self.fake.calls if op in ('append','control')]
+        self.assertEqual(writes,[dict(room='chosen-room',own='202',target='347',ids=['345','346'],
+                                      random=['346','345'],version=3)])
+
+    async def test_previous_next_and_pick_only_queue_members(self):
+        first=await self.open_queue(ids=['345','346','348'])
+        frame=first['frame']
+        await self.call('jump',409,song='347',frame=frame)
+        await self.call('jump',409,song='345',frame=frame)
+        await self.call('jump',400,song='346,348',frame=frame)
+        for op,target in [('previous','348'),('next','345'),('jump','346')]:
+            payload={'song':target} if op=='jump' else {}
+            playing=(await self.call(op,frame=frame,**payload))['playing']
+            self.assertEqual(playing['song_id'],target)
+            self.assertEqual(playing['queue_revision'],first['queue_revision'])
+            frame=playing['frame']
+        self.assertEqual([(q['command'],q['target'],q['ms']) for op,q in self.fake.calls if op=='control'],
+                         [('GOTO','348',0),('GOTO','345',0),('GOTO','346',0)])
+
+    async def test_read_queue_in_server_order_paginated_at_current_song(self):
+        ids=list(map(str,range(320,346)))+['346']
+        frame=(await self.open_queue(ids=ids))['frame']
+        for offset,start in [('current',20),('0',0),('20',20)]:
+            page=(await self.call('queue',frame=frame,offset=offset))['queue']
+            self.assertEqual((page['offset'],page['total']),(start,len(ids)))
+            self.assertEqual([r['id'] for r in page['items']],ids[start:start+20])
+            self.assertNotIn('versions',str(page))
+        for offset in ['1','40']:
+            await self.call('queue',409,frame=frame,offset=offset)
+        for offset in ['-1','1.0','10000']:
+            await self.call('queue',400,frame=frame,offset=offset)
+        self.assertEqual(len([op for op,q in self.fake.calls if op=='details']),3)
+
+    async def test_stale_room_or_remote_change_without_song_change_blocks_writes(self):
+        frame=(await self.open_queue())['frame']
+        await self.call('search',keywords='测试')
+        self.fake.room='other'
+        await self.call('enqueue',409,frame=frame,song='347')
+        self.fake.room='chosen-room'
+        self.fake.with_queue(versions={'202':2,'301':10})
+        await self.call('enqueue',409,frame=frame,song='347')
+        self.assertNotEqual(frame,self.listener.track.frame)
+        frame=self.listener.track.frame
+        self.fake.with_queue(ids=['345','346','348'],versions={'202':2,'301':10})
+        await self.call('previous',409,frame=frame)
+        await self.call('enqueue',409,frame=frame,song='347')
+        self.assertFalse(any(op in ('append','control') for op,q in self.fake.calls))
+
+    async def test_no_mutation_for_expired_results_unknown_version_or_shuffle(self):
+        first=await self.open_queue(version=None)
+        self.assertFalse(first['can_add'])
+        frame=first['frame']
+        await self.call('search',keywords='测试')
+        for song in ('347','999'):
+            await self.call('enqueue',409,frame=frame,song=song)
+        self.fake.with_queue(mode='SHUFFLE')
+        await self.listener.refresh()
+        state=(await self.call())['playing']
+        self.assertFalse(state['can_previous'] or state['can_next'] or state['can_add'])
+        frame=state['frame']
+        await self.call('previous',409,frame=frame)
+        await self.call('enqueue',409,frame=frame,song='347')
+        self.listener.matches['347']=time.monotonic()-1
+        result=await self.call('enqueue',409,frame=frame,song='347')
+        self.assertEqual(result['error'],'search_again')
+        self.assertFalse(any(op in ('append','control') for op,q in self.fake.calls))
+
+    async def test_no_false_success_or_repost_when_append_not_confirmed(self):
+        frame=(await self.open_queue())['frame']
+        await self.call('search',keywords='测试')
+        self.fake.ack=False
+        result=await self.call('enqueue',409,frame=frame,song='347')
+        self.assertEqual(result['error'],'unconfirmed')
+        self.assertEqual([op for op,q in self.fake.calls if op=='append'],['append'])
 
     async def test_default_off_bearer_only_and_strict_fields(self):
         for url in (PATH,PATH+'?token=test-relay-secret'):

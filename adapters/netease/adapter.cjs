@@ -64,12 +64,48 @@ function playback(body) {
   const song = numeric(c.targetSongId);
   const status = ['PLAY','PAUSE'].includes(c.playStatus) ? c.playStatus : 'UNKNOWN';
   const order = p.displayList?.result;
-  const list = Array.isArray(order) ? order.map(numeric) : [];
+  const list = songIds(order) || [];
   const index = list.indexOf(song);
   const next = p.playMode==='ORDER_LOOP' && index>=0 && list.length>1 ? list[(index+1)%list.length] : '';
   const seq = c.serverSeq == null ? null : Number(c.serverSeq);
   return {song, status, ms:Math.min(86400000,Math.max(0,Math.floor(Number(c.progress)||0))),
     seq:Number.isSafeInteger(seq) ? seq : null, next:next===song ? '' : next};
+}
+
+// Metadata only. Never relay the raw search object, URLs, privileges or lyrics.
+function tracks(raw,limit) {
+  if (!Array.isArray(raw)) failed('network');
+  const seen=new Set(), result=[];
+  for(const item of raw.slice(0,limit)){
+    const id=numeric(item?.id), title=label(item?.name), artists=item?.ar || item?.artists;
+    if(!id || !title || seen.has(id)) continue;
+    seen.add(id);
+    result.push({id,title,artist:Array.isArray(artists)?label(artists.map(a=>a?.name).filter(Boolean).join(' / ')):'',
+      album:label((item.al || item.album)?.name),duration:Math.min(86400000,Math.max(0,Math.floor(Number(item.dt || item.duration)||0)))});
+  }
+  return result;
+}
+function songIds(values) {
+  if(!Array.isArray(values) || values.length>5000) return null;
+  const ids=values.map(value=>(typeof value==='string'||Number.isSafeInteger(value))?numeric(value):'');
+  return ids.every(Boolean)?ids:null;
+}
+function queueSnapshot(body,own) {
+  const playlist=body.data?.playlist || {};
+  const ids=songIds(playlist.displayList?.result);
+  if(!ids) return null; // Never truncate a list before replacing it.
+  const random=songIds(playlist.randomList==null?[]:playlist.randomList.result);
+  const versions=playlist.version, vector=Object.create(null);
+  let valid=Array.isArray(versions) && versions.length<=64;
+  if(valid) for(const entry of versions){
+    const who=numeric(entry?.userId), version=entry?.version;
+    if(!who || Object.hasOwn(vector,who) || !['number','string'].includes(typeof version) || !/^\d+$/.test(String(version)) ||
+       !Number.isSafeInteger(Number(version)) || Number(version)>=Number.MAX_SAFE_INTEGER){valid=false;break;}
+    vector[who]=Number(version);
+  }
+  // The entire vector stays within the relay. Only our account can advance its own version.
+  return {ids,mode:label(playlist.playMode,32),random:random || [],
+    versions:valid?vector:null,version:valid&&random&&numeric(own)?(vector[own]??0):null};
 }
 
 function resultError(e) {
@@ -136,7 +172,29 @@ async function run(sdk, req) {
       if (actual && String(actual)!==roomId) failed('other_room');
       return {};
     }
-    case 'playing': return playback(await call('listentogether_sync_playlist_get',{roomId}));
+    case 'playing': {
+      const body=await call('listentogether_sync_playlist_get',{roomId});
+      return {...playback(body),queue:queueSnapshot(body,q.own)};
+    }
+    case 'search': {
+      const keywords=label(q.keywords,64);
+      if(!keywords) failed('invalid');
+      const res=await call('cloudsearch',{keywords,type:1,limit:20,offset:0});
+      return tracks(res.result?.songs ?? (res.result?.songCount===0 ? []:null),20);
+    }
+    case 'details': {
+      const ids=songIds(q.ids);
+      if(!ids?.length || ids.length>20) failed('invalid');
+      return tracks((await call('song_detail',{ids:ids.join(',')})).songs,20);
+    }
+    case 'append': {
+      const ids=songIds(q.ids), random=songIds(q.random), target=numeric(q.target);
+      if(!roomId || !numeric(q.own) || !ids?.length || !random || !target ||
+         ids.length>=5000 || ids.includes(target) || !Number.isSafeInteger(q.version) || q.version<1) failed('invalid');
+      await call('listentogether_sync_list_command',{roomId,commandType:'REPLACE',userId:q.own,
+        version:q.version,displayList:[...ids,target].join(','),randomList:random.join(',')});
+      return {};
+    }
     case 'meta': {
       const [detail,lyric] = await Promise.allSettled([
         call('song_detail',{ids:q.song}),

@@ -77,8 +77,58 @@ test('optional installed SDK exposes all operations and locally encodes a QR', {
   const sdk=require('NeteaseCloudMusicApi');
   const names=['login_qr_check','login_qr_key','login_qr_create','user_account','user_follows',
     'msg_private_history','listentogether_status','listentogether_accept','listentogether_sync_playlist_get',
-    'song_detail','lyric_new','lyric','listentogether_heatbeat','listentogether_play_command','listentogether_end'];
+    'cloudsearch','listentogether_sync_list_command','song_detail','lyric_new','lyric','listentogether_heatbeat','listentogether_play_command','listentogether_end'];
   for (const name of names) assert.equal(typeof sdk[name],'function',name);
   const qr=await run({...sdk,login_qr_key:async()=>({body:{code:200,data:{unikey:'local-test-123'}}})},{op:'qr'});
   assert.match(qr.image,/^data:image\/png;base64,iVBOR/);
+});
+
+test('song lookup uses the bound account and returns only display metadata',async()=>{
+  const cookie={MUSIC_U:'fixture'}, calls=[];
+  const songs=[{id:347,name:'测试三',ar:[{name:'组合'}],al:{name:'合辑'},dt:90000,
+    url:'private',lyrics:'private',privilege:{id:999}},{id:347,name:'duplicate'},{id:0,name:'invalid'}];
+  const sdk={
+    cloudsearch:async args=>{calls.push(args);return {body:{code:200,result:{songs}}};},
+    song_detail:async args=>{calls.push(args);return {body:{code:200,songs}};}
+  };
+  const expected=[{id:'347',title:'测试三',artist:'组合',album:'合辑',duration:90000}];
+  await assert.rejects(run(sdk,{op:'search',args:{keywords:'三'}}),/expired/);
+  assert.deepEqual(await run(sdk,{op:'search',cookie,args:{keywords:' 三 '}}),expected);
+  assert.deepEqual(await run(sdk,{op:'details',cookie,args:{ids:['347','346']}}),expected);
+  assert.deepEqual(calls,[{keywords:'三',limit:20,offset:0,type:1,cookie},{ids:'347,346',cookie}]);
+  await assert.rejects(run(sdk,{op:'details',cookie,args:{ids:['347,346']}}),/invalid/);
+  assert.equal(calls.length,2);
+  sdk.cloudsearch=async()=>({body:{code:200,result:{songCount:0}}});
+  assert.deepEqual(await run(sdk,{op:'search',cookie,args:{keywords:'四'}}),[]);
+});
+
+test('room append preserves order and random list, increments our own version only',async()=>{
+  const cookie={MUSIC_U:'fixture'}, room={room:'r1',own:'202'}, writes=[];
+  const playlist={displayList:{result:[345,346]},randomList:{result:[346,345]},playMode:'ORDER_LOOP',
+    version:[{userId:301,version:9},{userId:'202',version:2}]};
+  const sdk={
+    listentogether_sync_playlist_get:async()=>({body:{code:200,data:{playlist,
+      playCommand:{targetSongId:345,playStatus:'PLAY',serverSeq:7}}}}),
+    listentogether_sync_list_command:async q=>{writes.push(q);return {body:{code:200}};}
+  };
+  const read=async()=> (await run(sdk,{op:'playing',cookie,args:room})).queue;
+  const queue=await read();
+  assert.deepEqual(queue.ids,['345','346']);
+  assert.equal(queue.version,2);
+  const append=changes=>run(sdk,{op:'append',cookie,args:{...room,target:'347',
+    version:queue.version+1,ids:queue.ids,random:queue.random,...changes}});
+  for(const changes of [{target:'345'},{ids:['345','bad']},{version:0},{ids:Array(5000).fill('346')}]){
+    await assert.rejects(append(changes),/invalid/);
+  }
+  await append();
+  assert.deepEqual(writes,[{cookie,roomId:'r1',userId:'202',commandType:'REPLACE',
+    version:3,displayList:'345,346,347',randomList:'346,345'}]);
+  playlist.version=[{userId:301,version:9}];
+  assert.equal((await read()).version,0);
+  playlist.version.push({userId:301,version:10});
+  assert.equal((await read()).version,null);
+  delete playlist.version;
+  assert.equal((await read()).version,null);
+  playlist.displayList.result.push('bad-id');
+  assert.equal(await read(),null);
 });

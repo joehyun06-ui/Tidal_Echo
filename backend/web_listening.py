@@ -11,7 +11,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .listening.playback import Playback
+from .listening.playback import Playback, clean
 from .listening.sdk import Adapter, ListenError, require
 from .web_mcp_chat_routes import ID
 from .web_mcp_credentials import cipher
@@ -55,7 +55,9 @@ def validate(data):
     fields = {
         'qr':set(), 'check':{'flow'}, 'bind':{'flow'}, 'cancel':{'flow'}, 'unlink':set(),
         'follows':set(), 'wait':{'peer','session'}, 'stop':set(), 'session':{'session'},
-        'pause':{'frame'}, 'resume':{'frame'}, 'next':{'frame'}, 'end':set(),
+        'pause':{'frame'}, 'resume':{'frame'}, 'next':{'frame'}, 'previous':{'frame'}, 'end':set(),
+        'search':{'keywords'}, 'queue':{'frame','offset'},
+        'enqueue':{'frame','song'}, 'jump':{'frame','song'},
     }
     require(isinstance(data, dict) and all(isinstance(v,str) and len(v)<=160 for v in data.values()))
     op = data.get('op')
@@ -64,7 +66,26 @@ def validate(data):
         require(ID.fullmatch(data['session']))
     if op=='wait':
         require(UID.fullmatch(data['peer']), 'peer')
+    if op=='search':
+        require(0 < len(data['keywords']) <= 64 and data['keywords'].strip()
+                and all(c.isprintable() or c == '　' for c in data['keywords']))
+    if op=='queue':
+        require(re.fullmatch(r'current|0|[1-9][0-9]{0,3}',data['offset']))
+    if op in ('enqueue','jump'):
+        require(UID.fullmatch(data['song']))
     return op
+
+
+def labels(rows):
+    # Keep only display metadata at the HTTP boundary, including on SDK upgrades.
+    result = {}
+    for row in rows[:20]:
+        song = row['id']
+        if not UID.fullmatch(song) or not row['title']:
+            continue
+        result[song] = dict(id=song, title=clean(row['title'],96), artist=clean(row.get('artist'),96),
+                            album=clean(row.get('album'),96), duration=max(0,min(86400000,int(row.get('duration',0)))))
+    return result
 
 
 class Listener:
@@ -81,6 +102,7 @@ class Listener:
         self.last_beat = None
         self.since = self.deadline = 0
         self.control_seq = 0
+        self.matches = {}
         self.join_check = 0
 
     async def init(self):
@@ -157,6 +179,7 @@ class Listener:
         self.task = None
         self.phase, self.room, self.peer, self.session = 'idle','','',''
         self.track, self.last_beat, self.problem = Playback(),None,problem
+        self.matches.clear()
         self.control_seq = 0
         self.revision = nonce()
 
@@ -214,7 +237,7 @@ class Listener:
             track.metadata(await self.call('meta',song=track.song))
 
     async def refresh(self):
-        fresh = await self.call('playing',room=self.room)
+        fresh = await self.call('playing',room=self.room,own=self.account['account']['id'])
         require(self.track.update(fresh),'sync',409)
 
     async def run(self):
@@ -241,21 +264,76 @@ class Listener:
                 delay = min(delay,max(0,self.deadline-time.monotonic()))
             await asyncio.sleep(delay)
 
-    async def control(self, op, frame):
+    async def search(self, keywords):
+        require(self.phase in ('idle','live'),'changed',409)
+        items = labels(await self.call('search',keywords=keywords.strip()))
+        now = time.monotonic()
+        # Authorize only recent results from this connected account. Never retain a query.
+        for song in items:
+            self.matches.pop(song,None)
+            self.matches[song] = now+300
+        self.matches = dict(list(self.matches.items())[-80:])
+        return dict(results=[dict(row,queued=song in self.track.ids) for song,row in items.items()])
+
+    async def checked_track(self, frame):
         require(self.phase=='live' and self.track.fresh() and not self.problem,'sync',409)
         require((await self.call('status'))['room']==self.room,'changed',409)
         await self.refresh()
         track = self.track
         require(track.frame==frame and track.song and track.status in ('PLAY','PAUSE'),'changed',409)
-        command = {'pause':'PAUSE','resume':'PLAY','next':'GOTO'}[op]
+        return track
+
+    async def queue_page(self, frame, offset):
+        track = await self.checked_track(frame)
+        ids = track.ids
+        require(track.queue is not None,'queue_unknown',409)
+        current = ids.index(track.song) if track.song in ids else 0
+        start = current//20*20 if offset=='current' else int(offset)
+        require(start % 20 == 0 and start < max(1,len(ids)),'changed',409)
+        page = ids[start:start+20]
+        info = labels(await self.call('details',ids=page)) if page else {}
+        rows = [info.get(song,dict(id=song,title='曲目 '+song,artist='',album='',duration=0)) for song in page]
+        return dict(queue=dict(items=rows,total=len(ids),offset=start,frame=frame))
+
+    async def enqueue(self, frame, song):
+        require(self.matches.get(song,0)>time.monotonic(),'search_again',409)
+        track = await self.checked_track(frame)
+        require(song not in track.ids,'duplicate',409)
+        require(track.queue and track.queue['mode']=='ORDER_LOOP','order',409)
+        require(track.writable(),'queue_unknown',409)
+        version = track.queue['version']+1
+        expected = [*track.ids,song]
+        self.problem='sync'
+        # The SDK accepts a full list. Build it exclusively from the fresh server
+        # snapshot, append one ID, then check the result. Never retry a write.
+        try:
+            await self.call('append',room=self.room,own=self.account['account']['id'],
+                            target=song,ids=track.ids,random=track.queue['random'],version=version)
+            for delay in (.3,.65,1.25):
+                await asyncio.sleep(delay)
+                await self.refresh()
+                seen = track.queue and track.queue['version']
+                if seen is not None and seen>=version and track.ids==expected:
+                    self.problem=''
+                    return dict(added=song)
+        except ListenError as error:
+            if error.code not in ('network','sync'):
+                raise
+        raise ListenError('unconfirmed',409)
+
+    async def control(self, op, frame, song=None):
+        track = await self.checked_track(frame)
+        command = {'pause':'PAUSE','resume':'PLAY','next':'GOTO','previous':'GOTO','jump':'GOTO'}[op]
         require(command!=track.status, 'changed',409)
-        target = track.next if op=='next' else track.song
+        if op=='jump':
+            require(song in track.ids and song!=track.song,'changed',409)
+        target = {'next':track.next, 'previous':track.previous, 'jump':song}.get(op,track.song)
         require(target,'order',409)
         expected = 'PAUSE' if command=='PAUSE' else 'PLAY'
         self.control_seq+=1
         self.problem='sync'
         await self.call('control',room=self.room,command=command,song=track.song,target=target,
-                        ms=0 if op=='next' else track.position(),seq=self.control_seq)
+                        ms=0 if command=='GOTO' else track.position(),seq=self.control_seq)
         # A successful command POST alone is not confirmation. Await a new authoritative state.
         for delay in (.3,.65,1.25):
             await asyncio.sleep(delay)
@@ -289,6 +367,12 @@ class Listener:
             elif op=='follows':
                 require(self.phase=='idle','changed',409)
                 return dict(follows=await self.call('follows',own=self.account['account']['id']))
+            elif op=='search':
+                return await self.search(body['keywords'])
+            elif op=='queue':
+                return await self.queue_page(body['frame'],body['offset'])
+            elif op=='enqueue':
+                return await self.enqueue(body['frame'],body['song'])
             elif op=='wait':
                 await self.start(body['peer'],body['session'])
             elif op=='stop':
@@ -305,7 +389,7 @@ class Listener:
                     require((await self.call('status'))['room']!=self.room,'unconfirmed',409)
                 self.reset('ended')
             else:
-                await self.control(op,body['frame'])
+                await self.control(op,body['frame'],body.get('song'))
             return {}
 
     async def close(self):

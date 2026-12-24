@@ -33,6 +33,9 @@ def parse(text):
 class Playback:
     def __init__(self):
         self.song = self.title = self.artist = self.next = ''
+        self.previous = ''
+        self.queue = None
+        self.queue_revision = ''
         self.lines = self.trans = {}
         self.times = []
         self.duration = self.ms = 0
@@ -55,8 +58,8 @@ class Playback:
                 (seq is None and self.ms != body['ms']) or self.anchor is None):
             self.anchor, self.ms = now, body['ms']
             self.frame = secrets.token_hex(8)
-        elif self.next != body['next']:
-            # A queue reorder invalidates the old Next button, not the clock.
+        elif self.next != body['next'] or self.queue != body.get('queue'):
+            # Even a reorder at the far end invalidates previous controls, not the clock.
             self.frame = secrets.token_hex(8)
         if changed:
             self.title = self.artist = ''
@@ -64,7 +67,23 @@ class Playback:
             self.metadata_at = None
         self.seq, self.status, self.seen = seq, body['status'], now
         self.song, self.next = body['song'], body['next']
+        queue = body.get('queue')
+        if self.ids != (queue['ids'] if queue else []):
+            self.queue_revision = secrets.token_hex(8)
+        self.queue = queue
+        self.previous = ''
+        if self.queue and self.queue['mode']=='ORDER_LOOP' and self.song in self.ids:
+            previous = self.ids[self.ids.index(self.song)-1]
+            self.previous = previous if previous != self.song else ''
         return True
+
+    @property
+    def ids(self):
+        return self.queue['ids'] if self.queue else []
+
+    def writable(self):
+        return bool(self.queue and self.queue['mode']=='ORDER_LOOP' and self.song in self.ids
+                    and self.queue['version'] is not None and len(self.ids)<5000)
 
     def metadata(self, body):
         self.title, self.artist = clean(body['title'], 96), clean(body['artist'], 96)
@@ -103,7 +122,10 @@ class Playback:
         ms = self.position()
         return dict(title=self.title or '正在读取曲名', artist=self.artist, ms=ms,
                     frame=self.frame, duration=self.duration, status=self.status,
-                    can_next=bool(self.next), lyric=self.window(ms))
+                    can_next=bool(self.next), can_previous=bool(self.previous),
+                    song_id=self.song, queue_size=len(self.ids), can_add=self.writable(),
+                    queue_revision=self.queue_revision,
+                    ordered=bool(self.queue and self.queue['mode']=='ORDER_LOOP'), lyric=self.window(ms))
 
     def capture(self):
         now = self.public()
