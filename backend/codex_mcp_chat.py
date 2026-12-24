@@ -12,7 +12,7 @@ from . import codex_generation_store as jobs
 from . import web_mcp_chat as mcp
 from . import web_voice_reply as voice
 from .listening import codex as listening
-from . import web_remark_tool as remarks, web_moment_tool as moment
+from . import web_remark_tool as remarks, web_moment_tool as moment, web_skill_tool as skills
 from .codex_generation_subscription_reliability import ResubscribingCodexGenerationWorker
 
 
@@ -118,9 +118,13 @@ class Manager:
         if not self._owns_turn(params):
             return None
         if self.unregistered:
-            return ('本窗尚未注册工具，不能改备注或点歌。用户询问时可提示在聊天工具的「插件」中选择'
+            return ('本窗尚未注册工具，不能自动读取技能、改备注或点歌。用户询问时可提示在聊天工具的「插件」中选择'
                     '「启用本窗工具」。不得声称已修改或已发起申请。')
         guide = listening.GUIDE if self.music else ''
+        if self.context and self.context.skills:
+            guide += ('【技能】根据对话语义和本轮技能目录自主判断，无关时直接回答。需要时先用 '
+                      'guiting_plugin_list 确认，再用 guiting_plugin_call 调用 guiting_read_skill，'
+                      'arguments 只填目录中的 key。只参考本轮成功返回的说明，不执行代码，不增加权限。')
         if self.context and self.context.remarks:
             guide += _REMARK_GUIDE + (
                 '「此刻」按需通过 guiting_plugin_list 和 guiting_plugin_call 使用 moment_read，'
@@ -249,7 +253,8 @@ class Manager:
                     return output(value, value.get('status')=='success')
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
-                if (name == remarks.NAME or name in moment.NAMES) and self.context.remarks:
+                if (((name == remarks.NAME or name in moment.NAMES) and self.context.remarks)
+                        or (name == skills.NAME and self.context.skills)):
                     result = await self.context.invoke(name, arguments, native_job=job)
                     value = json.loads(result)
                     return output(value, value.get('status') == 'success')

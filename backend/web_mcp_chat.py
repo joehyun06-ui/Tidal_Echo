@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
-from . import web_mcp_settings as settings, web_moment_tool as moment
+from . import web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
 from . import web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
 from . import web_mcp_permissions as permissions
@@ -256,11 +256,13 @@ def prepare(path, sid, mid, *, store=None):
     store = store or Store(path)
     plugins = _plugins(path, sid, mid, store)
     internal = bind(store, sid, mid)
-    if internal is None:
+    reader = skills.bind(store, sid, mid)
+    if internal is None and reader is None:
         return plugins
     result = plugins or Context(store, sid, mid, {})
     result.remarks = internal
-    result.moment = moment.Tool(internal)
+    result.moment = moment.Tool(internal) if internal else None
+    result.skills = reader
     return result
 
 
@@ -308,17 +310,20 @@ def _plugins(path, sid, mid, store):
 
 class Context:
     def __init__(self, store, sid, mid, catalog):
-        self.remarks = self.moment = None
+        self.remarks = self.moment = self.skills = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
 
     def definitions(self):
         return [{'name': name, 'description': value['plugin']['name'] + ': ' + value['tool']['description'],
                  'parameters': value['tool']['inputSchema'], 'strict': False} for name, value in self.catalog.items()] + (
                      [self.remarks.definition()] if self.remarks else []) + (
-                     moment.definitions(self.remarks.frozen["relationship_id"]) if self.moment else [])
+                     moment.definitions(self.remarks.frozen["relationship_id"]) if self.moment else []) + (
+                     [self.skills.definition()] if self.skills else [])
 
     async def invoke(self, name, arguments, *, native_job=None):
         from .web_remark_tool import NAME
+        if self.skills and name == skills.NAME:
+            return packed(await asyncio.to_thread(self.skills.invoke, arguments, native_job))
         if self.moment and name in moment.NAMES:
             return packed(await asyncio.to_thread(self.moment.invoke, name, arguments, native_job))
         if self.remarks and name == NAME:

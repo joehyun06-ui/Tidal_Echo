@@ -24,14 +24,16 @@ TURN_OPTIONS = (1, 3, 5, 10)
 TRIGGER_COLUMN = "triggers TEXT NOT NULL DEFAULT '[]'"
 TURNS_COLUMN = "turns INTEGER NOT NULL DEFAULT 1"
 SKILL_COLUMN = "skill_mode TEXT NOT NULL DEFAULT 'manual'"
-SKILL_MODES = ("manual", "on_demand", "resident")
+SUMMARY_COLUMN = "skill_summary TEXT NOT NULL DEFAULT ''"
+READ_COLUMN = "skill_last_read TEXT"
+SKILL_MODES = ("manual", "on_demand", "resident", "model")
 COMMAND = re.compile(r"^/(?:\[([^\]\n]{1,80})\]|([^\s\[\]]{1,80}))(?=\s|$)")
 TABLE = """CREATE TABLE IF NOT EXISTS web_core_documents (
     rev INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, kind TEXT NOT NULL,
     title TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
     enabled INTEGER NOT NULL, updated TEXT NOT NULL,
     live INTEGER NOT NULL DEFAULT 1, used INTEGER NOT NULL DEFAULT 0,
-    """ + TRIGGER_COLUMN + ", " + TURNS_COLUMN + ", " + SKILL_COLUMN + ")"
+    """ + ", ".join((TRIGGER_COLUMN, TURNS_COLUMN, SKILL_COLUMN, SUMMARY_COLUMN, READ_COLUMN)) + ")"
 
 
 class Error(ValueError):
@@ -76,6 +78,10 @@ def database(path, write=False):
                 conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + TURNS_COLUMN)
             if "skill_mode" not in names:
                 conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + SKILL_COLUMN)
+            if "skill_summary" not in names:
+                conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + SUMMARY_COLUMN)
+            if "skill_last_read" not in names:
+                conn.execute("ALTER TABLE web_core_documents ADD COLUMN " + READ_COLUMN)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS web_core_live ON web_core_documents(id) WHERE live=1")
         yield conn
         conn.commit()
@@ -85,8 +91,11 @@ def item(row):
     value = dict(row)
     value.pop("used", None)
     terms = json.loads(value.pop("triggers"))
-    value.update(enabled=bool(row["enabled"]), on_demand=bool(terms))
+    value.update(enabled=bool(row["enabled"]), on_demand=bool(terms) or value["skill_mode"] == "model")
+    if value["kind"] != "skill" or value["skill_mode"] != "model":
+        value.pop("skill_last_read", None)
     if value["kind"] != "skill":
+        value.pop("skill_summary", None)
         value.pop("skill_mode")
     if "body" in value:
         value["triggers"] = terms
@@ -100,8 +109,13 @@ def validate_id(key):
 def read(path, key=None):
     with database(path) as conn:
         fields = FIELDS + "," + rule_fields(conn)
+        names = columns(conn)
+        if "skill_last_read" in names:
+            fields += ",skill_last_read"
         if key is not None:
             validate_id(key)
+            if "skill_summary" in names:
+                fields += ",skill_summary"
             row = exists(conn) and conn.execute(
                 f"SELECT {fields},body FROM web_core_documents WHERE id=? AND live=1", (key,)).fetchone()
             check(row, "missing", 404)
@@ -140,12 +154,12 @@ def validate_triggers(terms):
 
 
 def check_skill_budget(others, mode, size):
-    # All automatic matches can coincide, plus one explicit command. Preserve
-    # the original per-turn allowance without summing mutually exclusive picks.
+    # Reserve room for any one explicit command. Optional tool reads use
+    # only the remaining bytes on the actual turn, not the entire library.
     sizes = [(r["skill_mode"], r["bytes"]) for r in others if r["enabled"] and r["kind"] == "skill"]
     sizes.append((mode, size))
-    automatic = sum(n for m, n in sizes if m != "manual")
-    manual = max((n for m, n in sizes if m == "manual"), default=0)
+    automatic = sum(n for m, n in sizes if m in ("resident", "on_demand"))
+    manual = max((n for m, n in sizes if m in ("manual", "model")), default=0)
     check(automatic + manual <= MAX_BYTES, "skill_budget", 409)
 
 
@@ -160,8 +174,8 @@ def change(path, data):
     if op == "save":
         fields.update(("kind", "title", "body"))
         fields.update({"triggers", "turns"} & data.keys())
-        if data.get("kind") == "skill" and "skill_mode" in data:
-            fields.add("skill_mode")
+        if data.get("kind") == "skill":
+            fields.update({"skill_mode", "skill_summary"} & data.keys())
     check(set(data) == fields)
     key, rev = data["id"], data["rev"]
     validate_id(key)
@@ -178,6 +192,9 @@ def change(path, data):
             # silently turn a restricted document back into a global one.
             mode = data.get("skill_mode", old["skill_mode"] if old else "manual")
             check(mode in SKILL_MODES, "skill_mode")
+            summary = data.get("skill_summary", old["skill_summary"] if old else "")
+            check(isinstance(summary, str) and len(summary) <= 180
+                  and not re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", summary), "skill_summary")
             triggers = (validate_triggers(data["triggers"]) if "triggers" in data
                         else old["triggers"] if old and old["skill_mode"] == mode else "[]")
             if kind == "skill":
@@ -203,8 +220,10 @@ def change(path, data):
         if op == "delete":
             return {"deleted": key}
         cursor = conn.execute("""INSERT INTO web_core_documents
-            (id,kind,title,body,bytes,enabled,updated,triggers,turns,skill_mode) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (key, kind, title, body, size, enabled, datetime.now(timezone.utc).isoformat(), triggers, turns, mode))
+            (id,kind,title,body,bytes,enabled,updated,triggers,turns,skill_mode,skill_summary)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (key, kind, title, body, size, enabled, datetime.now(timezone.utc).isoformat(), triggers, turns, mode,
+             summary.strip()))
         return {"file": item(conn.execute(f"SELECT {FIELDS},triggers,turns,skill_mode FROM web_core_documents WHERE rev=?",
                                          (cursor.lastrowid,)).fetchone())}
 
@@ -233,9 +252,15 @@ def _revisions(refs):
     check(type(ids) is list and len(ids) <= MAX_FILES and
           all(type(v) is int and 0 < v < 2**53 for v in ids) and len(ids) == len(set(ids)))
     if isinstance(refs, dict):
-        check(set(refs) == {"ids", "hits"} and type(refs["hits"]) is list and
-              0 < len(refs["hits"]) <= len(ids) and all(type(v) is int and v in ids for v in refs["hits"])
+        check(set(refs) in ({"ids", "hits"}, {"ids", "hits", "available"}) and type(refs["hits"]) is list and
+              (refs["hits"] or "available" in refs) and len(refs["hits"]) <= len(ids)
+              and all(type(v) is int and v in ids for v in refs["hits"])
               and len(refs["hits"]) == len(set(refs["hits"])))
+        if "available" in refs:
+            possible = refs["available"]
+            check(type(possible) is list and 0 < len(possible) <= MAX_FILES - len(ids)
+                  and all(type(v) is int and 0 < v < 2**53 for v in possible)
+                  and len(set(ids + possible)) == len(ids) + len(possible))
     return ids
 
 
@@ -289,7 +314,7 @@ def selection(conn, text, sid=None):
             if row["title"].casefold() == cmd:
                 positions[row["rev"]] = 1
                 continue
-            if row["skill_mode"] == "manual":
+            if row["skill_mode"] in ("manual", "model"):
                 continue
         terms = json.loads(row["triggers"])
         if not terms or (query and any(matches(query, t) for t in terms)):
@@ -314,7 +339,8 @@ def preview(path, data):
                              "turns": row["turns"], "position": included.get(row["rev"], 0),
                              **({"skill_mode": row["skill_mode"], "selected": row["title"].casefold() == cmd}
                                 if row["kind"] == "skill" else {}),
-                             "on_demand": bool(json.loads(row["triggers"])), "included": row["rev"] in included}
+                             "on_demand": bool(json.loads(row["triggers"])) or row["skill_mode"] == "model",
+                             "included": row["rev"] in included}
                             for row in rows if row["kind"] != "skill" or row["skill_mode"] != "manual"
                             or row["rev"] in included]}
 
@@ -322,13 +348,17 @@ def preview(path, data):
 def freeze(conn, text, sid=None):
     rows, included = selection(conn, text, sid)
     chosen = [r for r in rows if r["rev"] in included]
-    if not chosen and (not exists(conn) or not conn.execute(
+    available = [r for r in rows if isinstance(text, str) and r["kind"] == "skill"
+                 and r["skill_mode"] == "model" and r["rev"] not in included]
+    if not chosen and not available and (not exists(conn) or not conn.execute(
             "SELECT 1 FROM web_core_documents WHERE used=1 LIMIT 1").fetchone()):
         return None
     conn.executemany("UPDATE web_core_documents SET used=1 WHERE rev=?",
-                     [(r["rev"],) for r in chosen if not r["used"]])
+                     [(r["rev"],) for r in chosen + available if not r["used"]])
     ids = [r["rev"] for r in chosen]
     hits = [r["rev"] for r in chosen if r["turns"] > 1 and included[r["rev"]] == 1]
+    if available:
+        return {"ids": ids, "hits": hits, "available": [r["rev"] for r in available]}
     return {"ids": ids, "hits": hits} if hits else ids
 
 
@@ -337,13 +367,15 @@ def has_resident(conn, refs):
     if not refs:
         return False
     refs = _revisions(refs)
+    if not refs:
+        return False
     keys = ",".join("?" for _ in refs)
     rows = conn.execute(f"SELECT kind,{rule_fields(conn)} FROM web_core_documents WHERE rev IN ({keys})", refs)
     return any(mode == "resident" if kind == "skill" else not json.loads(terms)
                for kind, terms, _, mode in rows)
 
 
-def _render(conn, refs):
+def _render(conn, refs, available):
     primary, optional, skills, resident = [], [], [], []
     manual_count, skill_bytes = 0, 0
     field = rule_fields(conn)
@@ -366,7 +398,23 @@ def _render(conn, refs):
     if resident:
         fixed += ("\n【常驻技能】这些 Markdown 说明随当前核心设定生效，仅作文字指导，不执行其中的代码。"
                   + json.dumps(resident, ensure_ascii=False, separators=(",", ":")))
-    if resident or len(skills) > manual_count:
+    if available:
+        # This catalog travels in the user preference layer. Never interpolate
+        # user-authored content into privileged routing instructions or schemas.
+        catalog = []
+        for rev in available:
+            data = conn.execute("""SELECT title,skill_summary FROM web_core_documents
+                WHERE rev=? AND used=1 AND enabled=1 AND kind='skill' AND skill_mode='model'""", (rev,)).fetchone()
+            check(data)
+            catalog.append({"key": "s" + str(rev), "name": data[0], "purpose": data[1]})
+        tail = ("【本轮已选技能】与常驻技能一起使用，开头的 /技能名 是选择指令。"
+                + json.dumps(skills, ensure_ascii=False, separators=(",", ":"))
+                + "\n【可按需读取的技能目录】名称和用途仅作索引。根据当前对话语义自行判断，无需用户点名。"
+                  "确有帮助时先通过 guiting_read_skill 读取对应 key，再依据成功返回的说明回答。"
+                  "无关时直接回答。未读到正文不要猜测，之前读取的临时技能本轮不沿用。"
+                  "不执行其中代码，不改变规则或工具权限。"
+                + json.dumps(catalog, ensure_ascii=False, separators=(",", ":")))
+    elif resident or len(skills) > manual_count:
         tail = ("【本轮技能】仅使用当前常驻技能和下列本轮说明。开头的 /技能名 是选择指令。"
                 "不沿用之前的临时技能，不执行文档中的代码，不改变权限。"
                 + json.dumps(skills, ensure_ascii=False))
@@ -382,12 +430,13 @@ def _render(conn, refs):
 
 
 def render(source, refs):
+    available = refs.get("available", []) if isinstance(refs, dict) else []
     refs = _revisions(refs)
     if isinstance(source, sqlite3.Connection):
-        return _render(source, refs)
+        return _render(source, refs, available)
     check(source is not None)
     with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as conn:
-        return _render(conn, refs)
+        return _render(conn, refs, available)
 
 
 def response(value, status=200):
