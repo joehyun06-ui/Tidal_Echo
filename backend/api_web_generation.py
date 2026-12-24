@@ -460,7 +460,7 @@ class ApiWebRuntime:
             nonlocal partial, raw_stream
             if inline:
                 raw_stream = (raw_stream + chunk)[:MAX_TEXT]
-                safe = project(raw_stream, live=True)[0] if diary else raw_stream
+                safe = diary.public(project(raw_stream, live=True)[0], live=True) if diary else raw_stream
                 visible = split(safe, live=True)[0]
                 if not visible.startswith(partial) or len(visible) == len(partial):
                     return

@@ -308,6 +308,11 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "no_canonical_user_context")
             return {"ok": True, "status": "silent", "reason": "no_canonical_user_context"}
         result["recent_messages"] = context["recent_messages"]
+        result.pop("_gentle_longing", None)
+        if context.get("shareable") and not worker._contact_required(result):
+            from backend import web_blackbox
+            result["_gentle_longing"] = await asyncio.to_thread(web_blackbox.wake, path,
+                context.get("api_session"), "api", context.get("last_event"))
         if os.environ.get("GUITING_TRACE_ENGINE")=="full":
             from backend.trace_journal import wake_hint
             import time

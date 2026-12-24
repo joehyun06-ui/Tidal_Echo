@@ -104,6 +104,8 @@ def reset(c):
 
 
 def invalidate(c, sid, *, selected=None):
+    from . import web_blackbox
+    web_blackbox.invalidate(c, sid, selected=selected, lock=selected is None)
     if exists(c, "gt_bridge"):
         b = c.execute("SELECT sid,root FROM gt_bridge WHERE singleton=1").fetchone()
         if b and sid in (b[0], b[1]) and selected != b[0]:
@@ -131,6 +133,8 @@ def sweep(path):
     with transaction(path) as c:
         if exists(c, "gt_bridge"):
             purge(c, int(time.time()))
+        from . import web_blackbox
+        web_blackbox.sweep(c, int(time.time()))
 
 
 def selected(c, sid):

@@ -31,6 +31,7 @@ class ReplyProgress:
         self.ttl_seconds = ttl_seconds
         self.turns = OrderedDict()
         self.private_threads = set()
+        self.mood_guards = {}
 
     def prune(self):
         cutoff = time.monotonic() - self.ttl_seconds
@@ -91,8 +92,8 @@ class ReplyProgress:
         if (job.get("thread_attempt_id") or "").startswith("joint:"):
             from .trace_inline import split
             if job.get("thread_id") in self.private_threads:
-                from .private_inline import project
-                text = project(text, live=True)[0]
+                from .private_inline import project, protect
+                text = protect(project(text, live=True)[0], self.mood_guards.get(job.get('thread_id')), True)
             text = split(text, live=True)[0]
             if not text:
                 return None

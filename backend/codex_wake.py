@@ -404,6 +404,9 @@ async def decide(runtime, authority, body):
         )
         if gift:
             context["_nest_save"] = save_note
+        if body["streak"] < 2:
+            from . import web_blackbox
+            context["_gentle_longing"] = await asyncio.to_thread(web_blackbox.wake, path, sid, "codex", s["last"])
         messages = worker._build_model_messages(context, config, sinus_wake.WakeState(), persona=persona)
         guidance = "\n".join(m["content"] for m in messages if m["role"] == "developer")
         prompt = (

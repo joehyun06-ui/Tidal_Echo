@@ -155,7 +155,7 @@ async def _terminal(worker, job, session, inline, question, images):
     if raw and status == "completed":
         answer = await asyncio.to_thread(inline.finish, raw)
     elif raw and status == "interrupted":
-        safe = project(raw, live=True)[0] if isinstance(inline, Joint) else raw
+        safe = inline.public(project(raw, live=True)[0], live=True) if isinstance(inline, Joint) else raw
         answer = split(safe, live=True)[0]
     if status == "completed" and not answer.strip():
         status = "failed"
@@ -200,9 +200,11 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         return False
     progress = getattr(worker.runtime, "progress", None)
     if isinstance(inline, Joint):
-        worker.chat_mcp.private_nonce = inline.plan.nonce
+        worker.chat_mcp.private_nonce = inline.guard
         if progress is not None:
             progress.private_threads.add(child["thread_id"])
+            if inline.box and hasattr(progress, "mood_guards"):
+                progress.mood_guards[child["thread_id"]] = inline.guard
     try:
         from .web_handoff import codex_input
         augmented = await asyncio.to_thread(codex_input, worker.runtime.relay_db, inline.sid, inline.mid, augmented)
@@ -229,4 +231,5 @@ async def dispatch(worker, job_id, session, text, persona, inline):
                         if key[0] == child["thread_id"]:
                             progress.turns.pop(key, None)
                     progress.private_threads.discard(child["thread_id"])
+                    getattr(progress, "mood_guards", {}).pop(child["thread_id"], None)
     return True

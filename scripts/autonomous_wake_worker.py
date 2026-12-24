@@ -310,6 +310,8 @@ def _build_model_messages(
         outlet=context.get("role_outlet")
         if isinstance(outlet,str) and outlet in allowed:
             messages.append({"role":"developer","content":outlet})
+    if context.get("_gentle_longing") is True:
+        messages.append({"role":"developer", "content":"语气可以带一点想念。仍可保持安静，尊重作息和边界，勿追问、催促或额外联系。"})
     activity_lines = _local_activity_lines(context.get("phone_activity"), config.timezone)
     activity_text = (
         "\n".join(f"- {line}" for line in activity_lines)

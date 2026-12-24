@@ -10,20 +10,23 @@ import re
 
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
+from . import web_blackbox as mood
+
+BOX, END_BOX = "<gt-box>", "</gt-box>"
 LATER, END_LATER = "<gt-later>", "</gt-later>"
 NOTE, END_NOTE = "<gt-note>", "</gt-note>"
 OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later|box)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_box|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_box", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, thoughts=None):
+def project(raw, *, live=False, notes=None, thoughts=None, boxes=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -35,7 +38,7 @@ def project(raw, *, live=False, notes=None, thoughts=None):
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in ((LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+        for start, close, size, dest in ((BOX, END_BOX, 1200, boxes), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -71,12 +74,27 @@ def project(raw, *, live=False, notes=None, thoughts=None):
     return raw, None
 
 
+def protect(text, guard, live):
+    """Never forward an exact copy of a cue or ticket, even across deltas."""
+    if not isinstance(guard, tuple):
+        return text
+    for phrase in guard:
+        text = text.replace(phrase, "…")
+        if live:
+            for size in range(min(len(text), len(phrase)-1), 0, -1):
+                if text.endswith(phrase[:size]):
+                    text = text[:-size]
+                    break
+    return text
+
+
 def private_arguments(args, nonce):
     """Block a misrouted frame before a tool can store or forward it."""
     if not nonce:
         return False
     payload = json.dumps(args, ensure_ascii=False)
-    return (nonce in payload or bool(TAG.search(payload))
+    needles = nonce if isinstance(nonce, tuple) else (nonce,)
+    return (any(part in payload for part in needles) or bool(TAG.search(payload))
             or bool(BARE.search(payload.replace('\\"', '"'))))
 
 
@@ -103,13 +121,25 @@ def separate_note(data, diary, nonce):
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer | later.Offer
+    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
     shared: dict | None = None
     pending: later.Offer | None = None
     action: dict | None = None
+    box: mood.Offer | None = None
+    change: dict | None = None
+
+    @property
+    def guard(self):
+        if not self.box:
+            return self.plan.nonce
+        return (self.box.nonce,) + tuple(item[key] for _,item in self.box.cues.values()
+            for key in ("reason", "relief") if len(item[key]) >= 4)
+
+    def public(self, text, *, live=False):
+        return protect(text, self.guard, live) if self.box else text
 
     @property
     def sid(self):
@@ -123,20 +153,40 @@ class Joint:
     def instruction(self):
         hint = getattr(self.heart, "instruction", self.heart)
         parts = [hint]
+        if self.box:
+            parts.append(self.box.instruction)
         if self.pending:
             parts.append(self.pending.instruction)
         if self.offer:
             parts.append(self.offer.instruction)
         if isinstance(self.plan, room.Plan):
             parts.append(self.plan.instruction)
-        if self.pending and (self.offer or isinstance(self.plan, room.Plan)):
+        if self.box:
+            parts.append("可选标记只出现在最终正文后的独立行，按 gt-box、gt-later、gt-note、gt-private 排列。不可互相复制。")
+        elif self.pending and (self.offer or isinstance(self.plan, room.Plan)):
             parts.append("可选标记只出现在最终正文后的独立行，按 gt-later、gt-note、gt-private 排列。不可互相复制。")
         return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
-        notes, thoughts = [], []
+        notes, thoughts, boxes = [], [], []
+        self.change = None
         self.shared = self.action = None
-        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts)
+        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes)
+        if self.box:
+            safe = self.public(safe)
+            if any(phrase in part for phrase in self.guard[1:] for part in notes + thoughts + [self.candidate or ""]):
+                notes, thoughts, self.candidate = [], [], None
+            if boxes:
+                try:
+                    cmd = json.loads(boxes[0], object_pairs_hook=room.distinct)
+                    parsed = mood.fields(cmd, self.box)
+                    why = parsed.get("reason", "")
+                    if (not why or (self.box.nonce not in why and why not in safe and
+                            not any(why in part for part in notes + thoughts + [self.candidate or ""]) and
+                            separate({"text":why}, self.candidate, self.box.nonce))):
+                        self.change = cmd
+                except Exception:
+                    self.change = None
         if notes and self.offer:
             try:
                 data = json.loads(notes[0], object_pairs_hook=room.distinct)
@@ -168,16 +218,21 @@ class Joint:
             gifts.commit(self.offer, shared, reply, db)
         if self.pending and action:
             later.commit(self.pending, action, reply, db)
+        change, self.change = self.change, None
+        if self.box and change:
+            mood.commit(self.box, change, reply, db)
 
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = pending = None
+    plan = offer = pending = box = None
     if provider == "api" or native:
         plan = await room.prepare(path, sid, mid, native)
         offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
         existing = plan or offer
         pending = await asyncio.to_thread(later.offer, path, sid, mid, native, existing.nonce if existing else None)
-    joint = plan or offer or pending
+        existing = existing or pending
+        box = await asyncio.to_thread(mood.offer, path, sid, mid, native, existing.nonce if existing else None)
+    joint = plan or offer or pending or box
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
-    return Joint(joint, hint, offer=offer, pending=pending) if joint else hint
+    return Joint(joint, hint, offer=offer, pending=pending, box=box) if joint else hint
