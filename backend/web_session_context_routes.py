@@ -103,7 +103,9 @@ def install_relay(relay):
     web_nest.install_relay(relay)
     web_keepsakes.install_relay(relay)
     web_core_settings.install_relay(relay)
-    from . import web_listening
+    from . import web_album, web_listening
+    if getattr(relay, "DB_PATH", None):
+        web_album.install_relay(relay)
     # Read-only projections can expose session routes without a local store.
     listening = web_listening.install_relay(relay) if getattr(relay, 'DB_PATH', None) else None
 
