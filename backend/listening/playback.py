@@ -1,5 +1,6 @@
 """Room-local monotonic clock and bounded, per-turn lyric windows."""
 from bisect import bisect_right
+from collections import deque
 import re
 import secrets
 import time
@@ -42,6 +43,9 @@ class Playback:
         self.status = 'UNKNOWN'
         self.seq = self.anchor = self.seen = None
         self.frame = ''
+        # Only frames issued against the identical room playlist can append.
+        # Bound history to more than a five-minute search at the normal poll rate.
+        self._append_frames = deque(maxlen=256)
         self.metadata_at = None
 
     def update(self, body):
@@ -52,13 +56,15 @@ class Playback:
         if self.seq is not None and seq==self.seq and (self.song,self.status)!=(body['song'],body['status']):
             return False
         changed = self.song != body['song']
+        queue = body.get('queue')
+        queue_changed = self.queue != queue
         # NetEase may repeat a *command*, not an advancing timestamp.
         # Identical reads must not restart the song clock.
         if (changed or self.status != body['status'] or self.seq != seq or
                 (seq is None and self.ms != body['ms']) or self.anchor is None):
             self.anchor, self.ms = now, body['ms']
             self.frame = secrets.token_hex(8)
-        elif self.next != body['next'] or self.queue != body.get('queue'):
+        elif self.next != body['next'] or queue_changed:
             # Even a reorder at the far end invalidates previous controls, not the clock.
             self.frame = secrets.token_hex(8)
         if changed:
@@ -67,10 +73,17 @@ class Playback:
             self.metadata_at = None
         self.seq, self.status, self.seen = seq, body['status'], now
         self.song, self.next = body['song'], body['next']
-        queue = body.get('queue')
+        if queue_changed:
+            # This includes order, mode, the random list and every member's
+            # version. An intervening edit also invalidates a later undo.
+            self._append_frames.clear()
         if self.ids != (queue['ids'] if queue else []):
             self.queue_revision = secrets.token_hex(8)
         self.queue = queue
+        if not self.writable() or self.status not in ('PLAY','PAUSE'):
+            self._append_frames.clear()
+        elif not self._append_frames or self._append_frames[-1] != self.frame:
+            self._append_frames.append(self.frame)
         self.previous = ''
         if self.queue and self.queue['mode']=='ORDER_LOOP' and self.song in self.ids:
             previous = self.ids[self.ids.index(self.song)-1]
@@ -80,6 +93,10 @@ class Playback:
     @property
     def ids(self):
         return self.queue['ids'] if self.queue else []
+
+    def matches_queue(self, frame):
+        # Transport actions still require the exact current playback frame.
+        return bool(frame) and frame in self._append_frames
 
     def writable(self):
         return bool(self.queue and self.queue['mode']=='ORDER_LOOP' and self.song in self.ids

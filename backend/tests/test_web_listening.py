@@ -278,11 +278,40 @@ class Room(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
             await self.call('queue',400,frame=frame,offset=offset)
         self.assertEqual(len([op for op,q in self.fake.calls if op=='details']),3)
 
+    async def test_append_retains_latest_track_and_pause_while_queue_is_unchanged(self):
+        frame=(await self.open_queue())['frame']
+        await self.call('search',keywords='模拟')
+        self.fake.song.update(seq=8,song='346',ms=0)
+        await self.listener.refresh()
+        self.fake.song.update(seq=9,status='PAUSE',ms=1540)
+        result=await self.call('enqueue',frame=frame,song='347')
+        self.assertEqual((result['playing']['song_id'],result['playing']['status']),('346','PAUSE'))
+        self.assertTrue(result['last_enqueue']['confirmed'])
+        self.assertEqual([op for op,_ in self.fake.calls if op in ('control','append')],['append'])
+
+    async def test_prior_append_frames_expire_on_reorder_undo_and_mode_or_version_change(self):
+        ids=['345','346','348','349']
+        frame=(await self.open_queue(ids=ids))['frame']
+        await self.call('search',keywords='模拟')
+        for change in [dict(ids=['345','346','349','348']),dict(mode='SHUFFLE'),
+                       dict(version=3),dict(random=['345','346']),dict(versions={'202':2,'301':1})]:
+            self.fake.song['seq']+=1
+            await self.listener.refresh()
+            self.fake.with_queue(**{'ids':ids,**change})
+            await self.listener.refresh()
+            self.fake.with_queue(ids=ids)
+            await self.call('enqueue',409,frame=frame,song='347')
+            self.assertEqual((await self.call())['last_enqueue']['reason'],'queue_changed')
+            frame=self.listener.track.frame
+        await self.call('enqueue',409,frame='unknown',song='347')
+        self.assertFalse(any(op in ('append','control') for op,q in self.fake.calls))
+
     async def test_stale_room_or_remote_change_without_song_change_blocks_writes(self):
         frame=(await self.open_queue())['frame']
         await self.call('search',keywords='测试')
         self.fake.room='other'
         await self.call('enqueue',409,frame=frame,song='347')
+        self.assertEqual((await self.call())['last_enqueue']['reason'],'room_changed')
         self.fake.room='chosen-room'
         self.fake.with_queue(versions={'202':2,'301':10})
         await self.call('enqueue',409,frame=frame,song='347')

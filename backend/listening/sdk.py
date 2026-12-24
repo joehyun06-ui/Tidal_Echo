@@ -10,14 +10,15 @@ ROOT = Path(__file__).resolve().parents[2] / 'adapters' / 'netease'
 
 
 class ListenError(Exception):
-    def __init__(self, code, status=400):
+    def __init__(self, code, status=400, *, reason=None):
         super().__init__(code)
         self.code, self.status = code, status
+        self.reason = reason or code
 
 
-def require(condition, code='invalid', status=400):
+def require(condition, code='invalid', status=400, *, reason=None):
     if not condition:
-        raise ListenError(code, status)
+        raise ListenError(code, status, reason=reason)
 
 
 class Adapter:

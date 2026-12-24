@@ -117,6 +117,10 @@ class NativeRoom(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
             result=await self.run_tool(tools.QUEUE,page=page)
             self.assertEqual((result['can_add'],result['total'],result['last_enqueue']),(True,32,None))
         self.assertFalse(self.writes())
+        # Playback moved both during deliberation and at the final room read.
+        self.fake.song.update(seq=8,ms=13600)
+        await self.room.refresh()
+        self.fake.song.update(seq=9,ms=16800)
         added=await self.run_tool(tools.ADD,song='347')
         receipt=added['last_enqueue']
         self.assertEqual((added['executed'],added['current'],added['queue_size']),(True,'345',33))
@@ -140,6 +144,41 @@ class NativeRoom(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         await self.owner('end')
         self.assertIsNone(self.room.receipt)
 
+    async def test_progress_without_sequence_allows_append_but_never_stale_skip(self):
+        self.fake.song.update(seq=None)
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.SEARCH,keywords='模拟')
+        await self.run_tool(tools.QUEUE,page=0)
+        original=self.fake.call
+        async def ticking(op,*args,**kw):
+            if op=='playing':
+                self.fake.song['ms']+=950
+            return await original(op,*args,**kw)
+        self.fake.call=ticking
+        self.assertEqual((await self.run_tool(tools.SWITCH,target='next'))['status'],'changed')
+        result=await self.run_tool(tools.ADD,song='347')
+        self.assertTrue(result['executed'] and result['last_enqueue']['confirmed'])
+        self.assertEqual(result['current'],'345')
+        self.assertEqual(self.writes(),[('append','347')])
+
+    async def test_revoked_permission_before_append_preserves_no_write(self):
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.SEARCH,keywords='模拟')
+        await self.run_tool(tools.QUEUE,page=0)
+        original=self.fake.call
+        async def revoke(op,*args,**kw):
+            if op=='playing':
+                self.fake.song.update(seq=8,ms=17000)
+                self.room.controller.select('')
+            return await original(op,*args,**kw)
+        self.fake.call=revoke
+        result=await self.run_tool(tools.ADD,song='347')
+        self.assertEqual((result['status'],result['reason'],result['executed']),('changed','permission_changed',False))
+        self.assertEqual(result['last_enqueue']['state'],'not_sent')
+        self.assertFalse(self.writes())
+
     async def test_unsent_and_uncertain_do_not_claim_success_or_retry(self):
         await self.begin()
         await self.run_tool()
@@ -148,6 +187,7 @@ class NativeRoom(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         self.fake.with_queue(ids=['345','346','350'])
         stale=await self.run_tool(tools.ADD,song='347')
         self.assertEqual((stale['executed'],stale['last_enqueue']['state']),(False,'not_sent'))
+        self.assertEqual((stale['reason'],stale['last_enqueue']['reason']),('queue_changed','queue_changed'))
         self.assertFalse(self.writes())
         await self.run_tool(tools.QUEUE,page=0)
         self.fake.ack=False

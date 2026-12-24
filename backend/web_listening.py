@@ -298,10 +298,10 @@ class Listener:
 
     async def read_track(self):
         require(self.phase=='live' and self.track.fresh() and not self.problem,'sync',409)
-        require((await self.call('status'))['room']==self.room,'changed',409)
+        require((await self.call('status'))['room']==self.room,'changed',409,reason='room_changed')
         await self.refresh()
         track = self.track
-        require(track.song and track.status in ('PLAY','PAUSE'),'changed',409)
+        require(track.song and track.status in ('PLAY','PAUSE'),'changed',409,reason='playback_unavailable')
         return track
 
     async def checked_track(self, frame):
@@ -327,7 +327,10 @@ class Listener:
         receipt = EnqueueReceipt(song,title,artist,'codex' if guard else 'user')
         try:
             require(self.matches.get(song,0)>time.monotonic(),'search_again',409)
-            track = await self.checked_track(frame)
+            # Always re-read the room before constructing the single REPLACE.
+            # A newer playback command alone does not change its inputs.
+            track = await self.read_track()
+            require(track.frame==frame or track.matches_queue(frame),'changed',409,reason='queue_changed')
             require(song not in track.ids,'duplicate',409)
             require(track.queue and track.queue['mode']=='ORDER_LOOP','order',409)
             require(track.writable(),'queue_unknown',409)
@@ -337,7 +340,7 @@ class Listener:
                 await guard()
         except ListenError as error:
             if song in self.titles and song not in self.track.ids and error.code!='inactive':
-                receipt.state, receipt.reason = 'not_sent', error.code
+                receipt.state, receipt.reason = 'not_sent', error.reason
                 self.receipt = receipt
             raise
         self.receipt = receipt
