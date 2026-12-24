@@ -210,6 +210,45 @@ class Room(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes,[dict(room='chosen-room',own='202',target='347',ids=['345','346'],
                                       random=['346','345'],version=3)])
 
+    async def test_second_observation_required_after_a_transient_update(self):
+        playing=await self.open_queue()
+        await self.call('search',keywords='临时')
+        original=self.fake.call
+        async def rollback(op,*args,**kwargs):
+            result=await original(op,*args,**kwargs)
+            if op=='playing' and '347' in result['queue']['ids']:
+                self.fake.with_queue(version=4)
+            return result
+        self.fake.call=rollback
+        with patch.object(music,'ADD_CHECKS',(.01,1.05)):
+            await self.call('enqueue',409,song='347',frame=playing['frame'])
+        status=await self.call()
+        self.assertEqual(status['playing']['queue_size'],2)
+        self.assertEqual(status['last_enqueue']['state'],'missing')
+        self.assertFalse(status['last_enqueue']['confirmed'])
+        self.assertEqual([op for op,q in self.fake.calls if op in ('append','control')],['append'])
+
+    async def test_slow_sync_after_lost_reply_observed_without_resending(self):
+        playing=await self.open_queue()
+        await self.call('search',keywords='模拟')
+        original=self.fake.call
+        self.fake.ack=False
+        async def late(op,*args,**kwargs):
+            result=await original(op,*args,**kwargs)
+            if op=='append':
+                asyncio.get_running_loop().call_later(2.3, lambda:
+                    self.fake.with_queue(ids=['345','346','347'],version=3))
+                raise music.ListenError('network',502)
+            return result
+        self.fake.call=late
+        added=await self.call('enqueue',song='347',frame=playing['frame'])
+        self.assertEqual(added['playing']['song_id'],'345')
+        self.assertEqual(added['last_enqueue']['by'],'user')
+        self.assertTrue(added['last_enqueue']['confirmed'])
+        self.assertEqual([op for op,q in self.fake.calls if op in ('append','control')],['append'])
+        self.listener.problem='sync'
+        self.assertFalse((await self.call())['last_enqueue']['confirmed'])
+
     async def test_previous_next_and_pick_only_queue_members(self):
         first=await self.open_queue(ids=['345','346','348'])
         frame=first['frame']

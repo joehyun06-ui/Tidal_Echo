@@ -106,6 +106,61 @@ class NativeRoom(NoNetworkMixin,unittest.IsolatedAsyncioTestCase):
     def writes(self):
         return [(op,q['target']) for op,q in self.fake.calls if op in ('append','control')]
 
+    async def test_receipt_across_pages_and_later_rollback(self):
+        ids=[str(i) for i in range(400,432)]
+        ids[10:12]=['345','346']
+        self.fake.with_queue(ids=ids)
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.SEARCH,keywords='模拟')
+        for page in (1,2):
+            result=await self.run_tool(tools.QUEUE,page=page)
+            self.assertEqual((result['can_add'],result['total'],result['last_enqueue']),(True,32,None))
+        self.assertFalse(self.writes())
+        added=await self.run_tool(tools.ADD,song='347')
+        receipt=added['last_enqueue']
+        self.assertEqual((added['executed'],added['current'],added['queue_size']),(True,'345',33))
+        self.assertEqual((receipt['state'],receipt['by'],receipt['song'],receipt['title']),
+                         ('confirmed','codex','347','模拟曲 347'))
+        self.assertEqual((receipt['confirmed'],receipt['position'],receipt['page']),(True,33,2))
+        for page in (1,2):
+            after=await self.run_tool(tools.QUEUE,page=page)
+            self.assertEqual(after['last_enqueue'],receipt)
+            self.assertEqual(len(after['items']),20 if page==1 else 13)
+        self.assertEqual(after['items'][-1]['id'],'347')
+        self.fake.with_queue(ids=ids,version=4)
+        after=await self.run_tool(tools.QUEUE,page=1)
+        lost=after['last_enqueue']
+        self.assertEqual((after['total'],lost['state'],lost['position'],lost['confirmed']),(32,'missing',None,False))
+        self.fake.with_queue(ids=[*ids,'347'],version=5)
+        again=await self.run_tool(tools.QUEUE,page=2)
+        self.assertEqual(again['last_enqueue']['state'],'present')
+        self.assertFalse(again['last_enqueue']['confirmed'])
+        self.assertEqual(self.writes(),[('append','347')])
+        await self.owner('end')
+        self.assertIsNone(self.room.receipt)
+
+    async def test_unsent_and_uncertain_do_not_claim_success_or_retry(self):
+        await self.begin()
+        await self.run_tool()
+        await self.run_tool(tools.SEARCH,keywords='模拟')
+        await self.run_tool(tools.QUEUE,page=0)
+        self.fake.with_queue(ids=['345','346','350'])
+        stale=await self.run_tool(tools.ADD,song='347')
+        self.assertEqual((stale['executed'],stale['last_enqueue']['state']),(False,'not_sent'))
+        self.assertFalse(self.writes())
+        await self.run_tool(tools.QUEUE,page=0)
+        self.fake.ack=False
+        with patch.object(music,'ADD_CHECKS',(0,0)):
+            result=await self.run_tool(tools.ADD,song='347')
+        self.assertEqual((result['status'],result['executed'],result['check_with']),('unconfirmed','unknown',tools.QUEUE))
+        self.assertEqual(result['last_enqueue']['state'],'unconfirmed')
+        self.assertFalse(result['last_enqueue']['confirmed'])
+        again=await self.run_tool(tools.QUEUE,page=1)
+        self.assertEqual(again['last_enqueue'],result['last_enqueue'])
+        self.assertEqual((await self.run_tool(tools.ADD,song='347'))['status'],'unconfirmed')
+        self.assertEqual(self.writes(),[('append','347')])
+
     async def test_no_external_selection_can_discover_search_append_and_pick(self):
         await self.begin()
         self.assertEqual(self.manager.store.read('chat')['plugin_ids'],[])

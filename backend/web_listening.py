@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from .listening import codex as music_tools
 from .listening.playback import Playback, clean
+from .listening.receipt import EnqueueReceipt
 from .listening.sdk import Adapter, ListenError, require
 from .web_mcp_chat_routes import ID
 from .web_mcp_credentials import cipher
@@ -25,6 +26,8 @@ HEADERS = {'Cache-Control':'private, no-store, no-transform',
 UID = re.compile(r'[1-9][0-9]{0,19}')
 WAIT = 600
 POLL = 3
+# Read only after a single write. Leave room for propagation and a second observation.
+ADD_CHECKS = (.35, 1.1, 1.4, 1.7, 1.8, 1.65)
 
 
 def load(path):
@@ -104,6 +107,8 @@ class Listener:
         self.since = self.deadline = 0
         self.control_seq = 0
         self.matches = {}
+        self.titles = {}
+        self.receipt = None
         self.controller = music_tools.Controller(self)
         self.join_check = 0
 
@@ -123,9 +128,14 @@ class Listener:
             result['remaining'] = max(0, int(self.deadline-time.monotonic()))
         if self.phase=='live':
             result['playing'] = self.track.public() if not self.problem else None
+            result['last_enqueue'] = self.last_enqueue()
             if not self.track.fresh() and not self.problem:
                 result['issue']='sync'
         return result
+
+    def last_enqueue(self):
+        if self.receipt and self.phase=='live':
+            return self.receipt.public(self.track,not self.problem)
 
     def capture(self, sid):
         # Synchronous, never waits for network or reads secrets during a message send.
@@ -182,6 +192,8 @@ class Listener:
         self.phase, self.room, self.peer, self.session = 'idle','','',''
         self.track, self.last_beat, self.problem = Playback(),None,problem
         self.matches.clear()
+        self.titles.clear()
+        self.receipt = None
         self.controller.select('')
         self.control_seq = 0
         self.revision = nonce()
@@ -244,6 +256,8 @@ class Listener:
     async def refresh(self):
         fresh = await self.call('playing',room=self.room,own=self.account['account']['id'])
         require(self.track.update(fresh),'sync',409)
+        if self.receipt:
+            self.receipt.observe(self.track)
 
     async def run(self):
         failures = 0
@@ -278,18 +292,26 @@ class Listener:
             self.matches.pop(song,None)
             self.matches[song] = now+300
         self.matches = dict(list(self.matches.items())[-80:])
+        self.titles = {song:(items[song]['title'],items[song]['artist']) if song in items else self.titles.get(song,('曲目 '+song,''))
+                       for song in self.matches}
         return dict(results=[dict(row,queued=song in self.track.ids) for song,row in items.items()])
 
-    async def checked_track(self, frame):
+    async def read_track(self):
         require(self.phase=='live' and self.track.fresh() and not self.problem,'sync',409)
         require((await self.call('status'))['room']==self.room,'changed',409)
         await self.refresh()
         track = self.track
-        require(track.frame==frame and track.song and track.status in ('PLAY','PAUSE'),'changed',409)
+        require(track.song and track.status in ('PLAY','PAUSE'),'changed',409)
         return track
 
-    async def queue_page(self, frame, offset):
-        track = await self.checked_track(frame)
+    async def checked_track(self, frame):
+        track = await self.read_track()
+        require(track.frame==frame,'changed',409)
+        return track
+
+    async def queue_page(self, offset):
+        # A read may discover a newer queue. Only writes require the previous frame.
+        track = await self.read_track()
         ids = track.ids
         require(track.queue is not None,'queue_unknown',409)
         current = ids.index(track.song) if track.song in ids else 0
@@ -298,35 +320,60 @@ class Listener:
         page = ids[start:start+20]
         info = labels(await self.call('details',ids=page)) if page else {}
         rows = [info.get(song,dict(id=song,title='曲目 '+song,artist='',album='',duration=0)) for song in page]
-        return dict(queue=dict(items=rows,total=len(ids),offset=start,frame=frame))
+        return dict(queue=dict(items=rows,total=len(ids),offset=start,frame=track.frame))
 
     async def enqueue(self, frame, song, *, guard=None):
-        require(self.matches.get(song,0)>time.monotonic(),'search_again',409)
-        track = await self.checked_track(frame)
-        require(song not in track.ids,'duplicate',409)
-        require(track.queue and track.queue['mode']=='ORDER_LOOP','order',409)
-        require(track.writable(),'queue_unknown',409)
-        version = track.queue['version']+1
-        expected = [*track.ids,song]
-        if guard:
-            await guard()
-        self.problem='sync'
-        # The SDK accepts a full list. Build it exclusively from the fresh server
-        # snapshot, append one ID, then check the result. Never retry a write.
+        title, artist = self.titles.get(song,('曲目 '+song,''))
+        receipt = EnqueueReceipt(song,title,artist,'codex' if guard else 'user')
         try:
-            await self.call('append',room=self.room,own=self.account['account']['id'],
-                            target=song,ids=track.ids,random=track.queue['random'],version=version)
-            for delay in (.3,.65,1.25):
-                await asyncio.sleep(delay)
-                await self.refresh()
-                seen = track.queue and track.queue['version']
-                if seen is not None and seen>=version and track.ids==expected:
-                    self.problem=''
-                    return dict(added=song)
+            require(self.matches.get(song,0)>time.monotonic(),'search_again',409)
+            track = await self.checked_track(frame)
+            require(song not in track.ids,'duplicate',409)
+            require(track.queue and track.queue['mode']=='ORDER_LOOP','order',409)
+            require(track.writable(),'queue_unknown',409)
+            version = track.queue['version']+1
+            expected = [*track.ids,song]
+            if guard:
+                await guard()
         except ListenError as error:
-            if error.code not in ('network','sync'):
-                raise
-        raise ListenError('unconfirmed',409)
+            if song in self.titles and song not in self.track.ids and error.code!='inactive':
+                receipt.state, receipt.reason = 'not_sent', error.code
+                self.receipt = receipt
+            raise
+        self.receipt = receipt
+        # The relay lock serializes writes. Keep the existing player visible while
+        # waiting, and never treat an SDK acknowledgement as proof of membership.
+        reason = 'not_observed'
+        try:
+            try:
+                await self.call('append',room=self.room,own=self.account['account']['id'],
+                                target=song,ids=track.ids,random=track.queue['random'],version=version)
+            except ListenError as error:
+                reason = error.code
+                if reason not in ('network','sync'):
+                    raise
+            for delay in ADD_CHECKS:
+                await asyncio.sleep(delay)
+                try:
+                    await self.refresh()
+                except ListenError as error:
+                    receipt.first_seen = None
+                    reason = error.code
+                    if reason not in ('network','sync'):
+                        raise
+                    continue
+                if receipt.stable(track,version,expected):
+                    if (await self.call('status'))['room']!=self.room:
+                        self.reset('ended')
+                        raise ListenError('changed',409)
+                    require(track.fresh(),'sync',409)
+                    receipt.state = 'confirmed'
+                    return dict(added=song)
+            if receipt.observed:
+                reason = 'unstable'
+            raise ListenError('unconfirmed',409)
+        finally:
+            receipt.finish(reason)
 
     async def control(self, op, frame, song=None, *, guard=None):
         track = await self.checked_track(frame)
@@ -383,7 +430,7 @@ class Listener:
             elif op=='search':
                 return await self.search(body['keywords'])
             elif op=='queue':
-                return await self.queue_page(body['frame'],body['offset'])
+                return await self.queue_page(body['offset'])
             elif op=='enqueue':
                 return await self.enqueue(body['frame'],body['song'])
             elif op=='wait':
