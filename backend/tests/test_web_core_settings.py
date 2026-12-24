@@ -40,13 +40,15 @@ class Core(unittest.TestCase):
         self.legacy = SimpleNamespace(RELAY_DB=self.path,
             build_ingest_messages=lambda text, **kw:[{'role':'system','content':'base'}, {'role':'user','content':text}])
 
-    def save(self, kind, title, body, enabled=True, previous=None, triggers=None, turns=None):
+    def save(self, kind, title, body, enabled=True, previous=None, triggers=None, turns=None, skill_mode=None):
         data = dict(op='save', id=previous['id'] if previous else uuid4().hex,
                     rev=previous['rev'] if previous else 0, kind=kind, title=title, body=body, enabled=enabled)
         if triggers is not None:
             data['triggers'] = triggers
         if turns is not None:
             data['turns'] = turns
+        if skill_mode is not None:
+            data['skill_mode'] = skill_mode
         r = self.a.post(PATH, json=data)
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()['file']
@@ -254,12 +256,99 @@ class Core(unittest.TestCase):
         self.assertEqual(hit(),frozen)
         self.assertEqual(initial(),before)
 
-    def test_keyword_contract_is_bounded_and_skills_stay_explicit(self):
+    def test_keyword_contract_is_bounded_and_skills_require_explicit_mode(self):
         base = dict(op='save',id='a'*32,rev=0,kind='prompt',title='sample',body='123',enabled=True)
         for value in (True, None, {}, [''], ['a,b'], ['x\nq'], ['x'*49], ['a']*17, [5], ['\u200b']):
             self.assertEqual(self.b.post(PATH,json={**base,'triggers':value}).json()['error'],'triggers')
         self.assertEqual(self.b.post(PATH,json={**base,'kind':'skill','triggers':['start']}).json()['error'],'triggers')
         self.assertEqual(self.a.get(PATH).json()['files'],[])
+
+    def test_skill_modes_share_matching_preview_and_deduplicate_on_both_providers(self):
+        self.save('skill','常用','常驻说明甲',skill_mode='resident')
+        self.save('skill','摘录','临时说明乙',skill_mode='on_demand',triggers=['摘录','Book Club'],turns=3)
+        self.save('skill','另一份','临时说明丙',skill_mode='on_demand',triggers=['共读'])
+        self.save('skill','手选 技能','手选说明丁',skill_mode='manual')
+        self.save('skill','未开','禁用说明戊',False,skill_mode='resident')
+        self.save('profile','同名词','档案正文己',triggers=['摘录'])
+        steps = [
+            ('普通消息', {'常用':1}),
+            ('/[手选 技能] 共读 ＢＯＯＫ club', {'常用':1,'手选 技能':1,'摘录':1,'另一份':1}),
+            ('继续', {'常用':1,'摘录':2}),
+            ('/摘录', {'常用':1,'摘录':1}),
+            ('/[摘录] 摘录', {'常用':1,'摘录':1,'同名词':1}),
+            ('/常用', {'常用':1,'摘录':2}),
+            ('好', {'常用':1,'摘录':3}),
+            ('下一条', {'常用':1})]
+        for text, expected in steps:
+            result = self.b.post(PATH,json=dict(op='preview',text=text,api_session='a'))
+            self.assertNotIn('说明', result.text)
+            self.assertNotIn('Book Club', result.text)
+            rows = result.json()['preview']
+            self.assertEqual({f['title']:f['position'] for f in rows if f['included']},expected)
+            self.assertEqual(self.preview('other')['摘录'],0)
+            meta, codex, api = self.turn('a', text)
+            self.assertNotIn('说明',json.dumps(meta,ensure_ascii=False))
+            fixed, tail = context.prompt_parts(meta,self.path)
+            self.assertIn('常驻说明甲',fixed)
+            self.assertNotIn('常驻说明甲',tail)
+            self.assertNotIn('临时说明',fixed)
+            for value in (api(),codex()):
+                for name,body in [('常用','常驻说明甲'),('摘录','临时说明乙'),('另一份','临时说明丙'),
+                                  ('手选 技能','手选说明丁'),('未开','禁用说明戊'),('同名词','档案正文己')]:
+                    self.assertEqual(value.count(body),int(name in expected),text)
+        with sqlite3.connect(self.path) as db:
+            self.assertTrue(core.has_resident(db,meta[context.META_KEY]['core_refs']))
+        self.assertNotIn('常驻说明甲', context.prompt({context.META_KEY:context.snapshot(self.path,'a')},self.path))
+
+    def test_pre_mode_skills_stay_manual_and_old_edits_preserve_new_rules_and_snapshots(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute(core.TABLE.replace(', '+core.SKILL_COLUMN,''))
+            db.execute("""INSERT INTO web_core_documents(id,kind,title,body,bytes,enabled,updated)
+                          VALUES (?,'skill','笔记','原版说明',12,1,'now')""",('e'*32,))
+        old = self.b.get(PATH).json()['files'][0]
+        self.assertEqual(old['skill_mode'],'manual')
+        self.assertEqual(self.preview('a','笔记'),{})
+        _, codex, api = self.turn('a','/笔记')
+        before = (codex(),api())
+        self.assertIn('原版说明',before[0])
+        with sqlite3.connect(self.path) as db:
+            self.assertNotIn('skill_mode',core.columns(db))
+        f = self.save('skill','笔记','自动内容',previous=old,skill_mode='on_demand',triggers=['共读'],turns=5)
+        _, auto, _ = self.turn('a','共读')
+        frozen = auto()
+        self.assertEqual(self.preview('a'),{'笔记':2})
+        f = self.save('skill','笔记','旧客户端修改',previous=f)
+        self.assertEqual(self.preview('a'),{'笔记':0})
+        for state in (False,True):
+            f = self.b.post(PATH,json=dict(op='toggle',id=f['id'],rev=f['rev'],enabled=state)).json()['file']
+            self.assertEqual(f['skill_mode'],'on_demand')
+            self.assertEqual(f['turns'],5)
+            self.assertEqual(self.preview('a','共读'),{'笔记':1} if state else {})
+        f = self.save('skill','笔记','常驻内容',previous=f,skill_mode='resident')
+        self.assertEqual(self.preview('a'),{'笔记':1})
+        self.assertEqual(self.b.get(PATH+'/'+f['id']).json()['file']['triggers'],[])
+        f = self.save('skill','笔记','手动内容',previous=f,skill_mode='manual')
+        self.assertEqual(self.preview('a'),{})
+        self.assertEqual(self.b.post(PATH,json=dict(op='delete',id=f['id'],rev=f['rev'])).status_code,200)
+        self.assertEqual((codex(),api()),before)
+        self.assertEqual(auto(),frozen)
+
+    def test_skill_mode_validation_and_separate_per_turn_budget(self):
+        base = dict(op='save',id='c'*32,rev=0,kind='skill',title='规则',body='Hi',enabled=True)
+        for extra in ({'skill_mode':'other'}, {'skill_mode':True}, {'kind':'profile','skill_mode':'resident'},
+                      {'skill_mode':'on_demand','triggers':[]}, {'skill_mode':'resident','turns':3},
+                      {'skill_mode':'manual','triggers':['abc']}, {'skill_mode':'resident','triggers':['abc']}):
+            self.assertEqual(self.a.post(PATH,json={**base,**extra}).status_code,400)
+        self.save('prompt','提示','p'*65536)
+        self.save('skill','甲','x'*40000)
+        self.save('skill','乙','y'*40000)
+        self.save('skill','丙','z'*25000,skill_mode='resident')
+        f = self.save('skill','丁','w'*536,skill_mode='on_demand',triggers=['读'])
+        late = self.save('skill','戊','w',False,skill_mode='resident')
+        for data in ({**base,'skill_mode':'resident'},dict(op='toggle',enabled=True,id=late['id'],rev=late['rev']),
+                     {**base,'id':f['id'],'rev':f['rev'],'body':'z'*537}):
+            self.assertEqual(self.b.post(PATH,json=data).json()['error'],'skill_budget')
+        self.assertEqual(self.preview('a','/甲 读'),{'提示':1,'甲':1,'丙':1,'丁':1})
 
     def test_codex_uses_only_verified_resident_prefix_and_keeps_new_tail(self):
         from backend.web_codex_context import resumed_input
@@ -449,6 +538,10 @@ class DurationAdmission(NoNetworkMixin, unittest.IsolatedAsyncioTestCase):
         headers = {'Authorization':'Bearer test-relay-secret'}
         core.change(app.DB_PATH, dict(op='save', id='a'*32, rev=0, kind='profile', enabled=True,
                                     title='阅读规则', body='合成阅读内容', triggers=['共读'], turns=3))
+        core.change(app.DB_PATH, dict(op='save', id='b'*32, rev=0, kind='skill', enabled=True,
+                                    title='写作', body='合成写作指引', skill_mode='resident'))
+        core.change(app.DB_PATH, dict(op='save', id='c'*32, rev=0, kind='skill', enabled=True,
+                                    title='书摘', body='合成摘录指引', skill_mode='on_demand', triggers=['共读'], turns=3))
         for sid in ('api','codex'):
             for i, text in enumerate(['早上好', '共读', '嗯', '好', '晚安']):
                 r = await request(app,'POST','/app/send',headers=headers,json={'text':text,'session_id':sid})
@@ -456,12 +549,15 @@ class DurationAdmission(NoNetworkMixin, unittest.IsolatedAsyncioTestCase):
                 with app.db() as db:
                     row = db.execute('SELECT meta FROM messages WHERE id=?',(r.json()['id'],)).fetchone()
                     self.assertNotIn('core_pending',row[0])
-                    self.assertEqual('合成阅读内容' in context.prompt(json.loads(row[0]),db), i in (1,2,3))
+                    prompt = context.prompt(json.loads(row[0]),db)
+                    self.assertEqual('合成阅读内容' in prompt, i in (1,2,3))
+                    self.assertEqual('合成摘录指引' in prompt, i in (1,2,3))
+                    self.assertEqual(prompt.count('合成写作指引'),1)
                     if sid == 'api':
                         db.execute("UPDATE api_web_generations SET status='completed'")
                         db.commit()
             history = await request(app,'GET','/app/history?session_id='+sid,headers=headers)
             self.assertEqual(history.status_code,200)
             self.assertEqual(len(history.json()['messages']),5)
-            for hidden in ('core_pending','core_refs','合成阅读内容','阅读规则'):
+            for hidden in ('core_pending','core_refs','合成阅读内容','阅读规则','合成写作指引','合成摘录指引','书摘'):
                 self.assertNotIn(hidden,history.text)
