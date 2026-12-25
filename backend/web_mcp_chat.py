@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from jsonschema import Draft202012Validator
 from referencing import Registry
 from . import engawa, web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
-from . import web_mcp_credentials as credentials
+from . import web_circle, web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
 from . import web_mcp_permissions as permissions
 from .web_mcp_transports import registered
@@ -262,6 +262,7 @@ def prepare(path, sid, mid, *, store=None):
         return plugins
     result = plugins or Context(store, sid, mid, {})
     result.remarks = internal
+    result.circle = web_circle.bind(internal)
     result.moment = moment.Tool(internal) if internal else None
     result.skills = reader
     result.porch = porch
@@ -312,7 +313,7 @@ def _plugins(path, sid, mid, store):
 
 class Context:
     def __init__(self, store, sid, mid, catalog):
-        self.remarks = self.moment = self.skills = self.porch = None
+        self.remarks = self.moment = self.skills = self.porch = self.circle = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
 
     def definitions(self):
@@ -320,11 +321,16 @@ class Context:
                  'parameters': value['tool']['inputSchema'], 'strict': False} for name, value in self.catalog.items()] + (
                      [self.remarks.definition()] if self.remarks else []) + (
                      moment.definitions(self.remarks.frozen["relationship_id"]) if self.moment else []) + (
+                     [web_circle.definition()] if self.circle else []) + (
                      [self.skills.definition()] if self.skills else []) + (
                      [engawa.definition()] if self.porch else [])
 
     async def invoke(self, name, arguments, *, native_job=None):
         from .web_remark_tool import NAME
+        if name == web_circle.NAME:
+            if not self.circle:
+                raise McpError('tool_not_selected')
+            return packed(await asyncio.to_thread(self.circle.invoke, arguments, native_job))
         if self.porch and name == engawa.NAME:
             return packed(await self.porch.invoke(arguments, native_job=native_job))
         if self.skills and name == skills.NAME:

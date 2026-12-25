@@ -9,7 +9,7 @@ import json
 import time
 
 from . import codex_generation_store as jobs
-from . import engawa, web_mcp_chat as mcp
+from . import engawa, web_circle, web_mcp_chat as mcp
 from . import web_voice_reply as voice
 from .listening import codex as listening
 from . import web_remark_tool as remarks, web_moment_tool as moment, web_skill_tool as skills
@@ -122,6 +122,9 @@ class Manager:
             return ('本窗尚未注册工具，不能自动读取技能、改备注或点歌。用户询问时可提示在聊天工具的「插件」中选择'
                     '「启用本窗工具」。不得声称已修改或已发起申请。')
         guide = listening.GUIDE if self.music else ''
+        if self.context and getattr(self.context, 'circle', None):
+            guide += ('【双人朋友圈】提到朋友圈或想写动态时用 guiting_plugin_list 查看 guiting_circle，'
+                      '通过 guiting_plugin_call 使用。只有你们两人可见，先看再互动，不外传，不必每轮看。')
         if self.context and self.context.porch:
             guide += ('【檐廊】可以随语境自主阅读，增删自己的订阅和爱好。确实想看时先用 guiting_plugin_list，'
                       '再用 guiting_plugin_call 调 guiting_engawa，arguments 传 action 和 choice。'
@@ -264,6 +267,14 @@ class Manager:
                     return output(value, value.get('status')=='success')
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
+                if name == web_circle.NAME:
+                    result = json.loads(await self.context.invoke(name, arguments, native_job=job))
+                    preview = result.pop('preview', None)
+                    response = output(result, result.get('status') == 'success')
+                    if preview:
+                        response['contentItems'].append({'type': 'inputImage',
+                            'imageUrl': 'data:image/jpeg;base64,' + preview})
+                    return response
                 if (((name == remarks.NAME or name in moment.NAMES) and self.context.remarks)
                         or (name == skills.NAME and self.context.skills)
                         or (name == engawa.NAME and self.context.porch)):
