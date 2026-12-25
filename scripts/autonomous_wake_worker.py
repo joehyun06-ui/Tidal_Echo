@@ -7,7 +7,7 @@ next wake. The scheduling contract follows sinus-rhythm semantics: every
 successful agent round selects ``next_wakeup_minutes`` plus a short neutral
 ``did`` baton; failures use a bounded fallback.
 
-Only canonical local wake grants can read Engawa. Scheduling and delivery
+Only canonical local wake grants can use Engawa. Scheduling and delivery
 remain application-owned and use the final structured decision exclusively.
 
 Contact policy is deliberately separate from wake scheduling. The agent may

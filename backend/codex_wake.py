@@ -368,7 +368,7 @@ async def while_idle(runtime, t, instruction, prompt, selected):
 
 
 async def decide(runtime, authority, body):
-    """Run a single isolated decision with optional local Engawa reads."""
+    """Run a single isolated decision with optional scoped Engawa calls."""
     from scripts import autonomous_wake_worker as worker
 
     from . import sinus_wake

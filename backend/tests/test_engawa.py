@@ -1,4 +1,4 @@
-"""Synthetic conversations. The only real MCP requests here are offline sky/shelf reads."""
+"""Synthetic conversations and local MCP tools with a fixture for public feeds."""
 
 import asyncio
 import json
@@ -18,6 +18,7 @@ from backend import web_mcp_chat as mcp
 from backend.tests import test_codex_wake as native
 from backend.tests import test_web_relationship as base
 from backend.tests import test_web_skill_tool as skill
+from backend.tests.test_engawa_collection import OFFLINE
 
 ARGS = {"action": "sky_tonight", "choice": ""}
 SKY = {"ok": True, "moon_phase": "synthetic test moon"}
@@ -43,7 +44,7 @@ class Porch(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dezeen", [x["name"] for x in value["entries"]])
         self.assertNotIn("https:", str(value))
 
-    async def test_no_unbounded_destinations_or_mutation(self):
+    async def test_no_unbounded_destinations_or_unnamed_edits(self):
         reader = e.Reader(lambda: True)
         with patch.object(e, "_call", AsyncMock()) as server:
             for name in ("shelf_add", "hobby_add", "shelf_remove", "hobby_remove", "send", "run"):
@@ -271,7 +272,19 @@ class Api(base.Fixture, unittest.IsolatedAsyncioTestCase):
         for background in (True, False):
             await self.flow(background, True, unavailable=True)
 
-    async def flow(self, background, responses, unavailable=False):
+    async def test_chat_and_wake_can_persist_choices_through_both_api_formats(self):
+        with patch.object(e, "_RUN", OFFLINE):
+            for bg, responses, topic in (
+                (False, False, "建筑"),
+                (False, True, "陶艺"),
+                (True, False, "海洋"),
+                (True, True, "摄影"),
+            ):
+                await self.flow(bg, responses, topic=topic)
+        stored = json.loads((e.cache_path() / "hobbies.json").read_text())
+        self.assertEqual([t["topic"] for t in stored["topics"]], ["建筑", "陶艺", "海洋", "摄影"])
+
+    async def flow(self, background, responses, unavailable=False, topic=None):
         calls = []
         sid = "synthetic" + str(background) + str(responses)
         decision = "请看月亮"
@@ -281,7 +294,7 @@ class Api(base.Fixture, unittest.IsolatedAsyncioTestCase):
         async def provider(req):
             data = json.loads(req.content)
             calls.append(data)
-            args = json.dumps(ARGS)
+            args = json.dumps({"action": "hobby_add", "choice": topic} if topic else ARGS)
             want = len(calls) == 1
             if responses:
                 output = (
@@ -344,6 +357,13 @@ class Api(base.Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((out["outcome"], out["text"]), ("success", decision))
             self.assertEqual(len(calls), 2)
             self.assertIn(e.NAME, str(calls[0]["tools"]))
+            if topic:
+                reply = calls[1]["input" if responses else "messages"][-1]
+                result = json.loads(reply["output" if responses else "content"])
+                self.assertTrue(result["saved"])
+                self.assertEqual(result["topic"], topic)
+                server.assert_not_called()
+                return
             if unavailable:
                 self.assertIn("unavailable", str(calls[1]))
                 self.assertNotIn("private diagnostics", str(calls[1]))
@@ -385,6 +405,36 @@ class Codex(unittest.IsolatedAsyncioTestCase):
         self.commands = []
         self.enterContext(patch.dict(os.environ, **ON))
         await native.TestWake.asyncSetUp(self)
+
+    async def test_wake_adds_subscription_silently_and_foreground_can_remove_it(self):
+        self.output = {"action": "silent", "did": "保持安静", "next_wakeup_minutes": 27}
+        self.commands.extend(
+            [
+                (e.NAME, {"action": "shelf_suggest", "choice": "architecture"}),
+                (e.NAME, {"action": "shelf_add", "choice": "architizer"}),
+            ]
+        )
+        with patch.object(e, "_RUN", OFFLINE):
+            await self.run_wake()
+            self.assertEqual(self.outgoing(), [])
+            self.assertIsNone(self.runtime.chat_mcp.wake_reader)
+            shelf = e.cache_path() / "shelf.json"
+            self.assertIn("architizer", json.loads(shelf.read_text()))
+            self.assertIn("saved", str(self.requests[-1]["input"][-1]))
+            self.commands.extend(
+                [
+                    ("guiting_plugin_list", {}),
+                    ("guiting_plugin_call", {"name": e.NAME, "arguments": {"action": "shelf", "choice": ""}}),
+                    (
+                        "guiting_plugin_call",
+                        {"name": e.NAME, "arguments": {"action": "shelf_remove", "choice": "architizer"}},
+                    ),
+                ]
+            )
+            await self.send("整理一下你的书架")
+            self.assertIn("saved", self.requests[-1]["input"][-1]["output"])
+            self.assertEqual(json.loads(shelf.read_text()), {})
+            self.assertEqual(self.runtime.chat_mcp.store.actions(native.SID)["actions"], [])
 
     async def test_real_app_server_wake_is_ephemeral_and_chat_still_works(self):
         self.output = {"action": "silent", "did": "保持安静", "next_wakeup_minutes": 27}
