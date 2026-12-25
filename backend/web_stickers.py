@@ -1,8 +1,8 @@
 """Private sticker shelf for the single-owner P3 web relay.
 
-Images live beside the persistent relay DB, never in the public web root, the
-ordinary upload directory or a model request. Only explicit shelf writes create
-the sidecar. No shelf, lock contention or an unreadable shelf must not stop chat.
+Originals live beside the persistent relay DB, never in the public web root or
+the ordinary upload directory. Only an explicit recognition request can send
+a reduced preview to a model. Ordinary chat uses names and opaque IDs.
 """
 import asyncio
 import hashlib
@@ -59,9 +59,9 @@ def label(value):
     return value
 
 
-def decode(raw):
-    """Bound still and animation decoding. Preserve original bytes including GIF frames."""
-    from PIL import Image, ImageOps
+def validated(raw, render):
+    """Apply identical decoder limits to thumbnails and one-off vision previews."""
+    from PIL import Image
     need(0 < len(raw) <= MAX_FILE, "too_large", 413)
     need(DECODE.acquire(timeout=2), "busy", 503)
     try:
@@ -71,12 +71,6 @@ def decode(raw):
             im.verify()
         with Image.open(io.BytesIO(raw), formats=list(TYPES)) as im:
             im.load()
-            thumb = ImageOps.exif_transpose(im)
-            thumb.thumbnail((168, 168))
-            buf = io.BytesIO()
-            thumb = thumb.convert("RGBA")
-            thumb.info.clear()
-            thumb.save(buf, format="PNG")
             # Bound total work even for a small, highly compressed animation.
             count = 1
             while getattr(im, "is_animated", False):
@@ -88,13 +82,29 @@ def decode(raw):
                 need(max(im.size) <= 4096 and im.width * im.height <= 4_194_304
                      and count <= 300 and count * im.width * im.height <= 64_000_000, "dimensions", 413)
                 im.load()
-            return mime, buf.getvalue(), count > 1
+            im.seek(0)
+            return render(im, count, mime)
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(415, "format") from None
     finally:
         DECODE.release()
+
+
+def thumbnail(im, count, mime):
+    from PIL import ImageOps
+    thumb = ImageOps.exif_transpose(im)
+    thumb.thumbnail((168, 168))
+    buf = io.BytesIO()
+    thumb = thumb.convert("RGBA")
+    thumb.info.clear()
+    thumb.save(buf, format="PNG")
+    return mime, buf.getvalue(), count > 1
+
+
+def decode(raw):
+    return validated(raw, thumbnail)
 
 
 def snapshot(db=None):
@@ -295,6 +305,8 @@ def matches_reply(existing, incoming):
 
 def install(relay):
     app = relay.app
+    from . import web_sticker_vision
+    web_sticker_vision.install_relay(relay)
 
     async def serve(request, key=None, image=False, thumb=False):
         try:

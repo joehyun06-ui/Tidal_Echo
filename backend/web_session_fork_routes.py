@@ -74,6 +74,8 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
 
     if rewrite_runtime is not None:
         from . import web_message_rewrite as rewrite
+        from . import web_sticker_vision
+        web_sticker_vision.install_loop(app, legacy, authority, lock, runtime, rewrite_runtime)
 
         @app.post("/loop/sessions/{session_id}/rewrite/preview")
         async def preview_rewrite(session_id: str, request: Request):
