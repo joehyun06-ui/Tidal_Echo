@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from . import engawa_visits
 from .engawa_collection import EDITS, Catalog
 
 NAME = "guiting_engawa"
@@ -448,7 +449,15 @@ class Reader:
                 result = await _call(action, payload)
             if not await authorized():
                 return _failure("expired")
-            return self._project(action, result)
+            projected = self._project(action, result)
+            if action in engawa_visits.BROWSE and projected.get("ok") is True:
+                # Only actual, authorized tool calls reach here. Installation checks
+                # and the read-only desktop never pass through Reader.invoke.
+                with suppress(Exception):
+                    await asyncio.to_thread(engawa_visits.record, cache_path(), action, payload, projected)
+                if not await authorized():
+                    return _failure("expired")
+            return projected
         except Exception:  # noqa: BLE001 - isolate MCP and grant-check failures at the tool boundary
             # Never pass addresses, internal paths, stack traces or provider diagnostics on.
             return _failure()

@@ -110,6 +110,8 @@ def install_relay(relay):
         web_handoff.install(relay)
         from . import web_blackbox
         web_blackbox.install(relay)
+        from . import web_engawa
+        web_engawa.install(relay)
     # Read-only projections can expose session routes without a local store.
     listening = web_listening.install_relay(relay) if getattr(relay, 'DB_PATH', None) else None
 
