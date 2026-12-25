@@ -32,7 +32,7 @@ CUES = {
 }
 KEY = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 ACTIONS = {
-    "info": (), "incoming": ("enabled",), "decline": ("mid",),
+    "info": (), "incoming": ("enabled",), "decline": ("mid",), "release": ("ticket",),
     "start": ("key", "invite", "scribe"), "ping": ("key",), "end": ("key",),
     "speak": ("key", "mid", "part"), "voicemail": ("mid",),
 }
@@ -54,6 +54,8 @@ def validate(sid, data):
     check(isinstance(op, str) and op in ACTIONS and data.keys() == {"session_id", "action", *ACTIONS[op]})
     if "key" in data:
         digest(data["key"])
+    if "ticket" in data:
+        check(isinstance(data["ticket"], str) and re.fullmatch(r"[a-f0-9]{64}", data["ticket"]))
     for name in ("mid", "invite", "part"):
         if name in data:
             check(type(data[name]) is int and (1 if name == "mid" else 0) <= data[name] < 2**53)
@@ -187,11 +189,17 @@ def inbox(db, sid, now):
     return dict(incoming=enabled, entries=entries)
 
 
+def recovery_ticket(row, sid):
+    # A reference to this observation only, never the key needed to use a call.
+    # A new call or a more recent heartbeat requires another explicit decision.
+    return hashlib.sha256(f"release:{row['k']}:{row['seen']}:{sid}".encode()).hexdigest()
+
+
 def manage(path, data):
     sid = data["session_id"]
     action = validate(sid, data)
-    now = int(time.time())
     with write(path) as db:
+        now = int(time.time())
         db.execute("""UPDATE web_calls SET ended=seen WHERE ended IS NULL AND
                     (seen<=? OR started<=?)""", (now-LEASE_SECONDS, now-MAX_SECONDS))
         db.execute("DELETE FROM web_calls WHERE ended<?", (now-7*86400,))
@@ -201,13 +209,23 @@ def manage(path, data):
             after = db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
             db.execute("INSERT OR REPLACE INTO web_call_incoming VALUES(?,?,?)", (sid, after, data["enabled"]))
             db.execute("UPDATE web_call_invites SET state='declined' WHERE sid=? AND state='ringing'", (sid,))
-        if action in ("info", "incoming", "decline"):
+        if action in ("info", "incoming", "decline", "release"):
             if action == "decline":
                 db.execute("UPDATE web_call_invites SET state='declined' WHERE mid=? AND sid=? AND state='ringing'",
                            (data["mid"], sid))
+            row = db.execute("SELECT k,sid,started,seen FROM web_calls WHERE ended IS NULL LIMIT 1").fetchone()
+            if action == "release" and row:
+                check(data["ticket"] == recovery_ticket(row, sid), "call_changed", 409)
+                db.execute("UPDATE web_calls SET ended=seen WHERE k=? AND ended IS NULL", (row["k"],))
+                row = None
+            ongoing = None
+            if row:
+                remaining = min(row["seen"]+LEASE_SECONDS, row["started"]+MAX_SECONDS) - now
+                ongoing = dict(ticket=recovery_ticket(row, sid), remaining=max(1, remaining),
+                               same_session=row["sid"] == sid)
             last = db.execute("""SELECT started,ended FROM web_calls WHERE sid=? AND ended IS NOT NULL
                 ORDER BY started DESC LIMIT 1""", (sid,)).fetchone()
-            return dict(result, **inbox(db, sid, now), last=dict(last) if last else None)
+            return dict(result, **inbox(db, sid, now), last=dict(last) if last else None, ongoing=ongoing)
         if action == "start":
             check(not db.execute("SELECT 1 FROM web_calls WHERE ended IS NULL").fetchone(), "busy", 409)
             check(rev or not data["scribe"], "off", 409)
@@ -389,7 +407,7 @@ def install(relay):
             check(isinstance(data, dict))
             sid = data.get("session_id")
             action = validate(sid, data)
-            if action in ("start", "info", "incoming", "voicemail"):
+            if action in ("start", "info", "incoming", "voicemail", "release"):
                 sessions = await asyncio.to_thread(relay.loop_json, "/loop/sessions")
                 check(any(s.get("id") == sid and s.get("provider") in ("api", "codex")
                           for s in sessions.get("sessions", [])), "lost", 404)

@@ -170,6 +170,58 @@ class Calls(IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.do("info")["last"])
         self.tts.assert_not_called()
 
+    async def test_lost_hangup_can_be_released_without_replaying_or_revealing_the_call(self):
+        self.start()
+        prior = self.do("info")["ongoing"]
+        self.assertEqual(set(prior), {"ticket", "remaining", "same_session"})
+        self.assertTrue(prior["same_session"])
+        self.assertTrue(0 < prior["remaining"] <= wc.LEASE_SECONDS)
+        self.assertNotIn(self.key, json.dumps(prior))
+        self.assertNotEqual(prior["ticket"], wc.digest(self.key))
+        req = dict(action="release", session_id="s", ticket=prior["ticket"])
+        for body, headers, status in [
+            (req, {"Authorization": "Bearer wrong"}, 401),
+            ({**req, "ticket": "x"}, {}, 400),
+            ({**req, "session_id": "missing"}, {}, 404),
+            ({**req, "ticket": "a"*64}, {}, 409),
+        ]:
+            self.assertEqual((await self.client.post("/app/calls", json=body, headers=headers)).status_code, status)
+        self.assertEqual(self.do("info")["ongoing"]["ticket"], prior["ticket"])
+        response = await self.client.post("/app/calls", json=req)
+        self.assertIsNone(response.json()["ongoing"])
+        self.assertIsNotNone(response.json()["last"])
+        self.assertIn("no-store", response.headers["cache-control"])
+        new = uid()
+        self.do("start", key=new, scribe=False, invite=0)
+        self.assertEqual((await self.client.post("/app/calls", json=req)).status_code, 409)
+        for op in ("end", "ping"):
+            with self.assertRaises(el.VoiceError):
+                self.do(op, key=self.key)
+        self.assertTrue(self.do("ping", key=new)["ok"])
+        with closing(el.database(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
+        self.tts.assert_not_called()
+
+    async def test_release_cannot_follow_a_new_heartbeat_or_move_between_dialogs(self):
+        self.start()
+        with closing(el.database(self.path)) as db,db:
+            db.execute("UPDATE web_calls SET started=started-40,seen=seen-35")
+        older = self.do("info")["ongoing"]
+        self.assertLessEqual(older["remaining"], wc.LEASE_SECONDS-35)
+        self.do("ping", key=self.key)
+        with self.assertRaises(el.VoiceError) as changed:
+            self.do("release", ticket=older["ticket"])
+        self.assertEqual(changed.exception.code, "call_changed")
+        other = wc.manage(self.path, dict(action="info", session_id="other"))["ongoing"]
+        self.assertFalse(other["same_session"])
+        with self.assertRaises(el.VoiceError):
+            self.do("release", ticket=other["ticket"])
+        self.assertTrue(self.do("ping", key=self.key)["ok"])
+        with closing(el.database(self.path)) as db,db:
+            db.execute("UPDATE web_calls SET started=started-120,seen=seen-100")
+        self.assertIsNone(self.do("info")["ongoing"])
+        self.assertIsNone(self.do("release", ticket=older["ticket"])["ongoing"])
+
     async def test_no_speech_for_interrupted_text_or_failed_retries(self):
         self.start()
         for mid in (self.ask("内容","interrupted"),self.ask("https://example.org")):
