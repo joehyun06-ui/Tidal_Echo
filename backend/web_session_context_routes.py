@@ -108,6 +108,8 @@ def install_relay(relay):
         web_album.install_relay(relay)
         from . import web_circle
         web_circle.install(relay)
+        from . import web_watch
+        web_watch.install(relay)
         from . import web_handoff
         web_handoff.install(relay)
         from . import web_blackbox

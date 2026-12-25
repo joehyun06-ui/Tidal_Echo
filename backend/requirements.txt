@@ -22,3 +22,6 @@ readability-lxml==0.9
 
 # Private sticker validation and thumbnails
 Pillow==12.3.0
+
+# Local generation of Bilibili sign-in QR images.
+segno==1.6.6
