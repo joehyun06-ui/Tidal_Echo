@@ -332,6 +332,8 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
 
         job = self.chat_mcp.active
         sid, mid = job["api_session"], job["canonical_message_id"]
+        from .web_stickers import codex_text
+        text = await asyncio.to_thread(codex_text, self.runtime.relay_db, text)
         from .codex_wake import preceding
         lead = await asyncio.to_thread(preceding, self.runtime.relay_db, sid, mid)
         if lead:

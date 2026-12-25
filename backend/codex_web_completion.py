@@ -155,6 +155,7 @@ def complete_codex_web_generation(
                 conn.execute("ROLLBACK")
                 raise CodexWebCompletionError("codex_web_completion_corrupt")
             from .web_public_process import snapshot, trace_outcomes
+            from . import web_stickers
             if rows:
                 existing = _message_dict(rows[0])
                 existing_meta = existing["meta"]
@@ -169,7 +170,7 @@ def complete_codex_web_generation(
                     "codex_callback_identity": callback_identity,
                 }
                 if (
-                    existing["text"] != text
+                    not web_stickers.matches_reply(existing, text)
                     or existing_meta.get("finish_reason", "completed") != finish_reason
                     or any(existing_meta.get(key) != value for key, value in expected.items())
                 ):
@@ -180,6 +181,7 @@ def complete_codex_web_generation(
                 return {"message": existing, "duplicate": True}
             from .web_model_routing import receipt
             from .web_voice_reply import mark
+            text = web_stickers.finalize(path, text, source_meta, meta)
             mark(conn, source_meta, meta, text)
             route_receipt = receipt(source_meta)
             if route_receipt:

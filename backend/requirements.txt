@@ -19,3 +19,6 @@ feedparser==6.0.14
 ephem==4.2.1
 beautifulsoup4==4.15.0
 readability-lxml==0.9
+
+# Private sticker validation and thumbnails
+Pillow==12.3.0

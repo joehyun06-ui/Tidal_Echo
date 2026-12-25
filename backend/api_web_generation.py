@@ -124,7 +124,8 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
             tail = fixed + "\n" + tail
     if tail:
         messages.insert(len(messages) - 1, {"role": "user", "content": tail})
-    return messages
+    from . import web_stickers
+    return web_stickers.api_messages(legacy.RELAY_DB, messages, voice=voice.HINT in tail)
 
 
 class Store:
@@ -287,6 +288,8 @@ class Store:
                 from .web_public_process import snapshot
                 from .web_model_routing import receipt
                 source_meta = json.loads(source["meta"])
+                from . import web_stickers
+                text = web_stickers.finalize(self.path, text, source_meta, meta)
                 from .web_voice_reply import mark
                 mark(conn, source_meta, meta, text)
                 route_receipt = receipt(source_meta)
