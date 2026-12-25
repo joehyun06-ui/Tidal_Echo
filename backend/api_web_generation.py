@@ -125,7 +125,8 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
     if tail:
         messages.insert(len(messages) - 1, {"role": "user", "content": tail})
     from . import web_stickers
-    return web_stickers.api_messages(legacy.RELAY_DB, messages, voice=voice.HINT in tail)
+    call = bool((meta.get("web_context_v1") or {}).get("web_call"))
+    return web_stickers.api_messages(legacy.RELAY_DB, messages, voice=call or voice.HINT in tail)
 
 
 class Store:

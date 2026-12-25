@@ -2724,6 +2724,13 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "call" in body:
+        if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
+                or not isinstance(body["call"], dict) or "handoff" in body or not receipt_meta
+                or not api_session or attachments or not text or len(text)>1200 or brain_target() != "loop"
+                or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+            raise HTTPException(409, detail="call_unavailable")
+        receipt_meta["_call"] = body["call"]
     if "handoff" in body:
         if (not isinstance(body["handoff"], dict) or not text or attachments or not api_session
                 or not receipt_meta or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):

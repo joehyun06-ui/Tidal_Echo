@@ -24,6 +24,8 @@ from backend import codex_wake
 codex_wake.install_relay(bridge.relay_app)
 api_web_generation_relay.install(bridge.relay_app)
 web_elevenlabs.install(bridge.relay_app)
+from backend import web_calls
+web_calls.install(bridge.relay_app)
 from backend.web_session_context_routes import install_relay as install_context
 install_context(bridge.relay_app)
 from backend.web_context_budget_routes import install_relay as install_budget

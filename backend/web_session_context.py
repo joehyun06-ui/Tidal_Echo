@@ -247,6 +247,9 @@ def finalize_documents(conn, sid, text, meta):
     Two devices can otherwise prepare snapshots concurrently against the same
     last message. Nothing is consumed by an uncommitted input or a replay.
     """
+    if "_call" in meta:
+        from .web_calls import admit
+        meta = admit(conn, sid, meta, text)
     value = meta.get(META_KEY)
     if not isinstance(value, dict) or value.get("core_pending") is not True:
         return meta
@@ -359,6 +362,14 @@ def prompt_parts(meta, core_db=None):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and "web_call" in value:
+        from .web_calls import guide
+        if value.get("version") != CURRENT_VERSION or "voice_request" in value:
+            raise ContextError("context_snapshot_invalid", 409)
+        original = dict(value)
+        hint = guide(original.pop("web_call"))
+        fixed, tail = prompt_parts({META_KEY: original}, core_db)
+        return fixed, tail + "\n" + hint
     if isinstance(value, dict) and "listening" in value:
         from .listening.playback import guidance
         from .listening.sdk import ListenError

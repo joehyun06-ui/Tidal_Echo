@@ -106,6 +106,8 @@ def save(path, row, **changes):
         if "token" in changes:
             changes["chat_enabled"] = 0
             replies.clear(db)
+            from .web_calls import disconnect
+            disconnect(db)
         db.execute(
             """INSERT OR REPLACE INTO web_elevenlabs (id, revision, enabled, token, verified, config, chat_enabled)
             VALUES(1, :revision, :enabled, :token, :verified, :config, :chat_enabled)""",

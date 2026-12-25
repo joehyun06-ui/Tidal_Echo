@@ -164,6 +164,8 @@ def delivery_mode(path, sid, mid):
                 or not isinstance(meta.get("web_context_v1"), dict)
             ):
                 return None
+            if "web_call" in meta["web_context_v1"]:
+                return None  # The Web call has its own delivery contract.
             active = revision(db)
             frozen = meta["web_context_v1"].get("voice_request")
             if not active:

@@ -254,7 +254,8 @@ def codex_text(path, text):
     if not items and "[sticker:" not in body:
         return text
     from .web_voice_reply import HINT
-    hint = "" if HINT in body else guide(items)
+    from .web_calls import HINT as CALL_HINT
+    hint = "" if HINT in body or CALL_HINT in body else guide(items)
     expanded = expand(body, items)
     combined = hint + "\n\n【当前用户消息】\n" + expanded if hint else expanded
     if len(combined) > 1_048_576:
@@ -268,7 +269,7 @@ def finalize(path, text, source, meta):
         return text
     context = source.get("web_context_v1") or {}
     allowed = {}
-    if meta.get("finish_reason") == "completed" and not (isinstance(context, dict) and context.get("voice_request")):
+    if meta.get("finish_reason") == "completed" and not (isinstance(context, dict) and (context.get("voice_request") or context.get("web_call"))):
         allowed = {k:v for k,(v,enabled) in catalog(path).items() if enabled}
 
     def choose(m):
