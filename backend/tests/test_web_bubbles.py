@@ -14,7 +14,7 @@ from backend import private_inline, web_bubbles as b, web_private_room as room
 from backend.tests import test_web_blackbox as base
 
 BID = "a" * 32
-AUTO = dict(action="珍藏", title="折纸的下午", text="第一次把纸折得这么齐", include_reply=True, before=0)
+AUTO = dict(action="珍藏", title="折纸的下午", category="纪念", text="第一次把纸折得这么齐", include_reply=True, before=0)
 
 
 def frame(prompt, **cmd):
@@ -46,6 +46,62 @@ class API(unittest.IsolatedAsyncioTestCase):
 
     def choose(self):
         return self.q("choose", sid="s", anchor=0)["lines"]
+
+    async def test_drawer_private_fields_and_older_clients(self):
+        self.reply = lambda _: "明天再来"
+        await self.say("山边的小房子")
+        data = create([pick(self.choose()[0])], category="旧时光", my_reason="沿路的丁香", ask=True)
+        for extra in ({"ai_reason":"不能代写"}, {"category":"x"*21}, {"category":"无\n效"}, {"my_reason":"x"*601}):
+            with self.assertRaises(b.Error):
+                b.owner(self.path, data | extra)
+        item = b.owner(self.path, data)["item"]
+        edited = self.q("edit", id=BID, title="新题", mine="我的经过", rev=item["rev"])["item"]
+        self.assertEqual((edited["category"], edited["my_reason"]), ("旧时光", "沿路的丁香"))
+        row, = self.q("list", cursor="")["items"]
+        self.assertEqual(row["category"], "旧时光")
+        self.assertNotIn("沿路的丁香", str(row))
+        self.assertNotIn("旧时光".encode(), self.path.read_bytes())
+        self.reply = lambda p: frame(p, action="前情", text="当时正在等车")
+        await self.say("风停了")
+        for private in ("旧时光", "沿路的丁香", "我的经过"):
+            self.assertNotIn(private, str(self.calls))
+        saved = self.q("open", id=BID)["item"]
+        self.assertEqual((saved["ai_preface"], saved["my_reason"]), ("当时正在等车", "沿路的丁香"))
+        with self.assertRaises(b.Error):
+            self.q("edit", id=BID, rev=1, title="覆盖", mine="", category="", my_reason="")
+        updated = self.q("edit", id=BID, rev=saved["rev"], title="新题", mine="", category="", my_reason="")["item"]
+        self.assertEqual((updated["category"], updated["my_reason"], updated["ai_preface"]), ("", "", "当时正在等车"))
+
+    async def test_old_automatic_reason_survives_reclassification_and_preface(self):
+        self.reply = lambda _: "留下来"
+        await self.say("老照片")
+        lines = self.choose()
+        with room.transaction(self.path) as db:
+            key = b.secret(self.path, db)
+            old = b.make("s", b.rel.freeze(db)["relationship_id"], BID, "ai", "原题", lines)
+            for name in ("category", "my_reason", "ai_reason"):
+                del old[name]
+            old["theirs"] = "院子的第一场雪"
+            b.save(db, key, old)
+        before = self.q("open", id=BID)["item"]
+        self.assertEqual((before["category"], before["ai_preface"], before["ai_reason"]), ("", "", "院子的第一场雪"))
+        self.q("edit", id=BID, rev=1, title="原题", mine="", category="冬日", my_reason="窗外")
+        self.q("ask", id=BID, rev=2, value=True)
+        self.reply = lambda p: frame(p, action="前情", text="那次我们在花园")
+        await self.say("早晨好")
+        result = self.q("open", id=BID)["item"]
+        self.assertEqual([result[k] for k in ("category","my_reason","ai_reason","ai_preface")],
+                         ["冬日","窗外","院子的第一场雪","那次我们在花园"])
+        self.assertNotIn("院子的第一场雪", str(self.calls))
+
+    async def test_automatic_category_only_accepts_the_fixed_choices(self):
+        enabled(self.path)
+        self.reply = lambda p: frame(p, **(AUTO | {"category":"不应写入的模型文本"}))
+        await self.say("第一句")
+        self.assertFalse(self.q("list", cursor="")["items"])
+        self.reply = lambda p: frame(p, **{k:v for k,v in AUTO.items() if k!="category"})
+        await self.say("第二句")
+        self.assertEqual(self.q("list", cursor="")["items"][0]["category"], "")
 
     async def test_oldest_across_pages_and_only_opening_clears_fog(self):
         self.reply = lambda p: "第二句"
@@ -226,6 +282,7 @@ class API(unittest.IsolatedAsyncioTestCase):
         item = self.q("open", id=one["id"])["item"]
         self.assertEqual([x["text"] for x in item["lines"]], ["折纸", "正文。"])
         self.assertEqual(item["theirs"], AUTO["text"])
+        self.assertEqual((item["category"], item["ai_reason"], item["ai_preface"]), ("纪念", AUTO["text"], ""))
         self.assertEqual(item["author"], "ai")
         self.assertNotIn(AUTO["text"], str(self.events))
         def revoke(p):
@@ -255,5 +312,8 @@ class Codex(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("gt_bubble", str(self.runtime.progress.turns))
             row, = b.owner(self.relay, dict(op="list", cursor=""))["items"]
             self.assertEqual((row["title"], row["lines"]), (AUTO["title"], 2))
+            self.assertEqual(row["category"], "纪念")
+            item = b.owner(self.relay, dict(op="open", id=row["id"]))["item"]
+            self.assertEqual(item["ai_reason"], AUTO["text"])
         finally:
             await foundation.close()

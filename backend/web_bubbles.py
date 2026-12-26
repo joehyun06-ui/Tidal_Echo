@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import time
+import unicodedata
 from pathlib import Path
 
 from fastapi import Request
@@ -25,6 +26,7 @@ from .web_worlds import Error, SID, check, ident, keys, number
 MAX_LINES = 32
 MAX_TEXT = 64000
 MAX_PHOTOS = 6
+CATEGORIES = ("日常", "心动", "想念", "约定", "玩笑", "纪念")
 MARK = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]|[\"']gt_(?:box|tone|private|bubble|note|later)[\"']\s*:", re.I)
 
 
@@ -57,6 +59,22 @@ def clean(value, limit, blank=True):
     text = media.clean(value, limit, blank)
     check(not MARK.search(text))
     return text
+
+
+def drawer_fields(data, q):
+    # Missing fields on an older client must not erase newer annotations.
+    if "category" in q:
+        name = unicodedata.normalize("NFC", clean(q["category"], 20))
+        check(not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") or
+                      unicodedata.bidirectional(c) in ("RLO", "LRO", "RLE", "LRE", "PDF", "RLI", "LRI", "FSI", "PDI")
+                      for c in name))
+        data["category"] = "" if name == "未分类" else name
+    if "my_reason" in q:
+        data["my_reason"] = clean(q["my_reason"], 600)
+
+
+def annotated_keys(q, *required):
+    keys(q, *required, *(k for k in ("category", "my_reason") if k in q))
 
 
 def scope_id(sid):
@@ -164,6 +182,14 @@ def decode(key, row):
     check([data[k] for k in ("id", "scope", "sid", "rev")] ==
           [row[k] for k in ("id", "scope", "sid", "rev")], "storage", 503)
     data["touched"] = row["touched"]
+    # In v1 an automatic save used the second preface for its reason.
+    # Interpret it in memory. Reading never rewrites the encrypted snapshot.
+    if "ai_reason" not in data:
+        data["ai_reason"] = data["theirs"] if data["author"] == "ai" else ""
+        if data["author"] == "ai":
+            data["theirs"] = ""
+    data.setdefault("my_reason", "")
+    data.setdefault("category", "")
     return data
 
 
@@ -193,7 +219,8 @@ def save(db, key, b):
 def make(sid, scope, bid, author, title, lines):
     stamp = now()
     return dict(id=bid, scope=scope, sid=sid, author=author, title=clean(title, 80, False), lines=lines,
-                rev=0, created=stamp, touched=stamp, mine="", theirs="", ask=False, photos=[], comments=[])
+                rev=0, created=stamp, touched=stamp, mine="", theirs="", ask=False, photos=[], comments=[],
+                my_reason="", ai_reason="", category="")
 
 
 def comment(b, author, text, parent="", share=False):
@@ -206,12 +233,16 @@ def comment(b, author, text, parent="", share=False):
 
 
 def public(b):
-    return {k: v for k, v in b.items() if k != "scope"}
+    # Preserve the original display field for devices still on the v1 shell.
+    item = {k: v for k, v in b.items() if k != "scope"}
+    item.update(ai_preface=b["theirs"], theirs=b["theirs"] or b["ai_reason"])
+    return item
 
 
 def summary(key, row):
     b = decode(key, row)
     return dict(id=b["id"], sid=b["sid"], title=b["title"], author=b["author"],
+                category=b["category"], has_reason=bool(b["my_reason"] or b["ai_reason"]),
                 touched=b["touched"], created=b["created"], lines=len(b["lines"]),
                 excerpt=b["lines"][0]["text"][:54], comments=len(b["comments"]),
                 photos=len(b["photos"]), pending=bool(row["pending"]))
@@ -291,11 +322,12 @@ def owner(path, q, files=()):
             keys(q, "op", "cursor")
             return listing(db, key, scope, q["cursor"])
         if op == "create":
-            keys(q, "op", "sid", "id", "title", "picks", "mine", "ask")
+            annotated_keys(q, "op", "sid", "id", "title", "picks", "mine", "ask")
             bid = ident(q["id"])
             check(not db.execute("SELECT 1 FROM gt_bubbles WHERE id=?", (bid,)).fetchone(), "duplicate", 409)
             b = make(sid, scope, bid, "user", q["title"], selected(db, sid, q["picks"]))
             b["mine"] = clean(q["mine"], 2000)
+            drawer_fields(b, q)
             check(type(q["ask"]) is bool)
             b["ask"] = q["ask"]
         else:
@@ -320,13 +352,15 @@ def owner(path, q, files=()):
                     if c["pending"]:
                         c.update(pending=False, shared=False)
             elif op == "edit":
-                keys(q, *base, "title", "mine")
+                annotated_keys(q, *base, "title", "mine")
                 b["title"] = clean(q["title"], 80, False)
                 b["mine"] = clean(q["mine"], 2000)
+                drawer_fields(b, q)
             elif op == "ask":
                 keys(q, *base, "value")
                 check(type(q["value"]) is bool)
                 if q["value"]:
+                    check(not b["theirs"], "stale", 409)
                     binding(db, b["sid"])
                 b["ask"] = q["value"]
             elif op == "comment":

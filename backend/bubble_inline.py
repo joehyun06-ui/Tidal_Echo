@@ -90,9 +90,11 @@ class Offer:
                 cmd.update(action="前情", text="写下我记得的经过")
         else:
             prompt += ("仅当本轮有想自己留住的对话时才珍藏，不催不凑数，没触动就省略。"
-                       "存本轮对方原话，配上自己的缘由。include_reply 为真时带本次正式答复。"
+                       "存本轮对方原话，用第一人称写下打动你的具体细节。只写一两句给对方看的珍藏理由。"
+                       "把泡泡放进秘密抽屉，category 只从这些分类选一项：" + "、".join(b.CATEGORIES) + "。"
+                       "include_reply 为真时带本次正式答复。"
                        f"可向前连带最近 {len(self.previous)} 条，before 填条数，默认 0。")
-            cmd.update(action="珍藏", title="题名", text="为什么想留下这段", before=0, include_reply=True)
+            cmd.update(action="珍藏", title="题名", category="日常", text="为什么想留下这段", before=0, include_reply=True)
         return prompt + "示例文字不可照填，格式如下\n<gt-bubble>" + json.dumps(
             cmd, ensure_ascii=False, separators=(",", ":")) + "</gt-bubble>"
 
@@ -102,7 +104,9 @@ class Offer:
             keys(cmd, "gt_bubble", "action", "text")
             check(cmd["action"] == ("回复" if self.target["parent"] else "前情"))
         else:
-            keys(cmd, "gt_bubble", "action", "text", "title", "before", "include_reply")
+            keys(cmd, "gt_bubble", "action", "text", "title", "before", "include_reply",
+                 *(("category",) if "category" in cmd else ()))
+            check("category" not in cmd or cmd["category"] in b.CATEGORIES)
             check(self.mode["enabled"] and cmd["action"] == "珍藏")
             check(type(cmd["before"]) is int and 0 <= cmd["before"] <= len(self.previous)
                   and type(cmd["include_reply"]) is bool)
@@ -196,7 +200,8 @@ def apply(db, t, cmd, reply):
         for mid in ([t.mid, reply] if cmd["include_reply"] else [t.mid]):
             picks.append(dict(id=mid, hash=b.fetch_line(db, t.sid, mid)["hash"], range=None))
         item = b.make(t.sid, t.scope, secrets.token_hex(16), "ai", cmd["title"], b.selected(db, t.sid, picks))
-        item["theirs"] = cmd["text"].strip()
+        item["ai_reason"] = cmd["text"].strip()
+        item["category"] = cmd.get("category", "")
     db.execute("INSERT INTO gt_bubble_actions VALUES(?,?)", (t.scope, t.mid))
     b.save(db, key, item)
 
