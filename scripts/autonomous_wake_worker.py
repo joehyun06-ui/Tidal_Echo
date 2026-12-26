@@ -25,7 +25,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -369,6 +369,8 @@ def _build_model_messages(
         freedom += "这一次请给对方发一句话，内容由你决定，实际投递仍受冷却限制。"
     else:
         freedom += "你可以给对方发消息，做自己想做的事，或者什么都不做，继续睡觉。一次关注一件就好，不必逐项完成。"
+    if context.get("_input_hint"):
+        freedom += "\n" + context["_input_hint"]
     previous = ""
     if not attention and not context.get("_native") and state.did not in (
             "上轮已主动联系。", "上轮保持安静。", "本轮已结束。", "本轮保持安静。", sinus_wake.DEFAULT_DID):
@@ -656,6 +658,8 @@ async def run_once(
     _safe_log("ready")
     try:
         decision, model = await _while_current(prepared, _decide(prepared, config, state_before))
+        if prepared.get("_input_hint"):
+            decision = replace(decision, did="本轮已结束。" if decision.action == "message" else "本轮保持安静。")
     except ValueError:
         try:
             await _bridge(client, config, {
@@ -794,8 +798,12 @@ async def run_worker(config: WakeWorkerConfig) -> None:
             try:
                 now = dt.datetime.now(dt.timezone.utc)
                 state = store.load()
-                event = await asyncio.to_thread(_event_due, state, config, now)
-                if event or sinus_wake.is_due(state, now=now):
+                from backend import chat_rhythm
+                signal = await asyncio.to_thread(
+                    chat_rhythm.poll, os.getenv("RELAY_DB") or REPO_ROOT/"backend"/"relay.db",
+                    now.timestamp(), sinus_wake.wake_run_id(state))
+                if signal is not None and (signal or await asyncio.to_thread(_event_due, state, config, now)
+                                           or sinus_wake.is_due(state, now=now)):
                     await run_once(client, config, store, state, now)
             except asyncio.CancelledError:
                 raise

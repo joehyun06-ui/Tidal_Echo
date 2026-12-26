@@ -298,7 +298,7 @@ def finalize(path, text, source, meta):
 
 
 def matches_reply(existing, incoming):
-    original = existing["meta"].get("sticker_input_sha256")
+    original = existing["meta"].get("sticker_input_sha256") or existing["meta"].get("rhythm_input_sha256")
     if original:
         return original == hashlib.sha256(incoming.encode()).hexdigest()
     return existing["text"] == incoming

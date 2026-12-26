@@ -176,6 +176,9 @@ async def _terminal(worker, job, session, inline, question, images):
         receipt = await asyncio.to_thread(_receipt, worker.runtime.relay_db, updated)
         if receipt is None:
             return
+    if isinstance(inline, Joint) and inline.chat and inline.chat.split and "|||" in answer:
+        from .chat_rhythm import paragraphs
+        answer = "\n\n".join(paragraphs(answer))
     await worker.protocol.append_exchange(session["thread_id"], question, answer, image_content=images)
     store.mark_completed(worker.store_path, job_id=job["id"], assistant_message_id=receipt)
     if status == "completed" and isinstance(inline, Joint) and not worker.chat_mcp.stopping:
@@ -203,7 +206,7 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         worker.chat_mcp.private_nonce = inline.guard
         if progress is not None:
             progress.private_threads.add(child["thread_id"])
-            if inline.chat and (inline.muted or inline.chat.prefs["allow"]):
+            if inline.chat and (inline.chat.split or inline.muted or inline.chat.prefs["allow"]):
                 progress.held_threads.add(child["thread_id"])
             if (inline.box or inline.bubble or inline.chat or inline.wake) and hasattr(progress, "mood_guards"):
                 progress.mood_guards[child["thread_id"]] = inline.guard

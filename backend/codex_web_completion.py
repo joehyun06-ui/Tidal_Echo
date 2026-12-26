@@ -187,6 +187,7 @@ def complete_codex_web_generation(
                 text = "🤐"
             text = web_stickers.finalize(path, text, source_meta, meta)
             if not quiet:
+                text = chat_choices.rhythm.format_reply(conn, api_session, source_meta, meta, text)
                 mark(conn, source_meta, meta, text)
             route_receipt = receipt(source_meta)
             if route_receipt:

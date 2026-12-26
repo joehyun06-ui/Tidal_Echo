@@ -11,6 +11,7 @@ from pathlib import Path
 import unicodedata
 
 from fastapi import Request
+from . import chat_rhythm as rhythm
 from . import web_handoff as windows, web_private_room as room, pending_thoughts, daybook
 from .web_world_routes import body_of, run
 from .web_worlds import SID, check, keys, number
@@ -77,9 +78,11 @@ def store(db, sid, v):
 def history_status(db, sid):
     # Current status, never a message attribute or part of the model's history.
     v = state(db, sid)
-    if not v["rev"]:
-        return {}
-    return {"chat_choices": {name: v[name] for name in ("muted", "allow", "rev")}}
+    pace = rhythm.state(db, sid)
+    result = {"chat_rhythm": pace} if pace["rev"] else {}
+    if v["rev"]:
+        result["chat_choices"] = {name: v[name] for name in ("muted", "allow", "rev")}
+    return result
 
 
 def settings(path, q):
@@ -90,7 +93,11 @@ def settings(path, q):
         db.execute("BEGIN" if op == "get" else "BEGIN IMMEDIATE")
         check(windows.selected(db, sid), "unavailable", 409)
         v = state(db, sid)
-        if op == "get":
+        if op == "input":
+            return rhythm.signal(db, sid, q)
+        if op in rhythm.OPTIONS:
+            rhythm.change(db, sid, q)
+        elif op == "get":
             keys(q,"sid","op")
         else:
             keys(q,"sid","op","value","rev")
@@ -101,6 +108,9 @@ def settings(path, q):
             if op == "cancel" or not v["follow"] or v["muted"]:
                 v["anchor"] = 0
             store(db,sid,v)
+            if v["muted"]:
+                rhythm.cancel(db, sid)
+        v["rhythm"] = rhythm.state(db, sid)
         anchor = v.pop("anchor")
         return dict(**v, pending=newest(db,sid,anchor))
 
@@ -124,11 +134,18 @@ class Offer:
     prefs: dict
     digest: bytes | None
     expires: float
+    split: bool = False
+    burst: bool = False
 
     @property
     def instruction(self):
         v = self.prefs
         lines = []
+        if self.split:
+            lines.append("分段气泡已开启。若有自然的停顿，公开正文可用 ||| 隔开两三段，像聊天时分几次说。短句不用拆。"
+                         "代码、表情包和图片各自完整保留，不在内部断开。私密标记、心迹和语音稿中不用分隔符。")
+        if self.burst:
+            lines.append("对方用 ||| 连发了几条，按顺序一起读完，只回复这一轮。")
         if v["muted"]:
             lines.append("禁言生效。公开回复只能发 emoji 或颜文字，不写文字、动作描写、语音或解释。想结束时可在表情后解除，下一轮再说话。")
         elif v["allow"]:
@@ -159,7 +176,8 @@ def offer(path, sid, mid, native, nonce=None):
     with closing(sqlite3.connect(path, timeout=2)) as db:
         db.row_factory=sqlite3.Row
         v=state(db,sid)
-        if not (v["follow"] or v["allow"] or v["muted"]):
+        pace = rhythm.state(db, sid)
+        if not (v["follow"] or v["allow"] or v["muted"] or pace["split"] or pace["burst"]):
             return
         try:
             if native:
@@ -167,6 +185,8 @@ def offer(path, sid, mid, native, nonce=None):
             check(windows.selected(db,sid))
             _, digest, meta = room.active(db, sid, mid, native)
             check(not meta.get("handoff") and not meta.get("_gt_ticket"))
+            if not (v["follow"] or v["allow"] or v["muted"] or pace["split"] or meta.get("chat_batch")):
+                return
             text = db.execute("SELECT text FROM messages WHERE id=?", (mid,)).fetchone()[0]
             if not v["muted"] and (pending_thoughts.STOP.search(text) or pending_thoughts.BUSY.search(text)
                                     or re.search("别.{0,4}找我|不要.{0,5}打扰|别.{0,3}禁言|不想玩", text)):
@@ -174,8 +194,9 @@ def offer(path, sid, mid, native, nonce=None):
         except Exception:
             if not v["muted"]:
                 return
-            digest=None
-        return Offer(path,sid,mid,native,nonce or secrets.token_hex(8),v,digest,time.time()+600)
+            digest, meta = None, {}
+        return Offer(path,sid,mid,native,nonce or secrets.token_hex(8),v,digest,time.time()+600,
+                     pace["split"] and not v["muted"], bool(meta.get("chat_batch")) and not v["muted"])
 
 
 def commit(t, action, reply, db=None):
@@ -192,6 +213,8 @@ def commit(t, action, reply, db=None):
         else:
             v.update(muted=action=="禁言",anchor=0)
         store(conn,t.sid,v)
+        if v["muted"]:
+            rhythm.cancel(conn, t.sid)
     with suppress(Exception):
         if db is None:
             with room.transaction(t.path,t.native) as conn:
@@ -221,7 +244,7 @@ def plan(path, sid, last, run_id):
 
 def valid(db, sid, run_id):
     from .wake_attention import delivery_valid
-    if not delivery_valid(db, sid, run_id):
+    if not delivery_valid(db, sid, run_id) or not rhythm.valid(db, sid, run_id):
         return False
     v = state(db,sid)
     if v["muted"]:

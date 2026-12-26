@@ -160,7 +160,7 @@ class Joint:
         return tuple(parts)
 
     def public(self, text, *, live=False):
-        if live and self.chat and (self.muted or self.chat.prefs["allow"]):
+        if live and self.chat and (self.chat.split or self.muted or self.chat.prefs["allow"]):
             return ""
         return protect(text, self.guard, live) if self.box or self.bubble or self.chat or self.wake else text
 

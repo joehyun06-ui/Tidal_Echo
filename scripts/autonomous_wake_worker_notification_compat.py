@@ -283,6 +283,10 @@ def _clear_run(run_id: str) -> None:
 async def _still_idle(run_id):
     t = _inflight.get(run_id)
     path = _relay_database_path()
+    from backend import chat_rhythm
+    sid = _run_api_session.get(run_id) or (_run_target.get(run_id) or {}).get("sid")
+    if sid and not await asyncio.to_thread(chat_rhythm.current, path, sid, run_id):
+        return False
     if run_id in _last_event:
         latest = await asyncio.to_thread(_canonical_context)
         if (latest["api_session"],latest.get("last_event")) != _last_event[run_id]:
@@ -310,6 +314,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             return result
         for field in ("_attention", "_open_native", "_native", "_native_surf", "_zone", "_current"):
             result.pop(field,None)
+        result.pop("_input_hint", None)
         result.pop("_follow", None)
         result.pop("_nest_save", None)
         result.pop("_codex_decide", None)
@@ -349,6 +354,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             return {"status":"silent"}
         if active_sid and context.get("shareable"):
+            result["_input_hint"] = await asyncio.to_thread(chat_choices.rhythm.hint, path, active_sid, run_id)
             result["_follow"] = await asyncio.to_thread(chat_choices.plan, path, active_sid, context.get("last_event"), run_id)
         result["recent_messages"] = context["recent_messages"]
         result["_zone"] = context.get("zone")

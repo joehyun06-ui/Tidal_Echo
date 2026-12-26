@@ -347,10 +347,13 @@ def idle(path, store_path, pref):
 
 async def while_idle(runtime, t, instruction, prompt, selected, *, invitation=False):
     """Let a foreground message interrupt a background turn, even in a different chat."""
-    from . import engawa, web_codex_rewrite, daybook
+    from . import engawa, web_codex_rewrite, daybook, chat_rhythm
 
     args = (runtime.relay_db, runtime.config.store_path, t["pref"])
-    check(await asyncio.to_thread(idle, *args))
+    def available():
+        return idle(*args) and chat_rhythm.current(runtime.relay_db, t["pref"]["sid"], t["run_id"])
+
+    check(await asyncio.to_thread(available))
     grant = await asyncio.to_thread(daybook.grant, runtime.relay_db) if not invitation and engawa.enabled() else None
 
     def current():
@@ -358,7 +361,7 @@ async def while_idle(runtime, t, instruction, prompt, selected, *, invitation=Fa
             return False
         with connection(runtime.relay_db) as db:
             verify(db, t)
-        return idle(*args)
+        return available()
 
     extra = {"wake_active": current} if grant else {}
     task = asyncio.create_task(
@@ -377,7 +380,7 @@ async def while_idle(runtime, t, instruction, prompt, selected, *, invitation=Fa
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=0.5)
             if not done:
-                check(await asyncio.to_thread(idle, *args))
+                check(await asyncio.to_thread(available))
         return task.result()
     finally:
         if not task.done():
@@ -443,6 +446,7 @@ async def decide(runtime, authority, body):
             from . import web_blackbox
             context["_gentle_longing"] = await asyncio.to_thread(web_blackbox.wake, path, sid, "codex", s["last"])
         from . import chat_choices
+        context["_input_hint"] = await asyncio.to_thread(chat_choices.rhythm.hint, path, sid, t["run_id"])
         context["_follow"] = await asyncio.to_thread(chat_choices.plan, path, sid, s["last"], t["run_id"])
         messages = worker._build_model_messages(context, config, sinus_wake.WakeState(), persona=persona)
         guidance = "\n".join(m["content"] for m in messages if m["role"] == "developer")
@@ -460,6 +464,7 @@ async def decide(runtime, authority, body):
         authority_ok()
         with connection(path, True) as db:
             verify(db, t)
+            check(chat_choices.rhythm.valid(db, sid, t["run_id"]))
             if attention:
                 attention.check(db)
             if d.focus and d.focus.get("open_bubble"):

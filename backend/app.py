@@ -552,6 +552,7 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             from backend import chat_choices
             if not chat_choices.accepts(conn, meta["api_session"], text, ticket or meta.get("attachments") or meta.get("_call")):
                 raise HTTPException(409, detail="emoji_only")
+            chat_choices.rhythm.cancel(conn, meta["api_session"])
             meta = attach(conn, meta["api_session"], text, meta, "codex")
         cur = conn.execute(
             "INSERT INTO messages (ts, direction, kind, text, meta) VALUES (?,?,?,?,?)",
@@ -2735,6 +2736,9 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if body.get("chat_batch") is True and api_session and receipt_meta and not attachments and (
+            "call" not in body and "handoff" not in body and 1 <= text.count("|||") < 64):
+        receipt_meta["chat_batch"] = True
     if "call" in body:
         if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
                 or not isinstance(body["call"], dict) or "handoff" in body or not receipt_meta

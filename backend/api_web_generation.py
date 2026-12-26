@@ -208,6 +208,7 @@ class Store:
             now = time.time()
             from .web_model_routing import attach
             ticket = meta.pop("_gt_ticket", None)
+            chat_choices.rhythm.cancel(conn, session_id)
             meta = attach(conn, session_id, text, meta, "api")
             cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
             mid = cur.lastrowid
@@ -299,6 +300,7 @@ class Store:
                     text = "🤐"
                 text = web_stickers.finalize(self.path, text, source_meta, meta)
                 if not quiet:
+                    text = chat_choices.rhythm.format_reply(conn, sid, source_meta, meta, text)
                     from .web_voice_reply import mark
                     mark(conn, source_meta, meta, text)
                 route_receipt = receipt(source_meta)
