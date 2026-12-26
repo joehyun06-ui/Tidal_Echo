@@ -446,6 +446,7 @@ async def decide(runtime, authority, body):
             from . import web_blackbox
             context["_gentle_longing"] = await asyncio.to_thread(web_blackbox.wake, path, sid, "codex", s["last"])
         from . import chat_choices
+        context["_life_hint"] = await asyncio.to_thread(chat_choices.clocks.wake, path, sid, "codex", t["run_id"])
         context["_input_hint"] = await asyncio.to_thread(chat_choices.rhythm.hint, path, sid, t["run_id"])
         context["_follow"] = await asyncio.to_thread(chat_choices.plan, path, sid, s["last"], t["run_id"])
         messages = worker._build_model_messages(context, config, sinus_wake.WakeState(), persona=persona)

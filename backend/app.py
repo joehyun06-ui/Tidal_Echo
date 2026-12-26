@@ -776,8 +776,9 @@ def _summary_meta(meta: dict) -> dict:
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
     text, meta = msg["text"], msg["meta"]
-    if isinstance(meta, dict) and "pending_eligible" in meta:
-        meta = {k:v for k,v in meta.items() if k != "pending_eligible"}
+    hidden = {"pending_eligible", "time_sense", "_time_request"}
+    if isinstance(meta, dict) and not hidden.isdisjoint(meta):
+        meta = {k:v for k,v in meta.items() if k not in hidden}
     # Relationship snapshots belong to the generation receipt. Never copy them
     # into chat history or SSE. The owner reads current names via /app/relationship.
     frozen = meta.get("web_context_v1") if isinstance(meta, dict) else None
@@ -2763,6 +2764,14 @@ async def app_send(request: Request):
                 or not receipt_meta or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
             raise HTTPException(409, detail="handoff_changed")
         receipt_meta["_gt_ticket"] = body["handoff"]
+    if ("time_sense" in body and api_session and text and receipt_meta and not attachments
+            and not any(k in body for k in ("call", "handoff", "song_gift"))
+            and request.headers.get("authorization", "").startswith("Bearer ") and not request.query_params
+            and brain_target() == "loop" and globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+        from backend.web_life_time import receipt
+        timing = receipt(body["time_sense"], text.count("|||") + 1 if receipt_meta.get("chat_batch") else 1)
+        if timing:
+            receipt_meta["_time_request"] = timing
     if "pending_windows" in body:
         from backend.pending_thoughts import narrow
         receipt_meta["pending_eligible"] = await asyncio.to_thread(narrow, DB_PATH, api_session, body["pending_windows"])

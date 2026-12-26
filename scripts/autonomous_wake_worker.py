@@ -369,6 +369,8 @@ def _build_model_messages(
         freedom += "这一次请给对方发一句话，内容由你决定，实际投递仍受冷却限制。"
     else:
         freedom += "你可以给对方发消息，做自己想做的事，或者什么都不做，继续睡觉。一次关注一件就好，不必逐项完成。"
+    if context.get("_life_hint"):
+        freedom += "\n" + context["_life_hint"]
     if context.get("_input_hint"):
         freedom += "\n" + context["_input_hint"]
     previous = ""

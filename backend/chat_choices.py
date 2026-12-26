@@ -11,7 +11,7 @@ from pathlib import Path
 import unicodedata
 
 from fastapi import Request
-from . import chat_rhythm as rhythm
+from . import chat_rhythm as rhythm, web_life_time as clocks
 from . import web_handoff as windows, web_private_room as room, pending_thoughts, daybook
 from .web_world_routes import body_of, run
 from .web_worlds import SID, check, keys, number
@@ -80,6 +80,9 @@ def history_status(db, sid):
     v = state(db, sid)
     pace = rhythm.state(db, sid)
     result = {"chat_rhythm": pace} if pace["rev"] else {}
+    timing = clocks.state(db, sid)
+    if timing["rev"]:
+        result["time_sense"] = timing
     if v["rev"]:
         result["chat_choices"] = {name: v[name] for name in ("muted", "allow", "rev")}
     return result
@@ -97,6 +100,8 @@ def settings(path, q):
             return rhythm.signal(db, sid, q)
         if op in rhythm.OPTIONS:
             rhythm.change(db, sid, q)
+        elif op in clocks.OPTIONS:
+            clocks.change(db, sid, q)
         elif op == "get":
             keys(q,"sid","op")
         else:
@@ -111,6 +116,7 @@ def settings(path, q):
             if v["muted"]:
                 rhythm.cancel(db, sid)
         v["rhythm"] = rhythm.state(db, sid)
+        v["time_sense"] = clocks.panel(db, sid)
         anchor = v.pop("anchor")
         return dict(**v, pending=newest(db,sid,anchor))
 
@@ -244,7 +250,8 @@ def plan(path, sid, last, run_id):
 
 def valid(db, sid, run_id):
     from .wake_attention import delivery_valid
-    if not delivery_valid(db, sid, run_id) or not rhythm.valid(db, sid, run_id):
+    if (not delivery_valid(db, sid, run_id) or not rhythm.valid(db, sid, run_id)
+            or not clocks.valid(db, sid, run_id)):
         return False
     v = state(db,sid)
     if v["muted"]:
@@ -261,6 +268,7 @@ def ready(path,sid,run_id):
     if not Path(path).is_file():
         return True
     with closing(sqlite3.connect(path, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
         return valid(db,sid,run_id)
 
 

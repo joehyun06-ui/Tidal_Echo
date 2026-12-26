@@ -168,10 +168,15 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
         codex_mcp_chat.install(self.runtime)
 
-        async def dispatch(text):
+        async def dispatch(text, *, time_sense=None):
             snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore", text=text)
             meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
             with sqlite3.connect(self.relay) as db:
+                if time_sense:
+                    from backend.web_model_routing import attach
+                    db.execute("BEGIN IMMEDIATE")
+                    meta.update(client_request_id=str(uuid.uuid4()), _time_request=time_sense)
+                    meta = attach(db, sid, text, meta, "codex")
                 mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
                                  (store.now_iso(), text, json.dumps(meta))).lastrowid
             controller.admit_if_pinned(canonical_message_id=mid, api_session=sid,

@@ -126,6 +126,9 @@ def settings(path, sid, provider, model, binding, *, effort=None, write=None):
 def attach(conn, sid, text, meta, provider):
     """Claim a one-turn override in the same writer transaction that inserts its source."""
     # Shared admission point for API, Codex and voice, even without model overrides.
+    if "_time_request" in meta:
+        from .web_life_time import admit
+        meta = admit(conn, sid, text, meta, provider)
     meta = finalize_documents(conn, sid, text, meta)
     if not exists(conn):
         return meta

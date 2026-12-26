@@ -226,6 +226,8 @@ def delete(conn, sid):
     from .web_context_budget import delete as delete_observation
     from .web_model_routing import delete as delete_routing
     from .web_worlds import remove_room
+    from . import web_life_time
+    web_life_time.delete(conn, sid)
     remove_room(conn, sid)
     delete_observation(conn, sid)
     delete_routing(conn, sid)

@@ -314,6 +314,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             return result
         for field in ("_attention", "_open_native", "_native", "_native_surf", "_zone", "_current"):
             result.pop(field,None)
+        result.pop("_life_hint", None)
         result.pop("_input_hint", None)
         result.pop("_follow", None)
         result.pop("_nest_save", None)
@@ -354,6 +355,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             return {"status":"silent"}
         if active_sid and context.get("shareable"):
+            result["_life_hint"] = await asyncio.to_thread(chat_choices.clocks.wake, path, active_sid, "api", run_id)
             result["_input_hint"] = await asyncio.to_thread(chat_choices.rhythm.hint, path, active_sid, run_id)
             result["_follow"] = await asyncio.to_thread(chat_choices.plan, path, active_sid, context.get("last_event"), run_id)
         result["recent_messages"] = context["recent_messages"]

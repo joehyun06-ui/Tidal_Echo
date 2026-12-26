@@ -72,6 +72,9 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
             reply["phase"] = "final_answer"
             if "自主唤醒规则" in str(request["input"]):
                 reply["content"][0]["text"] = json.dumps(self.output, ensure_ascii=False)
+            elif '"gt_life"' in str(request["input"]):
+                from backend.tests.test_web_life_time import answer, TEA
+                reply["content"][0]["text"] = answer(str(request["input"]), [TEA])
             return reply
 
         self.foundation, self.observed, self.send = await self.start_companion(SID, respond)
@@ -276,6 +279,21 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(raw)["api_session"], SID)
         self.assertNotIn("OTHER-WINDOW", str(self.requests[-1]))
         self.assertEqual(self.select("paused", "", 2)["target"]["mode"], "paused")
+
+    async def test_life_time_reaches_native_wake_without_rescheduling(self):
+        from backend.tests.test_web_life_time import settings, EDIT
+        settings(self.relay, "life", sid=SID)
+        settings(self.relay, "editing", sid=SID)
+        await self.send("我去泡茶", time_sense=dict(rev=2, **EDIT))
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.outgoing(), [])
+        await self.run_wake()
+        self.assertEqual(len(self.requests), 3)
+        self.assertIn("未到估时", str(self.requests[-1]))
+        self.assertNotIn("活跃编辑", str(self.requests[-1]))
+        self.assertNotIn("gt_life", str(self.requests[-1]))
+        self.assertEqual(len(self.outgoing()), 1)
+        self.assertNotIn("未到估时", str(self.outgoing()))
 
     async def test_continuation_only_reaches_selected_wake_and_is_consumed(self):
         from backend import chat_choices as choices
