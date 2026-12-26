@@ -1,6 +1,7 @@
 """Isolated owner endpoint and real httpx wire format; no live keys or speech."""
 
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -113,6 +114,38 @@ class Voice(unittest.TestCase):
     def enable(self):
         self.connect()
         self.assertTrue(self.post("enable", enabled=True)["enabled"])
+
+    def test_private_routing_defaults_only_for_legacy_config_and_never_audition(self):
+        self.connect()
+        self.post("save", profile=CFG)
+        old = el.current(self.path)["config"]
+        pair = {"voice_en": {"id": "ExampleEnglish0001", "label": "First"},
+                "voice_zh": {"id": "ExampleChinese0002", "label": "Second"}}
+        with patch.dict(os.environ, {"GUITING_SPEECH_VOICES": json.dumps(pair)}):
+            view = self.read()
+            self.assertTrue(view["language_voices"])
+            self.assertEqual(view["voice_labels"], {"voice_en": "First", "voice_zh": "Second"})
+            self.assertEqual(el.current(self.path)["config"], old)
+            self.assertEqual(view["profile"]["voice_id"], VID)
+            for lang in ("en", "zh"):
+                self.assertEqual(el.speaking_profile(CFG, lang),
+                                 {**CFG, "voice_id": pair["voice_" + lang]["id"], "model_id": "eleven_v4"})
+            custom = {**CFG, "voice_en": "SelectedVoice0001", "voice_zh": ""}
+            self.post("save", profile=custom)
+            self.post("save", profile={**CFG, "speed": 110})
+            result = self.read()["profile"]
+            self.assertEqual(result, {**custom, "speed": 110})
+            self.assertEqual(el.speaking_profile(result, "zh")["voice_id"], VID)
+            self.assertEqual(el.speaking_profile(result, "en")["voice_id"], custom["voice_en"])
+            for invalid in ({"voice_en": VID}, {"voice_en": "", "voice_zh": "sk_" + VID},
+                            {"voice_zh": "", "voice_en": "../wrong"}):
+                self.post("save", 400, profile={**CFG, **invalid})
+            self.post("disconnect")
+            self.assertEqual(self.read()["voice_labels"], {})
+        for broken in ("[", "{}", '{"voice_en": false}'):
+            with patch.dict(os.environ, {"GUITING_SPEECH_VOICES": broken}):
+                self.assertEqual(el.saved_profile(CFG), CFG)
+        self.assertEqual(len(self.calls), 1)
 
     def test_bearer_required_and_settings_do_not_dial(self):
         self.assertFalse(self.read()["connected"])
@@ -249,7 +282,7 @@ class Voice(unittest.TestCase):
             json.loads(self.calls[-1].content),
             {
                 "model_id": "eleven_v4",
-                "text": "[quietly amused, natural conversational delivery] Really? ... You’re still awake? [small chuckle]",
+                "text": "[amused] Really? ... You’re still awake? [small chuckle]",
                 "voice_settings": {"stability": 0.36, "similarity_boost": 0.8},
             },
         )

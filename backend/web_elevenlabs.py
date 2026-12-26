@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import time
@@ -39,18 +40,55 @@ def require(condition, code="invalid", status=400):
         raise VoiceError(code, status)
 
 
+ROUTES = {"voice_en", "voice_zh"}
+
+
+def valid_voice(value):
+    return isinstance(value, str) and bool(VOICE_ID.fullmatch(value)) and not value.lower().startswith("sk_")
+
+
 def profile(raw):
-    require(isinstance(raw, dict) and raw.keys() == DEFAULT.keys())
-    require(
-        isinstance(raw["voice_id"], str)
-        and VOICE_ID.fullmatch(raw["voice_id"])
-        and not raw["voice_id"].lower().startswith("sk_"),
-        "voice",
-    )
+    require(isinstance(raw, dict) and raw.keys() in (DEFAULT.keys(), DEFAULT.keys() | ROUTES))
+    require(valid_voice(raw["voice_id"]), "voice")
+    for key in ROUTES:
+        if key in raw:
+            require(raw[key] == "" or valid_voice(raw[key]), "voice")
     require(raw["model_id"] in MODELS)
     for name, lo, hi in (("speed", 70, 120), ("stability", 0, 100), ("similarity", 0, 100)):
         require(type(raw[name]) is int and lo <= raw[name] <= hi)
     return raw
+
+
+def language_defaults():
+    # Private deployment defaults for an existing, single-voice profile. An explicit
+    # empty slot means use the original voice, including after a subsequent upgrade.
+    try:
+        pairs = json.loads(os.environ.get("GUITING_SPEECH_VOICES", "{}"))
+        if not isinstance(pairs, dict) or set(pairs) != ROUTES:
+            return {}
+        for slot in pairs.values():
+            if (not isinstance(slot, dict) or not valid_voice(slot.get("id"))
+                    or not isinstance(slot.get("label"), str) or not slot["label"].isprintable()
+                    or not 1 <= len(slot["label"]) <= 60):
+                return {}
+        return pairs
+    except (ValueError, TypeError):
+        return {}
+
+
+def saved_profile(raw):
+    cfg = profile(raw)
+    if ROUTES.isdisjoint(cfg):
+        # An owner-configured deployment can migrate its single legacy profile
+        # without mutating the audition voice or writing to the settings table.
+        cfg = {**cfg, **{k: v["id"] for k, v in language_defaults().items()}}
+    return cfg
+
+
+def speaking_profile(raw, language):
+    cfg = saved_profile(raw)
+    chosen = cfg.get("voice_" + language) or cfg["voice_id"]
+    return {**{k: cfg[k] for k in DEFAULT}, "voice_id": chosen, "model_id": performance.MODEL}
 
 
 def database(path):
@@ -68,6 +106,9 @@ def state(db):
 
 
 def public(row):
+    cfg = saved_profile(json.loads(row["config"])) if row["config"] else DEFAULT.copy()
+    labels = {k: v["label"] for k, v in language_defaults().items()
+              if row["token"] and cfg.get(k) == v["id"]}
     return {
         "ok": True,
         "contract_version": 1,
@@ -77,7 +118,9 @@ def public(row):
         "chat_enabled": bool(row.get("chat_enabled", 0)),
         "chat_model_id": performance.MODEL,
         "verified": row["verified"],
-        "profile": profile(json.loads(row["config"])) if row["config"] else DEFAULT.copy(),
+        "language_voices": True,
+        "voice_labels": labels,
+        "profile": cfg,
     }
 
 
@@ -296,7 +339,12 @@ async def operate(path, data):
         require(type(data["enabled"]) is bool)
         return await asyncio.to_thread(save, path, row, enabled=int(data["enabled"]))
     if action == "save":
-        return await asyncio.to_thread(save, path, row, config=json.dumps(profile(data["profile"])))
+        cfg = profile(data["profile"])
+        if row["config"] and ROUTES.isdisjoint(cfg):
+            # An older client editing audition settings must not erase either slot.
+            old = saved_profile(json.loads(row["config"]))
+            cfg = {**cfg, **{k: old[k] for k in ROUTES if k in old}}
+        return await asyncio.to_thread(save, path, row, config=json.dumps(cfg))
     if action == "preview":
         require(row["enabled"], "disabled", 403)
         cfg = profile(data["profile"])

@@ -244,21 +244,16 @@ def manage(path, data):
         return dict(result, voice=bool(rev and rev == call["rev"]))
 
 
-def pieces(text):
-    """Never speak a partial model draft. Split a validated short answer at most twice."""
+def pieces(text, direction=None):
+    """Only the completed, authenticated reply participates. Captions never enter this path."""
     clean = voice.spoken(text)
     check(clean and not re.search(r"\[sticker:|\[\[|【心迹", clean, re.I), "text_only", 422)
-    if len(clean) < 48:
-        return [clean]
-    out = []
-    while len(clean) > 42 and len(out) < 2:
-        stop = re.search(r"[。！？!?；]|\.(?=\s)", clean[7:120])
-        if not stop or len(clean)-(8+stop.start()) < 9:
-            break
-        at = 8+stop.start()
-        out.append(clean[:at])
-        clean = clean[at:].lstrip()
-    return out + [clean]
+    return performance.groups(clean, direction)
+
+
+def spoken_part(chunks, part, direction):
+    line = chunks[part]
+    return performance.script(line, direction, final=part == len(chunks)-1), performance.language(line)
 
 
 def answer(db, sid, call, mid):
@@ -281,8 +276,9 @@ def answer(db, sid, call, mid):
     check(turn and call["last_request"] and call["last_request"] == original.get("client_request_id")
           and original.get("api_session") == sid and not voice.private(original) and original.get("channel") == "web"
           and original.get("source") == "relay", "lost", 404)
-    return pieces(row["text"]), performance.direction(source["text"]) or (
+    direction = performance.direction(source["text"]) or (
         performance.Tone.LOW if turn["cue"] in ("soft", "whisper") else None)
+    return pieces(row["text"], direction), direction
 
 
 def claim(path, data):
@@ -302,7 +298,7 @@ def claim(path, data):
             db.execute("UPDATE web_call_invites SET rev=? WHERE mid=?", (rev, mid))
             text = voice.spoken(src["text"])
             check(text and "[sticker:" not in text, "text_only", 422)
-            return profile, performance.script(text), 0, None
+            return profile, spoken_part([text], 0, None), 0, None
 
         call = active(db, sid, data["key"], now)
         check(rev == call["rev"], "changed", 409)
@@ -317,7 +313,7 @@ def claim(path, data):
         check(part < len(chunks), "invalid")
         # Commit before remote I/O. A time-out, double tap or interrupted call never retries.
         db.execute("UPDATE web_calls SET answer=?,part=? WHERE k=?", (mid, part+1, call["k"]))
-        return profile, performance.script(chunks[part], direction), len(chunks)-part-1, None
+        return profile, spoken_part(chunks, part, direction), len(chunks)-part-1, None
 
 
 def credentials(path, row):
@@ -325,7 +321,7 @@ def credentials(path, row):
     return vault, vault.decrypt(row["token"]).decode("ascii")
 
 
-def confirm(path, data, rev, script, vault, audio):
+def confirm(path, data, rev, plan, vault, audio):
     with write(path) as db:
         check(voice.revision(db) == rev, "changed", 409)
         sid, mid = data["session_id"], data["mid"]
@@ -340,20 +336,21 @@ def confirm(path, data, rev, script, vault, audio):
                 check(wake(db, sid, mid), "lost", 404)
             else:
                 chunks, direction = answer(db, sid, call, mid)
-                check(len(chunks) > data["part"] and performance.script(chunks[data["part"]], direction) == script,
+                check(len(chunks) > data["part"] and spoken_part(chunks, data["part"], direction) == plan,
                       "changed", 409)
 
 
 async def speak(path, data):
-    row, script, left, cached = await asyncio.to_thread(claim, path, data)
+    row, plan, left, cached = await asyncio.to_thread(claim, path, data)
     vault, key = await asyncio.to_thread(credentials, path, row)
     if cached:
         return vault.decrypt(cached), 0
-    cfg = {**el.profile(json.loads(row["config"])), "model_id": performance.MODEL}
+    script, language = plan
+    cfg = el.speaking_profile(json.loads(row["config"]), language)
     check(key not in script and key not in cfg["voice_id"])
     await asyncio.to_thread(el.current, path, row["revision"])
     audio = await asyncio.wait_for(el.synthesize(key, cfg, script), timeout=32)
-    await asyncio.to_thread(confirm, path, data, row["revision"], script, vault, audio)
+    await asyncio.to_thread(confirm, path, data, row["revision"], plan, vault, audio)
     return audio, left
 
 

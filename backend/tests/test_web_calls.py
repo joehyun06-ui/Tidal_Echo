@@ -93,6 +93,28 @@ class Calls(IsolatedAsyncioTestCase):
             return db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'out','reply','周末好',?)",
                               (datetime.now(timezone.utc).isoformat(),json.dumps(payload))).lastrowid
 
+    async def test_spoken_language_is_per_group_and_never_supplied_by_client(self):
+        config = {**el.DEFAULT, "voice_id":"ExampleAudition0001",
+                  "voice_en":"ExampleEnglish0002", "voice_zh":"ExampleChinese0003"}
+        el.save(self.path, el.current(self.path), config=json.dumps(config))
+        self.start()
+        first = "Come here, 团团. Walk with me a little longer."
+        last = "我们可以再去看看远处的灯。"
+        mid = self.ask(first + " " + last, cue="plain")
+        self.assertEqual((await self.audio(mid))[1], 1)
+        self.assertEqual((await self.audio(mid, part=1))[1], 0)
+        self.assertEqual(self.tts.await_count, 2)
+        for req, slot, body in zip(self.tts.await_args_list, ("voice_en", "voice_zh"), (first, last)):
+            _, cfg, script = req.args
+            self.assertEqual(cfg["voice_id"], config[slot])
+            self.assertEqual(cfg["model_id"], el.performance.MODEL)
+            self.assertEqual(cfg.keys(), el.DEFAULT.keys())
+            expected = body.replace(". Walk", ". [soft inhale] Walk")
+            self.assertEqual(script, "[warm, low] " + expected)
+        with self.assertRaises(el.VoiceError):
+            await self.audio(mid, part=2)
+        self.assertEqual(self.tts.await_count, 2)
+
     async def test_real_api_materialization_order_once_and_no_replay(self):
         self.start()
         mid = self.ask("这几句话我都听见了。" * 8)

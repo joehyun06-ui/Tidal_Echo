@@ -340,7 +340,7 @@ async def produce(path, mid, sid):
             key = vault.decrypt(row["token"]).decode("ascii")
             # The saved model is for previews. Preserve the voice, tuning and
             # the original profile/revision, including for older accounts.
-            cfg = {**el.profile(json.loads(row["config"])), "model_id": performance.MODEL}
+            cfg = el.speaking_profile(json.loads(row["config"]), performance.language(text))
             if key in text or key in cfg["voice_id"]:
                 return
             await asyncio.to_thread(el.current, path, row["revision"])

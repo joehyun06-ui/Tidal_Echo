@@ -237,11 +237,26 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
         await self.wait()
         self.assertFalse(self.calls)
 
+    async def test_one_voice_note_uses_original_language_and_replays_locally(self):
+        self.enable()
+        cfg = {**CFG, "voice_en": "ExampleEnglish0001", "voice_zh": "ExampleChinese0002"}
+        self.change("save", profile=cfg)
+        for sid, text, voice in (("s", "Hey, 团团. It is time to go.", "voice_en"),
+                                 ("c", "今天一起出门，今天一起出门，怎么样？", "voice_zh")):
+            parent, _ = self.message("我想听语音", sid)
+            reply = self.complete(parent, sid, text)["message"]
+            await self.wait()
+            self.assertEqual(reply["text"], text)
+            self.assertEqual(self.calls[-1][1], {**CFG, "voice_id": cfg[voice], "model_id": "eleven_v4"})
+            self.assertNotIn("出门，今天", self.calls[-1][2])
+            self.assertEqual(self.fetch(reply["id"], sid, "play"), SOUND)
+        self.assertEqual(len(self.calls), 2)
+
     async def test_v4_only_speaks_the_private_copy_for_both_providers(self):
         self.enable()
         cfg = {**CFG, "model_id": "eleven_v4"}
         text = "Really? You’re still awake?"
-        script = "[quietly amused, natural conversational delivery] Really? ... You’re still awake? [small chuckle]"
+        script = "[amused] Really? ... You’re still awake? [small chuckle]"
         for sid in ("s", "c"):
             if sid == "c":
                 self.change("save", profile={**CFG, "model_id": "eleven_flash_v2_5"})
