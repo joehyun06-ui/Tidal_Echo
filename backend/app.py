@@ -535,6 +535,7 @@ def init_db() -> None:
 def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
     ts = meta.get("ts") or now_iso()
     ticket = meta.pop("_gt_ticket", None) if direction == "in" and kind == "user" else None
+    song = meta.pop("_song_gift", None) if direction == "in" and kind == "user" else None
     with db() as conn:
         if direction == "out" and meta.get("source") == "autonomous_wake":
             from backend.autonomous_wake_session_guard import AutonomousWakeSessionError, selected_wake_version
@@ -558,6 +559,9 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             "INSERT INTO messages (ts, direction, kind, text, meta) VALUES (?,?,?,?,?)",
             (ts, direction, kind, text, json.dumps(meta, ensure_ascii=False)),
         )
+        if song is not None:
+            from backend import web_records
+            web_records.accept(conn, DB_PATH, meta.get("api_session"), cur.lastrowid, song)
         if direction == "out" and meta.get("source") == "autonomous_wake":
             chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
         if ticket is not None:
@@ -2736,6 +2740,13 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "song_gift" in body:
+        if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
+                or not isinstance(body["song_gift"],dict) or not api_session or attachments or not receipt_meta
+                or not text or any(k in body for k in ("call","handoff","chat_batch"))
+                or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+            raise HTTPException(409, detail="gift_unavailable")
+        receipt_meta["_song_gift"] = body["song_gift"]
     if body.get("chat_batch") is True and api_session and receipt_meta and not attachments and (
             "call" not in body and "handoff" not in body and 1 <= text.count("|||") < 64):
         receipt_meta["chat_batch"] = True

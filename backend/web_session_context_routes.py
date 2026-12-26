@@ -110,6 +110,8 @@ def install_relay(relay):
         web_circle.install(relay)
         from . import web_bubbles
         web_bubbles.install(relay)
+        from . import web_records
+        web_records.install(relay)
         from . import web_watch
         web_watch.install(relay)
         from . import web_journal

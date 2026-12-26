@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from . import call_scene, scent_book
+from . import call_scene, scent_book, web_records
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
 from . import web_blackbox as mood, bubble_inline as bubbles, chat_choices as choices, wake_attention as attention
@@ -22,14 +22,14 @@ OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:sound|privat|note|later|box|bubble|chat|wake)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_sound|gt_wake|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:song|sound|privat|note|later|box|bubble|chat|wake)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_song|gt_sound|gt_wake|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_sound", "gt_wake", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-song>", "gtsong>", "gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_song", "gt_sound", "gt_wake", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None, chats=None, wakes=None, sounds=None):
+def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None, chats=None, wakes=None, sounds=None, songs=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -41,7 +41,7 @@ def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=Non
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in (("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+        for start, close, size, dest in (("<gt-song>", "</gt-song>", 2050, songs), ("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -126,7 +126,7 @@ def separate_note(data, diary, nonce):
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer | choices.Offer | attention.Context | scent_book.Book | call_scene.Turn
+    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer | choices.Offer | attention.Context | scent_book.Book | call_scene.Turn | web_records.Offer
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
@@ -144,6 +144,8 @@ class Joint:
     book: scent_book.Book | None = None
     scene: call_scene.Turn | None = None
     sound: dict | None = None
+    record: web_records.Offer | None = None
+    song: dict | None = None
 
     @property
     def muted(self):
@@ -151,7 +153,7 @@ class Joint:
 
     @property
     def guard(self):
-        if not self.box and not self.bubble and not self.chat and not self.wake and not self.book and not self.scene:
+        if not self.box and not self.bubble and not self.chat and not self.wake and not self.book and not self.scene and not self.record:
             return self.plan.nonce
         parts = [self.plan.nonce]
         if self.box:
@@ -168,11 +170,11 @@ class Joint:
         return tuple(parts)
 
     def public(self, text, *, live=False):
-        if live and (self.scene or self.book and self.book.writing):
+        if live and (self.record or self.scene or self.book and self.book.writing):
             return ""
         if live and self.chat and (self.chat.split or self.muted or self.chat.prefs["allow"]):
             return ""
-        return protect(text, self.guard, live) if self.box or self.bubble or self.chat or self.wake or self.book or self.scene else text
+        return protect(text, self.guard, live) if self.box or self.bubble or self.chat or self.wake or self.book or self.scene or self.record else text
 
     @property
     def sid(self):
@@ -211,6 +213,8 @@ class Joint:
             parts.append("如留字条，gt-wake 放在 gt-chat 之后、gt-box 等标记之前。")
         if self.scene:
             parts.append(self.scene.instruction)
+        if self.record:
+            parts.append(self.record.instruction)
         return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
@@ -219,11 +223,12 @@ class Joint:
         self.change = self.keep = None
         self.shared = self.action = None
         chats, wakes, sounds = [], [], []
-        self.sound = None
+        self.sound = self.song = None
+        songs = []
         self.update = None
         if self.book and self.book.writing:
             raw = self.book.frame(raw, self.guard)
-        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, wakes=wakes, sounds=sounds)
+        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, wakes=wakes, sounds=sounds, songs=songs)
         self.decision = self.chat.parse(chats[0]) if self.chat and len(chats)==1 else None
         if self.muted or self.decision == "禁言":
             face = trace_inline.split(safe)[0].strip()
@@ -232,6 +237,16 @@ class Joint:
             self.decision = None
             if self.muted:
                 return "🤐"
+        if self.record:
+            if len(songs) == 1:
+                try:
+                    item = self.record.parse(songs[0], self.guard)
+                    if item and all(separate({"text": item[field]}, self.candidate, self.record.nonce)
+                                    for field in ("title", "artist", "note")):
+                        self.song = item
+                except Exception:
+                    self.song = None
+            safe = self.public(safe)
         if self.scene:
             if len(sounds) == 1:
                 self.sound = self.scene.parse(sounds[0])
@@ -309,6 +324,9 @@ class Joint:
         return trace_inline.split(safe)[0]
 
     def commit(self, reply, db=None):
+        song, self.song = self.song, None
+        if self.record and song:
+            self.record.commit(reply, song, db)
         sound, self.sound = self.sound, None
         if self.scene:
             self.scene.commit(reply, sound, db)
@@ -337,7 +355,7 @@ class Joint:
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = pending = box = bubble = chat = wake = book = scene = None
+    plan = offer = pending = box = bubble = chat = wake = book = scene = record = None
     if provider == "api" or native:
         chat = await asyncio.to_thread(choices.offer, path, sid, mid, native)
         if chat and chat.prefs["muted"]:
@@ -363,6 +381,9 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         joint = joint or book
         scene = await asyncio.to_thread(call_scene.offer, path, sid, mid, native, joint.nonce if joint else None)
         joint = joint or scene
+        if not scene:
+            record = await asyncio.to_thread(web_records.offer, path, sid, mid, native, joint.nonce if joint else None)
+            joint = joint or record
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
     if book:
         if book.writing and hasattr(hint, "book"):
@@ -370,4 +391,4 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         else:
             book.writing = False
     return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble, chat=chat,
-                 wake=wake, book=book, scene=scene) if joint else hint
+                 wake=wake, book=book, scene=scene, record=record) if joint else hint
