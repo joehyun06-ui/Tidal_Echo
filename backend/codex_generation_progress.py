@@ -32,6 +32,7 @@ class ReplyProgress:
         self.turns = OrderedDict()
         self.private_threads = set()
         self.mood_guards = {}
+        self.held_threads = set()
 
     def prune(self):
         cutoff = time.monotonic() - self.ttl_seconds
@@ -86,7 +87,7 @@ class ReplyProgress:
     def snapshot(self, job):
         self.prune()
         record = self.turns.get((job.get("thread_id"), job.get("turn_id")))
-        if not record:
+        if not record or job.get("thread_id") in self.held_threads:
             return None
         text = record["text"]
         if (job.get("thread_attempt_id") or "").startswith("joint:"):

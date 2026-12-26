@@ -10,7 +10,7 @@ import re
 
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
-from . import web_blackbox as mood, bubble_inline as bubbles
+from . import web_blackbox as mood, bubble_inline as bubbles, chat_choices as choices
 
 BUBBLE, END_BUBBLE = "<gt-bubble>", "</gt-bubble>"
 
@@ -21,14 +21,14 @@ OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later|box|bubble)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later|box|bubble|chat)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None):
+def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None, chats=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -40,7 +40,7 @@ def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=Non
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in ((BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+        for start, close, size, dest in (("<gt-chat>", "</gt-chat>", 180, chats), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -123,7 +123,7 @@ def separate_note(data, diary, nonce):
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer
+    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer | choices.Offer
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
@@ -134,10 +134,16 @@ class Joint:
     change: dict | None = None
     bubble: bubbles.Offer | None = None
     keep: dict | None = None
+    chat: choices.Offer | None = None
+    decision: str | None = None
+
+    @property
+    def muted(self):
+        return bool(self.chat and self.chat.prefs["muted"])
 
     @property
     def guard(self):
-        if not self.box and not self.bubble:
+        if not self.box and not self.bubble and not self.chat:
             return self.plan.nonce
         parts = [self.plan.nonce]
         if self.box:
@@ -150,7 +156,9 @@ class Joint:
         return tuple(parts)
 
     def public(self, text, *, live=False):
-        return protect(text, self.guard, live) if self.box or self.bubble else text
+        if live and self.chat and (self.muted or self.chat.prefs["allow"]):
+            return ""
+        return protect(text, self.guard, live) if self.box or self.bubble or self.chat else text
 
     @property
     def sid(self):
@@ -164,6 +172,8 @@ class Joint:
     def instruction(self):
         hint = getattr(self.heart, "instruction", self.heart)
         parts = [hint]
+        if self.chat:
+            parts.append(self.chat.instruction)
         if self.box:
             parts.append(self.box.instruction)
         if self.bubble:
@@ -187,7 +197,18 @@ class Joint:
         box_reason = ""
         self.change = self.keep = None
         self.shared = self.action = None
-        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps)
+        chats = []
+        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats)
+        self.decision = self.chat.parse(chats[0]) if self.chat and len(chats)==1 else None
+        if self.muted or self.decision == "禁言":
+            face = trace_inline.split(safe)[0].strip()
+            if choices.expressive(face):
+                return face
+            self.decision = None
+            if self.muted:
+                return "🤐"
+        if self.chat:
+            safe = self.public(safe)
         if self.box or self.bubble:
             safe = self.public(safe)
             if any(phrase in part for phrase in self.guard[1:] for part in notes + thoughts + [self.candidate or ""]):
@@ -238,6 +259,9 @@ class Joint:
         return trace_inline.split(safe)[0]
 
     def commit(self, reply, db=None):
+        decision, self.decision = self.decision, None
+        if self.chat and decision:
+            choices.commit(self.chat, decision, reply, db)
         candidate, self.candidate = self.candidate, None
         shared, self.shared = self.shared, None
         action, self.action = self.action, None
@@ -257,8 +281,11 @@ class Joint:
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = pending = box = bubble = None
+    plan = offer = pending = box = bubble = chat = None
     if provider == "api" or native:
+        chat = await asyncio.to_thread(choices.offer, path, sid, mid, native)
+        if chat and chat.prefs["muted"]:
+            return Joint(chat, "", chat=chat)
         plan = await room.prepare(path, sid, mid, native)
         offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
         existing = plan or offer
@@ -269,5 +296,8 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
     if provider == "api" or native:
         bubble = await asyncio.to_thread(bubbles.offer, path, sid, mid, native, joint.nonce if joint else None)
         joint = joint or bubble
+        if chat and joint:
+            chat.nonce = joint.nonce
+        joint = joint or chat
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
-    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble) if joint else hint
+    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble, chat=chat) if joint else hint

@@ -277,6 +277,19 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("OTHER-WINDOW", str(self.requests[-1]))
         self.assertEqual(self.select("paused", "", 2)["target"]["mode"], "paused")
 
+    async def test_continuation_only_reaches_selected_wake_and_is_consumed(self):
+        from backend import chat_choices as choices
+        with wake.connection(self.relay, True) as db:
+            v = choices.state(db, SID)
+            latest = db.execute("SELECT max(id) FROM messages WHERE json_extract(meta,'$.api_session')=?", (SID,)).fetchone()[0]
+            v.update(follow=True, anchor=latest)
+            choices.store(db, SID, v)
+        await self.run_wake()
+        self.assertEqual(len(self.outgoing()), 1)
+        self.assertIn("续话标记", str(self.requests[1]))
+        self.assertFalse(choices.settings(self.relay, dict(sid=SID, op="get"))["pending"])
+        self.assertNotIn("续话标记", str(self.outgoing()))
+
     async def test_native_delivery_real_app_server_and_dedup(self):
         await self.run_wake()
         self.assertEqual(len(self.requests), 2)

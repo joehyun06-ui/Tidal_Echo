@@ -239,6 +239,8 @@ def authorize(db, t, model, message):
     row = db.execute("SELECT * FROM web_codex_wake_runs WHERE run=?", (t["run_id"],)).fetchone()
     check(row and row["proof"] == proof(t, model, message) and json.loads(row["ticket"]) == t)
     if row["message_id"] is None:
+        from . import chat_choices
+        check(chat_choices.valid(db, t["pref"]["sid"], t["run_id"]))
         check(row["expires"] >= time.time())
         verify(db, t)
     return row["message_id"]
@@ -274,6 +276,8 @@ def deliver(path, body):
             "INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'out','reply',?,?)",
             (ts, body["message"], dump(meta)),
         ).lastrowid
+        from . import chat_choices
+        chat_choices.on_delivery(db, path, sid, t["run_id"])
         db.execute("UPDATE web_codex_wake_runs SET message_id=? WHERE run=?", (mid, t["run_id"]))
         return mid, {
             "id": mid,
@@ -293,6 +297,9 @@ def save_note(path, t, offer, item):
 
 
 def install_relay(relay):
+    from . import chat_choices
+    chat_choices.install(relay)
+
     @relay.app.api_route("/app/nest/wake", methods=["GET", "POST"])
     async def preference(request: Request):
         relay.check_auth(request)
@@ -421,6 +428,8 @@ async def decide(runtime, authority, body):
         if body["streak"] < 2:
             from . import web_blackbox
             context["_gentle_longing"] = await asyncio.to_thread(web_blackbox.wake, path, sid, "codex", s["last"])
+        from . import chat_choices
+        context["_follow"] = await asyncio.to_thread(chat_choices.plan, path, sid, s["last"], t["run_id"])
         messages = worker._build_model_messages(context, config, sinus_wake.WakeState(), persona=persona)
         guidance = "\n".join(m["content"] for m in messages if m["role"] == "developer")
         prompt = (

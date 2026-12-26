@@ -181,8 +181,13 @@ def complete_codex_web_generation(
                 return {"message": existing, "duplicate": True}
             from .web_model_routing import receipt
             from .web_voice_reply import mark
+            from . import chat_choices
+            quiet = chat_choices.state(conn, api_session)["muted"]
+            if quiet and not chat_choices.expressive(text):
+                text = "🤐"
             text = web_stickers.finalize(path, text, source_meta, meta)
-            mark(conn, source_meta, meta, text)
+            if not quiet:
+                mark(conn, source_meta, meta, text)
             route_receipt = receipt(source_meta)
             if route_receipt:
                 meta["model_route"] = route_receipt

@@ -203,7 +203,9 @@ async def dispatch(worker, job_id, session, text, persona, inline):
         worker.chat_mcp.private_nonce = inline.guard
         if progress is not None:
             progress.private_threads.add(child["thread_id"])
-            if (inline.box or inline.bubble) and hasattr(progress, "mood_guards"):
+            if inline.chat and (inline.muted or inline.chat.prefs["allow"]):
+                progress.held_threads.add(child["thread_id"])
+            if (inline.box or inline.bubble or inline.chat) and hasattr(progress, "mood_guards"):
                 progress.mood_guards[child["thread_id"]] = inline.guard
     try:
         from .web_handoff import codex_input
@@ -231,5 +233,6 @@ async def dispatch(worker, job_id, session, text, persona, inline):
                         if key[0] == child["thread_id"]:
                             progress.turns.pop(key, None)
                     progress.private_threads.discard(child["thread_id"])
+                    getattr(progress, "held_threads", set()).discard(child["thread_id"])
                     getattr(progress, "mood_guards", {}).pop(child["thread_id"], None)
     return True

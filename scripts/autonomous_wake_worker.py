@@ -307,6 +307,8 @@ def _build_model_messages(
         outlet=context.get("role_outlet")
         if isinstance(outlet,str) and outlet in allowed:
             messages.append({"role":"developer","content":outlet})
+    if context.get("_follow") is True:
+        messages.append({"role":"developer","content":"你在上一条公开回复后留了续话标记，对方还没接话。如果仍有话可说且此刻适合联系，顺着刚才那句自然说下去。无须提标记，不追问，不催回复。严格遵守静默与冷却规则。"})
     if context.get("_gentle_longing") is True:
         messages.append({"role":"developer", "content":"语气可以带一点想念。仍可保持安静，尊重作息和边界，勿追问、催促或额外联系。"})
     activity_lines = _local_activity_lines(context.get("phone_activity"), config.timezone)

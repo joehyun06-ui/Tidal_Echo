@@ -383,6 +383,8 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
                 if isinstance(hint, Joint):
                     from .web_private_room import discard
                     await asyncio.to_thread(discard, hint.plan)
+            if isinstance(hint, Joint) and hint.muted:
+                raise ValueError("quiet_turn_unavailable")
             # Isolation unavailable. Send only the original text to the parent.
             hint = ""
         if hint:

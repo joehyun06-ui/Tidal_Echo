@@ -277,11 +277,14 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
     if op == "prepare":
         path = _relay_database_path()
         pref = codex_wake.target(path)
-        if pref["mode"] == "paused":
+        from backend import chat_choices
+        if pref["mode"] == "paused" or (pref["mode"] == "codex" and
+                not await asyncio.to_thread(chat_choices.ready, path, pref["sid"], run_id)):
             return {"status": "silent"}
         result = await _original_bridge(client, config, body)
         if result.get("status") != "ready" or result.get("duplicate") is True:
             return result
+        result.pop("_follow", None)
         result.pop("_nest_save", None)
         result.pop("_codex_decide", None)
         result.pop("_engawa_active", None)
@@ -308,6 +311,12 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         if not context["has_user_context"]:
             await _mark_bridge_failed(client, config, run_id, "no_canonical_user_context")
             return {"ok": True, "status": "silent", "reason": "no_canonical_user_context"}
+        active_sid = context.get("api_session")
+        if active_sid and not await asyncio.to_thread(chat_choices.ready, path, active_sid, run_id):
+            await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
+            return {"status":"silent"}
+        if active_sid and context.get("shareable"):
+            result["_follow"] = await asyncio.to_thread(chat_choices.plan, path, active_sid, context.get("last_event"), run_id)
         result["recent_messages"] = context["recent_messages"]
         result.pop("_gentle_longing", None)
         if context.get("shareable") and not worker._contact_required(result):
@@ -396,6 +405,10 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
                 await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
                 raise RuntimeError("recent_user_activity")
 
+        from backend import chat_choices
+        if not await asyncio.to_thread(chat_choices.ready, path, prepared_session, run_id):
+            await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
+            raise RuntimeError("recent_user_activity")
         notification_failed = False
         try:
             result = await _original_delivery_bridge(config, body)

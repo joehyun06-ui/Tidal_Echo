@@ -195,6 +195,9 @@ class Store:
     def accept(self, session_id, text, meta):
         """Reserve both canonical input and job in one transaction, before dispatch."""
         with self.db() as conn:
+            from . import chat_choices
+            if not chat_choices.accepts(conn, session_id, text, meta.get("attachments") or meta.get("_gt_ticket") or meta.get("_call")):
+                raise ApiGenerationError("emoji_only", 409)
             self._expire_queue(conn, session_id)
             if conn.execute("SELECT 1 FROM api_web_closed_sessions WHERE session_id=?", (session_id,)).fetchone():
                 raise ApiGenerationError("generation_not_found", 404)
@@ -290,9 +293,14 @@ class Store:
                 from .web_model_routing import receipt
                 source_meta = json.loads(source["meta"])
                 from . import web_stickers
+                from . import chat_choices
+                quiet = chat_choices.state(conn, sid)["muted"]
+                if quiet and not chat_choices.expressive(text):
+                    text = "🤐"
                 text = web_stickers.finalize(self.path, text, source_meta, meta)
-                from .web_voice_reply import mark
-                mark(conn, source_meta, meta, text)
+                if not quiet:
+                    from .web_voice_reply import mark
+                    mark(conn, source_meta, meta, text)
                 route_receipt = receipt(source_meta)
                 if route_receipt:
                     meta["model_route"] = route_receipt

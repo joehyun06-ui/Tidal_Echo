@@ -540,7 +540,8 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             from backend.autonomous_wake_session_guard import AutonomousWakeSessionError, selected_wake_version
             conn.execute("BEGIN IMMEDIATE")
             sid = meta.get("api_session", "")
-            if selected_wake_version(conn, sid) != sid:
+            from backend import chat_choices
+            if selected_wake_version(conn, sid) != sid or not chat_choices.valid(conn, sid, meta.get("autonomous_wake_run_id")):
                 raise AutonomousWakeSessionError("active_session_changed")
         # API inputs use Store.accept. Only a fresh, context-admitted Web input
         # for the native path can consume a pending single-message selection here.
@@ -548,11 +549,16 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
                 and meta.get("source") == "relay" and meta.get("api_session") and "web_context_v1" in meta):
             from backend.web_model_routing import attach
             conn.execute("BEGIN IMMEDIATE")
+            from backend import chat_choices
+            if not chat_choices.accepts(conn, meta["api_session"], text, ticket or meta.get("attachments") or meta.get("_call")):
+                raise HTTPException(409, detail="emoji_only")
             meta = attach(conn, meta["api_session"], text, meta, "codex")
         cur = conn.execute(
             "INSERT INTO messages (ts, direction, kind, text, meta) VALUES (?,?,?,?,?)",
             (ts, direction, kind, text, json.dumps(meta, ensure_ascii=False)),
         )
+        if direction == "out" and meta.get("source") == "autonomous_wake":
+            chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
         if ticket is not None:
             from backend import web_handoff
             try:
@@ -2721,6 +2727,11 @@ async def app_send(request: Request):
     text = (body.get("text") or "").strip()
     attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
     api_session = str(body.get("api_session") or body.get("session_id") or "").strip()
+    if api_session:
+        from backend import chat_choices
+        if await asyncio.to_thread(chat_choices.muted, DB_PATH, api_session) and (
+                attachments or "call" in body or "handoff" in body or not chat_choices.expressive(text)):
+            raise HTTPException(409, detail="emoji_only")
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
