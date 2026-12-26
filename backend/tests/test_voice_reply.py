@@ -237,6 +237,45 @@ class VoiceReply(unittest.IsolatedAsyncioTestCase):
         await self.wait()
         self.assertFalse(self.calls)
 
+    def test_note_placement_is_bounded_and_conservative(self):
+        place = vr.web_voice_scene.placement
+        self.assertEqual(place("请在右耳轻声说", "Good night."),
+                         {"kind": "sleep", "side": "right"})
+        self.assertEqual(place("在左耳说", "I will whisper in your right ear.")["side"], "left")
+        self.assertEqual(place("绕到另一只耳朵，退开", "Listen."),
+                         {"kind": "around", "side": "auto", "away": True})
+        self.assertEqual(place("用语音回我", "我从身后抱紧你。"),
+                         {"kind": "behind", "side": "auto", "effect": "cloth"})
+        self.assertEqual(place("用语音回我", "我给你一个晚安吻。")["effect"], "kiss")
+        self.assertNotIn("effect", place("用语音回我", "亲你一下。"))
+        for line in ("早安。", "不要靠近。", "别亲你一下。", "Would you like a kiss?",
+                     "I will never kiss you.", "I won't kiss you.", "左耳疼吗？",
+                     "“抱紧你”是什么意思？", "[右耳] hello"):
+            self.assertIsNone(place("给我发语音", line))
+        self.assertIsNone(place("原样读", "Good night."))
+
+    async def test_saved_notes_expose_only_enum_hints_on_authenticated_status(self):
+        self.enable()
+        for sid, body, kind, side in (("s", "I will hold you close.", "hug", "auto"),
+                                      ("c", "Close your eyes.", "sleep", "left")):
+            question = "用语音回我，今晚的示例" if sid == "s" else "给我发语音，在左耳说"
+            parent, _ = self.message(question, sid)
+            reply = self.complete(parent, sid, body)["message"]
+            await self.wait()
+            count = len(self.calls)
+            mid = reply["id"]
+            view = self.fetch(mid, sid)
+            self.assertEqual((view["scene"]["kind"], view["scene"]["side"]), (kind, side))
+            self.assertNotIn("scene", reply["meta"])
+            self.assertNotIn(body, str(view))
+            self.assertNotIn("今晚的示例", str(view))
+            self.assertEqual(self.fetch(mid, sid), view)
+            self.assertEqual(self.fetch(mid, sid, "play"), SOUND)
+            self.fetch(mid, "wrong-session", code=404)
+            self.fetch(mid, sid, code=400, scene={"kind": "close"})
+            self.assertEqual(len(self.calls), count)
+        self.assertEqual(len(self.calls), 2)
+
     async def test_one_voice_note_uses_original_language_and_replays_locally(self):
         self.enable()
         cfg = {**CFG, "voice_en": "ExampleEnglish0001", "voice_zh": "ExampleChinese0002"}

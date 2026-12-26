@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import web_voice_performance as performance
+from . import web_voice_scene
 
 # Only whole first-person requests and imperatives qualify. No model decides
 # whether to spend credit, and examples, reported speech and negation fail shut.
@@ -285,7 +286,7 @@ def source_for(db, mid, sid, *, replay=False):
     if type(rev) is not int or rev < 1:
         return None
     tone = None if replay else performance.direction(source["text"])
-    return int(parent), rev, stamp, spoken(row["text"]), tone
+    return int(parent), rev, stamp, spoken(row["text"]), tone, source["text"]
 
 
 def claim(path, mid, sid):
@@ -296,7 +297,7 @@ def claim(path, mid, sid):
         source = source_for(db, mid, sid)
         if not source:
             return None
-        parent, rev, stamp, text, direction = source
+        parent, rev, stamp, text, direction, _ = source
         if not text or not 0 <= time.time() - stamp < MAX_WAIT or revision(db) != rev:
             return None
         row = el.state(db)
@@ -412,7 +413,7 @@ def read(path, data):
         el.require(active, "voice_off", 403)
         source = source_for(db, mid, sid, replay=True)
         el.require(source, "unavailable", 404)
-        parent, requested_revision, stamp, _, _ = source
+        parent, requested_revision, stamp, spoken_text, _, request = source
         row = None
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='web_voice_clips'"
@@ -431,11 +432,16 @@ def read(path, data):
         if status == "pending" and time.time() - stamp >= MAX_WAIT:
             status = "failed"
         if data["action"] == "status":
-            return {
+            result = {
                 "ok": True,
                 "status": status,
                 "seconds": row["seconds"] if row else None,
             }
+            if status == "ready":
+                scene = web_voice_scene.placement(request, spoken_text)
+                if scene:
+                    result["scene"] = scene
+            return result
         el.require(status == "ready", "unavailable", 409)
         audio = el.cipher(el.key_file(path)).decrypt(row["clip"])
     el.current(path, active)
