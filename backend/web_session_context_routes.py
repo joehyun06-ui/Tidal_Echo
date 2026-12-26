@@ -13,6 +13,9 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_loop(app, legacy, integration)
     web_world_routes.install_loop(app, legacy, integration, runtime=runtime, api=api)
+    if runtime is not None and getattr(legacy, "RELAY_DB", None):
+        from . import night_ferry_worker
+        night_ferry_worker.install_loop(app, legacy, integration, runtime, api)
     from . import web_relationship_routes, web_moment_routes, web_private_room_routes
     web_relationship_routes.install_loop(app, legacy, integration)
     web_moment_routes.install_loop(app, legacy)
@@ -116,6 +119,8 @@ def install_relay(relay):
         web_watch.install(relay)
         from . import web_journal
         web_journal.install(relay)
+        from . import night_ferry
+        night_ferry.install_relay(relay)
         from . import web_handoff
         web_handoff.install(relay)
         from . import web_blackbox
