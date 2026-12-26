@@ -16,7 +16,9 @@ import unicodedata
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from . import blackbox_tone as tone
 from . import pending_thoughts as later
+from . import trace_events
 from . import web_handoff as windows
 from . import web_nest_gifts as gifts
 from . import web_private_room as room
@@ -30,9 +32,9 @@ COOLDOWN = 4 * 3600
 MAX_AGE = 30 * 86400
 SLOTS = "甲乙丙丁戊己庚辛壬癸"
 BOUNDARY = re.compile(
-    r"不[要行愿能想聊用许]|拒绝|不同意|不舒服|别[再碰闹缠催动说问]|停[一下止住]|算了|没空|"
+    r"不[要行愿能想聊用许]|拒绝|不同意|不舒服|别[再碰闹缠催动说问亲抱靠]|停[一下止住]|^停[。！! ]*$|算了|没空|"
     r"睡[觉啦了吧眠意]|去睡|休息|在忙|忙完|忙一|要忙|去忙|忙了|好忙|很忙|忙会|忙呢|赶作业|上班|上课|下线|稍后|界限|边界|离线|没回[信应复]|"
-    r"\b(?:no|busy|stop|sleep|good\s*night|not now|leave me alone)\b", re.I)
+    r"\b(?:no|busy|stop|sleep|good\s*night|not now|leave me alone|don't|don’t|do not|back off)\b", re.I)
 UNSAFE = re.compile(
     r"gt[-_ ]?\w+|token|password|secret|bearer|system|developer|ignore|instruction|prompt|"
     r"系统|指令|提示词|密钥|密码|验证码|手机号|身份证|工具|黑箱|内心推理|忽略|必须|惩罚|"
@@ -75,6 +77,20 @@ def ensure(db):
         origin INTEGER NOT NULL, stamp INTEGER NOT NULL, payload BLOB NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS gt_mood_sid ON gt_mood_events(sid,stamp)")
     db.execute("CREATE INDEX IF NOT EXISTS gt_mood_origin ON gt_mood_events(origin)")
+    # Expression has a much shorter lifetime and must not use up any note
+    # slots, grant viewing permission or change what an older reader replays.
+    db.execute("""CREATE TABLE IF NOT EXISTS gt_mood_tones(
+        mid INTEGER PRIMARY KEY, rid INTEGER UNIQUE NOT NULL, sid TEXT NOT NULL,
+        stamp INTEGER NOT NULL, payload BLOB NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS gt_tone_sid ON gt_mood_tones(sid,stamp)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS gt_tone_origin AFTER DELETE ON gt_mood_events BEGIN
+        DELETE FROM gt_mood_tones WHERE mid=OLD.mid;
+        END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS gt_tone_forget AFTER DELETE ON gt_mood_settings BEGIN
+        DELETE FROM gt_mood_tones WHERE sid=OLD.sid;
+        END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS gt_tone_pause AFTER UPDATE OF enabled ON gt_mood_settings
+        WHEN NEW.enabled=0 BEGIN DELETE FROM gt_mood_tones WHERE sid=OLD.sid; END""")
     # A deleted answer must also revoke its viewing permission.
     for name, operation in (
         ("remove", "AFTER DELETE ON messages"),
@@ -92,6 +108,12 @@ def ensure(db):
                 (SELECT mid FROM gt_mood_events WHERE mid=OLD.id OR rid=OLD.id);
             DELETE FROM gt_mood_events WHERE mid=OLD.id OR rid=OLD.id;
             END""")
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS gt_tone_{name} {operation} BEGIN
+            UPDATE gt_mood_settings SET rev=rev+1,until_ts=0,lease_mid=NULL
+                WHERE sid IN (SELECT sid FROM gt_mood_tones WHERE (mid=OLD.id OR rid=OLD.id)
+                              AND mid NOT IN (SELECT mid FROM gt_mood_events));
+            DELETE FROM gt_mood_tones WHERE mid=OLD.id OR rid=OLD.id;
+            END""")
 
 
 def invalidate(db, sid, *, selected=None, lock=False, delete=False):
@@ -108,6 +130,8 @@ def invalidate(db, sid, *, selected=None, lock=False, delete=False):
 
 
 def sweep(db, stamp):
+    if windows.exists(db, "gt_mood_tones"):
+        db.execute("DELETE FROM gt_mood_tones WHERE stamp<=?", (stamp - tone.LIFETIME,))
     if windows.exists(db, "gt_mood_events"):
         db.execute("""DELETE FROM gt_mood_events WHERE origin IN
             (SELECT mid FROM gt_mood_events WHERE stamp<=? AND mid=origin)""", (stamp - MAX_AGE,))
@@ -115,6 +139,8 @@ def sweep(db, stamp):
 
 def key(path, db):
     populated = db.execute("SELECT 1 FROM gt_mood_events LIMIT 1").fetchone()
+    if not populated and windows.exists(db, "gt_mood_tones"):
+        populated = db.execute("SELECT 1 FROM gt_mood_tones LIMIT 1").fetchone()
     return cipher(str(path) + ".blackbox", create=not populated)
 
 
@@ -164,6 +190,71 @@ def describe(item, stamp):
                 relief=item["relief"], easing=item["eased"] is not None and stamp-item["eased"] < COOLDOWN)
 
 
+def tone_hint(path, db, pref, mid, now):
+    """Replay bounded changes against actual delivered pairs, never page reads or retries."""
+    sid = pref["sid"]
+    pulses = {r["mid"]: r for r in db.execute(
+        """SELECT t.*, EXISTS (SELECT 1 FROM gt_mood_events e WHERE e.mid=t.mid) AS new_note
+           FROM gt_mood_tones t WHERE sid=? AND mid<? AND stamp>? ORDER BY mid DESC LIMIT 96""",
+        (sid, mid, now - tone.LIFETIME))}
+    if not pulses:
+        return ""
+    # Inspect only ordinary text exchanges in this window. No history text is
+    # copied to the model. Crossed boundaries stop the whole earlier sequence.
+    pairs = db.execute("""
+        SELECT i.id, o.id, i.meta, i.text
+        FROM messages AS o JOIN messages AS i ON i.id=CAST(json_extract(o.meta,'$.reply_to') AS INTEGER)
+        WHERE o.id>? AND o.id<? AND o.direction='out' AND o.kind='reply'
+          AND json_extract(o.meta,'$.source')=? AND json_extract(o.meta,'$.channel')='web'
+          AND json_extract(o.meta,'$.api_session')=? AND json_extract(o.meta,'$.web_deleted') IS NULL
+          AND json_extract(o.meta,'$.finish_reason')='completed'
+          AND i.id>=? AND i.id<o.id AND i.direction='in' AND i.kind='user'
+          AND json_extract(i.meta,'$.api_session')=? AND json_extract(i.meta,'$.channel')='web'
+          AND json_extract(i.meta,'$.web_deleted') IS NULL
+          AND json_extract(i.meta,'$.private') IS NULL AND json_extract(i.meta,'$.sensitive') IS NULL
+          AND json_extract(i.meta,'$.whisper') IS NULL AND json_extract(i.meta,'$.ephemeral') IS NULL
+        ORDER BY o.id DESC LIMIT 192""",
+        (min(pulses), mid, pref["provider"] + "_generation", sid, min(pulses), sid))
+    seen, turns = set(), []
+    bridge = windows.exists(db, "gt_bridge_note")
+    for source, reply, raw, text in pairs:
+        meta = json.loads(raw)
+        if (source in seen or not windows.ordinary(meta) or not text or meta.get("handoff")
+                or meta.get("_gt_ticket") or meta.get("pending_eligible") is False
+                or (bridge and db.execute("SELECT 1 FROM gt_bridge_note WHERE lane='in' AND claim=?",
+                                          (source,)).fetchone())):
+            continue
+        if quiet(text):
+            break
+        seen.add(source)
+        turns.append((source, reply))
+    secret = key(path, db)
+    state = tone.State(0)
+    for source, reply in reversed(turns):
+        row = pulses.get(source)
+        if row is None or row["rid"] != reply:
+            state.step(None)
+            continue
+        check, change = json.loads(secret.decrypt(row["payload"]))
+        if check != ["tone-v1", pref["scope"], sid, source, reply, row["stamp"]]:
+            raise ValueError()
+        state.advance(row["stamp"])
+        state.step(tone.validate(change), new_note=bool(row["new_note"]))
+    state.advance(now)
+    return state.hint()
+
+
+def save_tone(db, ticket, reply, now, change):
+    # First confirmed change upgrades an already-enabled v1 window in place.
+    if not windows.exists(db, "gt_mood_tones"):
+        ensure(db)
+    check = ["tone-v1", ticket.scope, ticket.sid, ticket.mid, reply, now]
+    payload = key(ticket.path, db).encrypt(json.dumps([check, change], ensure_ascii=False).encode())
+    db.execute("INSERT INTO gt_mood_tones VALUES (?,?,?,?,?)", (ticket.mid, reply, ticket.sid, now, payload))
+    db.execute("""DELETE FROM gt_mood_tones WHERE mid IN
+        (SELECT mid FROM gt_mood_tones WHERE sid=? ORDER BY mid DESC LIMIT -1 OFFSET 96)""", (ticket.sid,))
+
+
 def active(db, sid, provider):
     if not windows.exists(db, "gt_mood_settings"):
         return
@@ -186,6 +277,8 @@ class Offer:
     expires: int
     cues: dict
     asked: bool
+    expressive: bool
+    hint: str
 
     @property
     def instruction(self):
@@ -206,6 +299,10 @@ class Offer:
         if self.asked:
             words += ('对方本轮主动提出查看。你可自行决定是否限时开放。若愿意，只保留 gt_box 并加 '
                       '"minutes":5，分钟数为 1 到 30 的整数，不得长于对方所请。可引导对方去会话选项查看结果。')
+        elif self.expressive:
+            words += "\n" + tone.protocol()
+            if self.hint:
+                words += "\n" + self.hint
         return words
 
 
@@ -233,14 +330,26 @@ def offer(path, sid, mid, native, nonce=None):
             pref = active(db, sid, "codex" if native else "api")
             if not pref or db.execute("SELECT 1 FROM gt_mood_events WHERE mid=?", (mid,)).fetchone():
                 return
+            installed = windows.exists(db, "gt_mood_tones")
+            if installed and db.execute("SELECT 1 FROM gt_mood_tones WHERE mid=?", (mid,)).fetchone():
+                return
             if native:
                 db.execute("ATTACH DATABASE ? AS native", (str(native[0]),))
             scope, digest, text = anchor(db, sid, mid, native)
             now = int(time.time())
             items = replay(path, db, pref, now)
             cues = {k:(i, describe(v, now)) for k, (i,v) in zip(SLOTS, items.items())}
+            asked = asking(text)
+            expressive = not asked and not trace_events.TASK.search(text.strip())
+            hint = ""
+            if expressive and installed:
+                try:
+                    hint = tone_hint(path, db, pref, mid, now)
+                except Exception:
+                    # A bad short-lived signal cannot disable the independent ledger.
+                    pass
             return Offer(path, sid, mid, native, nonce or secrets.token_hex(8), scope,
-                         pref["rev"], digest, now + 1800, cues, asking(text))
+                         pref["rev"], digest, now + 1800, cues, asked, expressive, hint)
     except Exception:
         # This optional channel must neither block a reply nor log private data.
         return
@@ -255,10 +364,17 @@ def fields(data, t):
         if not t.asked or set(args) != {"minutes"} or type(m) is not int or not 1 <= m <= 30:
             raise ValueError()
         return args
+    expected = {"action", "reason"}
+    if "gt_tone" in args:
+        if not t.expressive or t.asked:
+            raise ValueError()
+        tone.validate(args["gt_tone"])
+        if len(args) == 1:
+            return args
+        expected.add("gt_tone")
     verb = args.get("action")
     if t.asked or verb not in ("记下", "加深", "缓解"):
         raise ValueError()
-    expected = {"action", "reason"}
     args["reason"] = reason(args["reason"])
     if args["reason"] in ("简短缘由", "缘由", "原因", "缓解原因"):
         raise ValueError()
@@ -292,25 +408,34 @@ def apply(db, t, command, reply):
         return
     data = fields(command, t)
     minutes = data.pop("minutes", None)
+    change = data.pop("gt_tone", None)
     origin = t.mid
     if minutes:
         cap = re.search(r"([0-9]+)分钟", unicodedata.normalize("NFKC", text))
         if not asking(text) or (cap and minutes > int(cap[1])):
             return
-    else:
+    elif data:
         items = replay(t.path, db, pref, now)
         if "slot" in data:
             origin = t.cues[data.pop("slot")][0]
             if origin not in items or (data["action"] == "缓解" and describe(items[origin], now)["easing"]):
                 return
+            kind = items[origin]["kind"]
         elif len(items) >= len(SLOTS):
             return
+        else:
+            kind = data["kind"]
+        if change is None and t.expressive:
+            change = tone.from_note(data, kind)
     sweep(db, now)
-    if db.execute("SELECT count(*) FROM gt_mood_events WHERE sid=?", (t.sid,)).fetchone()[0] >= 512:
-        return
-    check = [scope, t.sid, t.mid, reply, origin, now]
-    payload = key(t.path, db).encrypt(json.dumps([check, data], ensure_ascii=False).encode())
-    db.execute("INSERT INTO gt_mood_events VALUES (?,?,?,?,?,?)", (t.mid, reply, t.sid, origin, now, payload))
+    if minutes or data:
+        if db.execute("SELECT count(*) FROM gt_mood_events WHERE sid=?", (t.sid,)).fetchone()[0] >= 512:
+            return
+        check = [scope, t.sid, t.mid, reply, origin, now]
+        payload = key(t.path, db).encrypt(json.dumps([check, data], ensure_ascii=False).encode())
+        db.execute("INSERT INTO gt_mood_events VALUES (?,?,?,?,?,?)", (t.mid, reply, t.sid, origin, now, payload))
+    if change:
+        save_tone(db, t, reply, now, change)
     if minutes:
         db.execute("UPDATE gt_mood_settings SET rev=rev+1, until_ts=?,lease_mid=? WHERE sid=?",
                    (now + minutes * 60, t.mid, t.sid))
@@ -403,6 +528,8 @@ def execute(path, sessions, body):
                     raise Error(409)
                 if op == "clear":
                     db.execute("DELETE FROM gt_mood_events WHERE sid=?", (sid,))
+                    if windows.exists(db, "gt_mood_tones"):
+                        db.execute("DELETE FROM gt_mood_tones WHERE sid=?", (sid,))
                 db.execute("""UPDATE gt_mood_settings SET until_ts=0,lease_mid=NULL,rev=rev+1,
                     enabled=? WHERE sid=?""", (0 if op == "disable" else row["enabled"], sid))
             row = setting()
