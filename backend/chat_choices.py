@@ -74,10 +74,20 @@ def store(db, sid, v):
                (sid,v["follow"],v["allow"],v["muted"],v["rev"],v["anchor"]))
 
 
+def history_status(db, sid):
+    # Current status, never a message attribute or part of the model's history.
+    v = state(db, sid)
+    if not v["rev"]:
+        return {}
+    return {"chat_choices": {name: v[name] for name in ("muted", "allow", "rev")}}
+
+
 def settings(path, q):
     sid, op = q.get("sid"), q.get("op")
     check(isinstance(sid, str) and SID.fullmatch(sid))
-    with room.transaction(path) as db:
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN" if op == "get" else "BEGIN IMMEDIATE")
         check(windows.selected(db, sid), "unavailable", 409)
         v = state(db, sid)
         if op == "get":
@@ -235,11 +245,14 @@ def on_delivery(db, path, sid, run):
 
 
 def install(relay):
-    @relay.app.post("/app/nest/chat-choices")
+    @relay.app.api_route("/app/nest/chat-choices", methods=["GET", "POST"])
     async def control(request: Request):
         async def action():
             check(request.headers.get("authorization","").startswith("Bearer "), "unauthorized", 401)
             relay.check_auth(request)
+            if request.method == "GET":
+                check(list(request.query_params) == ["sid"])
+                return await asyncio.to_thread(settings, relay.DB_PATH, {"op":"get", "sid":request.query_params["sid"]})
             check(not request.query_params and request.headers.get("content-type","").split(";")[0]=="application/json")
             return await asyncio.to_thread(settings,relay.DB_PATH,await body_of(request,1024))
         return await run(action)

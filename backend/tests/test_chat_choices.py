@@ -43,7 +43,10 @@ class API(unittest.IsolatedAsyncioTestCase):
             uri="/app/nest/chat-choices"
             self.assertEqual((await client.post(uri, json=q)).status_code, 401)
             client.headers["authorization"]="Bearer local"
-            r=await client.post(uri,json=q)
+            r=await client.get(uri,params={"sid":"s"})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json(),(await client.post(uri,json=q)).json())
+            self.assertEqual((await client.get(uri,params={"sid":"s","op":"muted"})).status_code,400)
             self.assertIn("no-store",r.headers["cache-control"])
             self.assertFalse(any(r.json()[k] for k in ("muted","follow","allow","pending")))
             self.assertEqual((await client.post(uri,json=dict(q,anchor=44))).status_code,400)
