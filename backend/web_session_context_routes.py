@@ -110,6 +110,8 @@ def install_relay(relay):
         web_circle.install(relay)
         from . import web_watch
         web_watch.install(relay)
+        from . import web_journal
+        web_journal.install(relay)
         from . import web_handoff
         web_handoff.install(relay)
         from . import web_blackbox
@@ -202,6 +204,11 @@ def install_relay(relay):
         message = await original(text, attachments=attachments, api_session=api_session, existing_message=existing_message, route=route, extra_meta=extra_meta)
         if grant and isinstance(message,dict):
             listening.controller.admit(api_session,message.get('id'),grant)
+        if (route and existing_message is None and api_session and isinstance(message,dict)
+                and extra_meta and extra_meta.get(context.META_KEY) and extra_meta.get('client_request_id')
+                and not attachments and not extra_meta.get('_gt_ticket') and not extra_meta.get('_call')
+                and getattr(relay,'DB_PATH',None)):
+            web_journal.admit(relay.DB_PATH,api_session,message.get('id'),text)
         return message
     relay.dispatch_human_message = dispatch
     relay._WEB_SESSION_CONTEXT_INSTALLED = True
