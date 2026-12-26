@@ -220,6 +220,9 @@ def plan(path, sid, last, run_id):
 
 
 def valid(db, sid, run_id):
+    from .wake_attention import delivery_valid
+    if not delivery_valid(db, sid, run_id):
+        return False
     v = state(db,sid)
     if v["muted"]:
         return False

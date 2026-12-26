@@ -205,7 +205,7 @@ async def dispatch(worker, job_id, session, text, persona, inline):
             progress.private_threads.add(child["thread_id"])
             if inline.chat and (inline.muted or inline.chat.prefs["allow"]):
                 progress.held_threads.add(child["thread_id"])
-            if (inline.box or inline.bubble or inline.chat) and hasattr(progress, "mood_guards"):
+            if (inline.box or inline.bubble or inline.chat or inline.wake) and hasattr(progress, "mood_guards"):
                 progress.mood_guards[child["thread_id"]] = inline.guard
     try:
         from .web_handoff import codex_input

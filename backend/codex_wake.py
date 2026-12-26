@@ -16,7 +16,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from . import autonomous_wake_session_guard as guard
-from . import web_nest_gifts, web_worlds
+from . import web_nest_gifts, web_worlds, wake_attention
 from .web_world_routes import body_of, run
 from .web_worlds import check, dump, keys, number
 
@@ -73,12 +73,13 @@ def pin(sid):
 
 def settings(path, data=None):
     from .web_session_fork import ForkError
-    from . import daybook, engawa
+    from . import daybook, engawa, wake_attention
 
     with connection(path, data is not None) as db:
         pref = selection(db)
         option = data is not None and "surf" in data
-        if data is not None and not option:
+        attention = data is not None and "attention" in data
+        if data is not None and not (option or attention):
             keys(data, "mode", "sid", "rev")
             check(number(data["rev"]) == pref["rev"], "changed", 409)
             mode, sid = data["mode"], data["sid"]
@@ -98,7 +99,8 @@ def settings(path, data=None):
             )
             pref = selection(db)
         return {"target": pref, "enabled": os.environ.get("AUTONOMOUS_WAKE_ENABLED") == "true",
-                "surf_ready": engawa.enabled(), **daybook.surf(db, data if option else None)}
+                "surf_ready": engawa.enabled(), **daybook.surf(db, data if option else None),
+                **wake_attention.settings(db, data if attention else None)}
 
 
 def digest(*parts):
@@ -160,6 +162,7 @@ def snapshot(db, pref, floor):
     ).fetchall()
     check(rows and rows[0]["direction"] == "out")
     latest_user = None
+    zone = ""
     history = []
     for r in rows:
         m = json.loads(r["meta"])
@@ -176,6 +179,7 @@ def snapshot(db, pref, floor):
                 break
             if latest_user is None:
                 latest_user = datetime.fromisoformat(r["ts"])
+                zone = wake_attention.timezone_of(m)
         elif not (
             m.get("autonomous") is True
             and m.get("source") == "autonomous_wake"
@@ -201,7 +205,7 @@ def snapshot(db, pref, floor):
         rows[0]["id"],
         history,
     )
-    return {"pin": p, "stamp": stamp, "history": history[::-1], "last": rows[0]["id"], "idle": idle}
+    return {"pin": p, "stamp": stamp, "history": history[::-1], "last": rows[0]["id"], "idle": idle, "zone": zone}
 
 
 def ticket(path, pref, floor, run_id):
@@ -338,16 +342,16 @@ def idle(path, store_path, pref):
         busy = jobs.execute(
             "SELECT 1 FROM codex_generation_jobs WHERE status IN ('queued','processing') LIMIT 1"
         ).fetchone()
-    return not busy and target(path) == pref
+    return not busy and not wake_attention.foreground(path) and target(path) == pref
 
 
-async def while_idle(runtime, t, instruction, prompt, selected):
+async def while_idle(runtime, t, instruction, prompt, selected, *, invitation=False):
     """Let a foreground message interrupt a background turn, even in a different chat."""
     from . import engawa, web_codex_rewrite, daybook
 
     args = (runtime.relay_db, runtime.config.store_path, t["pref"])
     check(await asyncio.to_thread(idle, *args))
-    grant = await asyncio.to_thread(daybook.grant, runtime.relay_db) if engawa.enabled() else None
+    grant = await asyncio.to_thread(daybook.grant, runtime.relay_db) if not invitation and engawa.enabled() else None
 
     def current():
         if not grant or daybook.grant(runtime.relay_db) != grant:
@@ -361,7 +365,7 @@ async def while_idle(runtime, t, instruction, prompt, selected):
         web_codex_rewrite.generate(
             runtime,
             t["pref"]["sid"],
-            "wake-" + digest(t["run_id"])[:32],
+            "wake-" + digest(t["run_id"],invitation)[:32],
             instruction,
             prompt,
             owned_session=selected,
@@ -387,7 +391,8 @@ async def decide(runtime, authority, body):
 
     from . import sinus_wake
 
-    keys(body, "ticket", "streak", "cooldown", "allow_gift", "phone")
+    keys(body, "ticket", "streak", "cooldown", "allow_gift", "phone",
+         *(("context_stamp",) if "context_stamp" in body else ()))
     t = body["ticket"]
     sid = t["pref"]["sid"]
     check(runtime.generation_enabled and runtime.worker_healthy() and not runtime.wake_slot.locked())
@@ -418,6 +423,15 @@ async def decide(runtime, authority, body):
             "phone_activity": body["phone"],
             "contact_cooldown_remaining_seconds": number(body["cooldown"]),
         }
+        from . import daybook, engawa
+        context["_native"] = True
+        context["_zone"] = s["zone"]
+        context["_native_surf"] = bool(engawa.enabled() and await asyncio.to_thread(daybook.grant,path))
+        attention = None
+        if "context_stamp" in body:
+            attention = await asyncio.to_thread(wake_attention.offer,path,sid,"codex",last=t["last"])
+            check(attention and attention.stamp() == body["context_stamp"])
+            context["_attention"] = attention
         gift = (
             body["allow_gift"]
             and body["streak"] < 2
@@ -440,12 +454,17 @@ async def decide(runtime, authority, body):
             result = await while_idle(runtime, t, persona + "\n\n" + guidance, prompt, selected)
         check(result.get("outcome") == "success")
         d = worker._parse_model_decision(
-            result["text"], require_message=body["streak"] >= 2, allow_gift=bool(gift)
+            result["text"], require_message=body["streak"] >= 2, allow_gift=bool(gift), attention=attention
         )
         check(not re.search(r"(?i)gt[-_ ]?(private|note|heart)|public_preview|allow_full", d.message))
         authority_ok()
         with connection(path, True) as db:
             verify(db, t)
+            if attention:
+                attention.check(db)
+            if d.focus and d.focus.get("open_bubble"):
+                db.execute("UPDATE web_codex_wake_runs SET proof=? WHERE run=? AND proof IS NULL",
+                           (digest("bubble",t,attention.stamp()),t["run_id"]))
             if d.action == "message":
                 check(not body["cooldown"])
                 db.execute(
@@ -457,8 +476,10 @@ async def decide(runtime, authority, body):
             "action": d.action,
             "message": d.message,
             "next_wakeup_minutes": d.next_wakeup_minutes,
-            "did": "上轮已主动联系。" if d.action == "message" else "上轮保持安静。",
+            "did": "本轮已结束。",
         }
+        if d.focus:
+            decision.update(d.focus)
         if d.gift:
             decision["gift"] = d.gift
         return {"ok": True, "decision": decision, "model": selected["model"]}
@@ -469,10 +490,43 @@ def install_loop(app, legacy, integration, runtime):
     async def native(request: Request):
         legacy.check_internal_auth(request)
         try:
-            output = await decide(runtime, integration.session_authority, await body_of(request, 32768))
+            body = await body_of(request, 32768)
+            if body.get("op") == "bubble":
+                output = await open_invitation(runtime,integration.session_authority,body)
+            else:
+                output = await decide(runtime, integration.session_authority, body)
         except Exception:  # noqa: BLE001 - keep native errors and private input off the wire
             return JSONResponse({"ok": False}, status_code=409)
         return JSONResponse(output, headers={"Cache-Control": "no-store"})
+
+
+async def open_invitation(runtime, authority, body):
+    """Only the model's own single-use choice can open a pending invitation."""
+    keys(body,"op","ticket","context_stamp")
+    t, stamp = body["ticket"],body["context_stamp"]
+    sid, path = t["pref"]["sid"], runtime.relay_db
+    check(runtime.generation_enabled and runtime.worker_healthy() and not runtime.wake_slot.locked())
+    async with runtime.wake_slot, runtime.foundation.activity_gate.generation():
+        check(authority.provider_for_session(sid) == "codex")
+        with connection(path,True) as db:
+            p = verify(db,t)["pin"]
+            check(db.execute("""UPDATE web_codex_wake_runs SET proof=NULL WHERE run=?
+                     AND proof=? AND expires>=? AND message_id IS NULL""",
+                     (t["run_id"],digest("bubble",t,stamp),time.time())).rowcount == 1)
+        offer = await asyncio.to_thread(wake_attention.offer,path,sid,"codex",last=t["last"])
+        check(offer and stamp == offer.stamp())
+
+        async def generate(instruction,material):
+            persona = runtime.worker._load_persona(p)
+            out = await while_idle(runtime,t,persona+"\n"+instruction,material,p,invitation=True)
+            check(out.get("outcome")=="success" and authority.provider_for_session(sid)=="codex")
+            with connection(path) as db:
+                verify(db,t)
+            return out["text"]
+
+        async with asyncio.timeout(90):
+            await wake_attention.open_once(offer,generate)
+    return {"ok": True}
 
 
 async def request_decision(client, t, state, prepared, worker):
@@ -482,11 +536,14 @@ async def request_decision(client, t, state, prepared, worker):
     check(len(token) >= 32 and 0 < port < 65536)
     allow = callable(prepared.get("_nest_save"))
     phone = prepared.get("phone_activity")
+    url = f"http://127.0.0.1:{port}/loop/autonomous-wake/codex"
+    attention = prepared.get("_attention")
+    extra = {"context_stamp":attention.stamp()} if attention else {}
     response = await client.post(
-        f"http://127.0.0.1:{port}/loop/autonomous-wake/codex",
+        url,
         headers={"X-API-Loop-Internal-Token": token},
         json={
-            "ticket": t,
+            "ticket": t, **extra,
             "streak": worker._consecutive_silents(prepared),
             "cooldown": max(0, int(prepared.get("contact_cooldown_remaining_seconds") or 0)),
             "allow_gift": allow,
@@ -498,6 +555,12 @@ async def request_decision(client, t, state, prepared, worker):
     data = response.json()
     check(data["ok"] is True and isinstance(data["model"], str))
     decision = worker._parse_model_decision(
-        dump(data["decision"]), require_message=worker._contact_required(prepared), allow_gift=allow
+        dump(data["decision"]), require_message=worker._contact_required(prepared), allow_gift=allow, attention=attention
     )
+    if attention and decision.focus and decision.focus.get("open_bubble"):
+        async def read():
+            r = await client.post(url, headers={"X-API-Loop-Internal-Token": token},
+                                  json={"op":"bubble","ticket":t,**extra},timeout=105)
+            check(r.status_code==200 and r.json().get("ok") is True)
+        prepared["_open_native"] = read
     return decision, data["model"]

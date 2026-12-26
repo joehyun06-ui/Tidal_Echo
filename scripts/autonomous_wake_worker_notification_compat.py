@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import autonomous_wake_session_guard, codex_wake
+from backend import autonomous_wake_session_guard, codex_wake, wake_attention
 
 import autonomous_wake_worker as worker
 
@@ -41,6 +41,9 @@ _run_min_idle_seconds: dict[str, int] = {}
 _run_api_session: dict[str, str] = {}
 _run_target = {}
 _native = {}
+_inflight = {}
+_last_event = {}
+_cooling = set()
 
 
 def _relay_database_path() -> Path:
@@ -129,28 +132,31 @@ def _canonical_context() -> dict[str, Any]:
                 pass
 
     recent: list[dict[str, str]] = []
-    shareable = True
     latest_user_at: datetime | None = None
+    zone = ""
     for row in rows:
-        if latest_user_at is None and row["direction"] == "in":
-            latest_user_at = _parse_utc(row["ts"])
         if len(recent) >= 24:
-            continue
+            break
         text = str(row["text"] or "").strip()
-        if not text:
-            continue
         kind = str(row["kind"] or "")
         if kind in {"thinking", "thinking_delta", "reply_delta", "act"}:
             continue
-        if shareable:
-            try:
-                meta = json.loads(row["meta"])
-                shareable = (all(meta.get(k) is None for k in
-                                 ("private", "sensitive", "ephemeral", "whisper", "web_deleted"))
-                             and not meta.get("attachments")
-                             and not (meta.get("web_context_v1") or {}).get("world"))
-            except (TypeError, AttributeError, ValueError):
-                shareable = False
+        try:
+            meta = json.loads(row["meta"])
+            public = (all(meta.get(k) is None for k in ("private","sensitive","ephemeral","whisper","web_deleted"))
+                      and not meta.get("attachments") and not (meta.get("web_context_v1") or {}).get("world"))
+        except (TypeError, AttributeError, ValueError):
+            public = False
+        # Stop at a private boundary, including the reply associated with it.
+        if not public:
+            if recent and recent[-1]["role"] == "assistant":
+                recent.pop()
+            break
+        if latest_user_at is None and row["direction"] == "in" and kind in ("user","voice"):
+            latest_user_at = _parse_utc(row["ts"])
+            zone = wake_attention.timezone_of(meta)
+        if not text:
+            continue
         recent.append({
             "role": "user" if row["direction"] == "in" else "assistant",
             "content": text[:8000],
@@ -169,7 +175,8 @@ def _canonical_context() -> dict[str, Any]:
         "has_user_context": latest_user_at is not None,
         "idle_seconds": idle_seconds,
         "recent_messages": recent,
-        "shareable": shareable,
+        "shareable": bool(recent and recent[-1]["role"] == "assistant"),
+        "zone": zone,
         "last_event": rows[0]["id"] if rows else None,
     }
 
@@ -268,6 +275,21 @@ def _clear_run(run_id: str) -> None:
     _run_api_session.pop(run_id, None)
     _run_target.pop(run_id, None)
     _native.pop(run_id, None)
+    _inflight.pop(run_id, None)
+    _last_event.pop(run_id, None)
+    _cooling.discard(run_id)
+
+
+async def _still_idle(run_id):
+    t = _inflight.get(run_id)
+    path = _relay_database_path()
+    if run_id in _last_event:
+        latest = await asyncio.to_thread(_canonical_context)
+        if (latest["api_session"],latest.get("last_event")) != _last_event[run_id]:
+            return False
+    return (not await asyncio.to_thread(wake_attention.foreground, path)
+            and (not t or await asyncio.to_thread(wake_attention.current, t))
+            and _run_target.get(run_id) == codex_wake.target(path))
 
 
 async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
@@ -281,9 +303,13 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         if pref["mode"] == "paused" or (pref["mode"] == "codex" and
                 not await asyncio.to_thread(chat_choices.ready, path, pref["sid"], run_id)):
             return {"status": "silent"}
+        if await asyncio.to_thread(wake_attention.foreground, path):
+            return {"status":"busy"}
         result = await _original_bridge(client, config, body)
         if result.get("status") != "ready" or result.get("duplicate") is True:
             return result
+        for field in ("_attention", "_open_native", "_native", "_native_surf", "_zone", "_current"):
+            result.pop(field,None)
         result.pop("_follow", None)
         result.pop("_nest_save", None)
         result.pop("_codex_decide", None)
@@ -303,21 +329,29 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
                                                 run_id=run_id, last_event=t["last"])
                 if offer:
                     result["_nest_save"] = lambda item: codex_wake.save_note(path,t,offer,item)
+            attention = await asyncio.to_thread(wake_attention.offer,path,pref["sid"],"codex",last=t["last"])
+            if attention:
+                result["_attention"] = attention
+                _inflight[run_id] = attention
             result["_codex_decide"] = lambda state: codex_wake.request_decision(client,t,state,result,worker)
             _native[run_id] = t
             _run_target[run_id] = pref
             return result
-        context = _canonical_context()
+        context = await asyncio.to_thread(_canonical_context)
         if not context["has_user_context"]:
             await _mark_bridge_failed(client, config, run_id, "no_canonical_user_context")
             return {"ok": True, "status": "silent", "reason": "no_canonical_user_context"}
         active_sid = context.get("api_session")
+        if active_sid and context.get("recent_messages") and context["recent_messages"][-1]["role"] == "user":
+            await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
+            return {"status":"busy"}
         if active_sid and not await asyncio.to_thread(chat_choices.ready, path, active_sid, run_id):
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             return {"status":"silent"}
         if active_sid and context.get("shareable"):
             result["_follow"] = await asyncio.to_thread(chat_choices.plan, path, active_sid, context.get("last_event"), run_id)
         result["recent_messages"] = context["recent_messages"]
+        result["_zone"] = context.get("zone")
         result.pop("_gentle_longing", None)
         if context.get("shareable") and not worker._contact_required(result):
             from backend import web_blackbox
@@ -340,14 +374,25 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         _run_min_idle_seconds[run_id] = max(0, min(min_idle, 86400))
         _run_api_session[run_id] = str(context["api_session"] or "")
         _run_target[run_id] = pref
+        _last_event[run_id] = (active_sid,context.get("last_event"))
+        result["_current"] = lambda: _still_idle(run_id)
+        if int(result.get("contact_cooldown_remaining_seconds") or 0) > 0:
+            _cooling.add(run_id)
         # Only this local launcher can grant note creation. A remote JSON value cannot.
         floor = _run_min_idle_seconds[run_id]
+        if active_sid and context.get("shareable") and context["idle_seconds"] >= floor:
+            attention = await asyncio.to_thread(wake_attention.offer,path,active_sid,"api",last=context["last_event"])
+            if attention:
+                result["_attention"] = attention
+                _inflight[run_id] = attention
         from backend import engawa, daybook
         grant = await asyncio.to_thread(daybook.grant, path) if engawa.enabled() else None
         if grant and context.get("shareable") and context.get("api_session"):
             def current():
                 now = _canonical_context()
-                return (engawa.enabled() and daybook.grant(path) == grant and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
+                return (engawa.enabled() and not wake_attention.foreground(path)
+                        and ("_attention" not in result or wake_attention.current(result["_attention"]))
+                        and daybook.grant(path) == grant and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
                         and now.get("shareable") and now["api_session"] == context["api_session"]
                         and now.get("last_event") == context["last_event"])
             result["_engawa_active"] = current
@@ -372,6 +417,9 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
 
     if op in {"silent", "fail"}:
         try:
+            if op == "silent" and not await _still_idle(run_id):
+                await _mark_bridge_failed(client,config,run_id,"recent_user_activity")
+                raise RuntimeError("recent_user_activity")
             return await _original_bridge(client, config, body)
         finally:
             _clear_run(run_id)
@@ -406,9 +454,12 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
                 raise RuntimeError("recent_user_activity")
 
         from backend import chat_choices
-        if not await asyncio.to_thread(chat_choices.ready, path, prepared_session, run_id):
+        if (run_id in _cooling or not await _still_idle(run_id)
+                or not await asyncio.to_thread(chat_choices.ready, path, prepared_session, run_id)):
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             raise RuntimeError("recent_user_activity")
+        if run_id in _inflight:
+            await asyncio.to_thread(wake_attention.arm_delivery, _inflight[run_id], run_id)
         notification_failed = False
         try:
             result = await _original_delivery_bridge(config, body)

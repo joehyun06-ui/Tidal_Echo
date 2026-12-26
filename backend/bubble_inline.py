@@ -40,16 +40,20 @@ def queue(db, path, sid, scope):
     if not row:
         return None
     bubble = b.decode(b.secret(path, db), row)
-    # Only selected lines and the one comment explicitly addressed to the model.
-    # No title, private preface, other replies (including parents), photos or notes.
-    lines = bubble["lines"]
-    picks = lines if len(lines) <= 6 else lines[:2] + lines[-4:]
-    context = [{"谁": "你" if x["role"] == "ai" else "对方", "原话": x["text"][:160]} for x in picks]
+    context = excerpts(bubble)
     event = dict(id=bubble["id"], rev=bubble["rev"], source=context, parent="", text="")
     if not bubble["ask"]:
         c = next(x for x in bubble["comments"] if x["pending"] and x["shared"] and x["author"] == "user")
         event.update(parent=c["id"], text=c["text"])
     return event
+
+
+def excerpts(bubble):
+    # Only selected lines and the one comment explicitly addressed to the model.
+    # No title, private preface, other replies (including parents), photos or notes.
+    lines = bubble["lines"]
+    picks = lines if len(lines) <= 6 else lines[:2] + lines[-4:]
+    return [{"谁": "你" if x["role"] == "ai" else "对方", "原话": x["text"][:160]} for x in picks]
 
 
 @dataclass(frozen=True, repr=False)

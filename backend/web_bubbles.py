@@ -27,7 +27,7 @@ MAX_LINES = 32
 MAX_TEXT = 64000
 MAX_PHOTOS = 6
 CATEGORIES = ("日常", "心动", "想念", "约定", "玩笑", "纪念")
-MARK = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]|[\"']gt_(?:box|tone|private|bubble|note|later)[\"']\s*:", re.I)
+MARK = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]|[\"']gt_(?:box|tone|private|bubble|note|later|wake)[\"']\s*:", re.I)
 
 
 def ensure(db):
@@ -200,6 +200,8 @@ def get(db, key, scope, bid):
 
 
 def save(db, key, b):
+    from .wake_attention import reconcile
+    reconcile(db, b)
     b["rev"] += 1
     pending = int(b["ask"] or any(c["pending"] for c in b["comments"]))
     payload = key.encrypt(json.dumps(b, ensure_ascii=False, separators=(",", ":")).encode())
@@ -391,6 +393,8 @@ def owner(path, q, files=()):
             elif op == "delete":
                 keys(q, *base)
                 db.execute("DELETE FROM gt_bubble_images WHERE bubble=?", (b["id"],))
+                if windows.exists(db, "gt_wake_events"):
+                    db.execute("DELETE FROM gt_wake_events WHERE bid=?", (b["id"],))
                 db.execute("DELETE FROM gt_bubbles WHERE id=?", (b["id"],))
                 return dict(removed=True)
             else:
@@ -409,6 +413,10 @@ def owner(path, q, files=()):
                 b["photos"].append(photo)
         b["touched"] = now()
         save(db, key, b)
+        if ((op == "create" and b["ask"]) or (op == "ask" and q["value"])
+                or (op == "comment" and q["share"])):
+            from .wake_attention import signal
+            signal(db, b, b["comments"][-1]["id"] if op == "comment" else "")
         return dict(item=public(b))
 
 
