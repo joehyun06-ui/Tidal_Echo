@@ -407,6 +407,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                 with closing(sqlite3.connect(relay_db, timeout=20)) as conn:
                     conn.row_factory = sqlite3.Row
                     _tables(conn)
+                    from . import web_elsewhere, web_worlds
+                    if web_worlds.bound(conn, session_id):
+                        persona = web_elsewhere.PERSONA
                     receipt = conn.execute("SELECT * FROM web_codex_forks WHERE target=?", (target,)).fetchone()
                     if receipt and receipt["fingerprint"] != fingerprint:
                         raise ForkError("fork_request_conflict")

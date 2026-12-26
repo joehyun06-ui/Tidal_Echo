@@ -102,6 +102,7 @@ class Manager:
         self.stopping = False
         self.unregistered = False
         self.upgrading = False
+        self.fiction = False
         self.private_nonce = None
         self.music = self.music_listed = False
 
@@ -116,7 +117,7 @@ class Manager:
         return voice.delivery_guide(self.delivery) if self._owns_turn(params) else None
 
     def turn_guide(self, params):
-        if not self._owns_turn(params):
+        if self.fiction or not self._owns_turn(params):
             return None
         if self.unregistered:
             return ('本窗尚未注册工具，不能自动读取技能、改备注或点歌。用户询问时可提示在聊天工具的「插件」中选择'
@@ -167,6 +168,12 @@ class Manager:
         self.deadline = time.monotonic() + 900
         sid, mid = job['api_session'], job['canonical_message_id']
         self.delivery = None
+        from .web_elsewhere import in_world
+        self.fiction = await asyncio.to_thread(in_world, self.store.path, sid)
+        if self.fiction:
+            self.music = self.music_listed = False
+            self.unregistered = not self.supported(sid)
+            return
         self.delivery = await asyncio.to_thread(voice.delivery_mode, self.store.path, sid, mid)
         self.music = self.music_listed = False
         self.unregistered = not self.supported(sid)
@@ -184,6 +191,7 @@ class Manager:
 
     async def finish(self):
         active, self.active = self.active, None
+        self.fiction = False
         self.delivery = None
         tasks = tuple(self.running)
         for task in tasks:
@@ -210,7 +218,7 @@ class Manager:
         # Exact job/thread/turn correlation is rechecked after turn/start's reply
         # has been durably recorded. A server request can beat that reply.
         task = asyncio.current_task()
-        if self.running or not self.active or self.stopping:
+        if self.running or not self.active or self.stopping or self.fiction:
             return output({'error': 'tool_unavailable', 'executed': False}, False)
         self.running.add(task)
         try:
@@ -307,6 +315,14 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
+    def _load_persona(self, session):
+        from .web_elsewhere import PERSONA
+        original = super()._load_persona(session)
+        if (getattr(self.chat_mcp, "fiction", False) and self.chat_mcp.active
+                and self.chat_mcp.active["api_session"] == session.get("api_session")):
+            return PERSONA
+        return original
+
     async def _turn_selection(self, job, session, *, recovery=False):
         from .web_model_routing import job_choice
         from .codex_generation_protocol import CodexGenerationError
@@ -353,9 +369,11 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
         job = self.chat_mcp.active
         sid, mid = job["api_session"], job["canonical_message_id"]
         from .web_stickers import codex_text
-        text = await asyncio.to_thread(codex_text, self.runtime.relay_db, text)
-        from .codex_wake import preceding
-        lead = await asyncio.to_thread(preceding, self.runtime.relay_db, sid, mid)
+        lead = None
+        if not getattr(self.chat_mcp, "fiction", False):
+            text = await asyncio.to_thread(codex_text, self.runtime.relay_db, text)
+            from .codex_wake import preceding
+            lead = await asyncio.to_thread(preceding, self.runtime.relay_db, sid, mid)
         if lead:
             body = text.text if isinstance(text, ImageMessageInput) else text
             if len(lead) + len(body) <= 1_048_576:

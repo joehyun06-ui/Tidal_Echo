@@ -85,8 +85,21 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
         upload_dir=upload_dir, expected_text=text)
     evidence = evidence if evidence is not None else {}
     evidence.update(history_messages=0, history_images=0, omitted_groups=0)
-    messages = legacy.build_ingest_messages(text, msg_id=mid, session_id=sid,
-        history_content=_web_history_content(sid, upload_dir, evidence))
+    from .codex_canary_ingress import read_web_message
+    from .web_history_budget import roll_history
+    from .web_session_context import prompt_parts
+    from .web_elsewhere import PERSONA
+    _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
+    world = (meta.get("web_context_v1") or {}).get("world")
+    history = _web_history_content(sid, upload_dir, evidence)
+    if world and hasattr(legacy, "build_messages"):
+        messages = legacy.build_messages(text, before_id=mid, session_id=sid, history_content=history)
+    else:
+        messages = legacy.build_ingest_messages(text, msg_id=mid, session_id=sid, history_content=history)
+    if world:
+        messages = [{"role": "system", "content": PERSONA}] + [
+            item for item in messages if item["role"] in ("user", "assistant")]
+
     if isinstance(value, ImageMessageInput):
         parts = [{'type':'text','text':text}] if text else []
         for image in value.images:
@@ -100,15 +113,11 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
                 raise ApiGenerationError('api_image_unavailable')
             parts.append({'type':'image_url','image_url':{'url':f'data:{image.mime};base64,'+base64.b64encode(data).decode('ascii')}})
         messages[-1] = {'role':'user','content':parts}
-    from .codex_canary_ingress import read_web_message
-    from .web_history_budget import roll_history
-    from .web_session_context import prompt_parts
-    _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
     fixed, tail = prompt_parts(meta, legacy.RELAY_DB)
     # Questions about voice delivery are text-only, but still need the app
     # capability to answer accurately. Leave frozen prompts and history intact.
     from . import web_voice_reply as voice
-    if isinstance(text, str) and voice.TOPIC.search(text):
+    if not world and isinstance(text, str) and voice.TOPIC.search(text):
         mode = voice.delivery_mode(legacy.RELAY_DB, sid, mid)
         if mode in ("text", "off"):
             tail = (tail + "\n" + voice.delivery_guide(mode)).strip()
@@ -124,6 +133,8 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
             tail = fixed + "\n" + tail
     if tail:
         messages.insert(len(messages) - 1, {"role": "user", "content": tail})
+    if world:
+        return messages
     from . import web_stickers
     call = bool((meta.get("web_context_v1") or {}).get("web_call"))
     return web_stickers.api_messages(legacy.RELAY_DB, messages, voice=call or voice.HINT in tail)
@@ -554,6 +565,10 @@ class ApiWebRuntime:
                         provider = self.legacy.run_model(correction.input(current_messages), stream_id=gid,
                             session_id=sid, emit_stream=True, progress_sink=sink, allow_fallback=False,
                             selected_route=correction.route)
+                    elif diary and diary.story:
+                        provider = self.legacy.run_model(messages, stream_id=gid, session_id=sid,
+                            emit_stream=True, progress_sink=sink, on_route=on_plain_route,
+                            **({"allow_fallback": False, **options} if selected else {}))
                     else:
                         provider = generate(self.legacy, sid, mid, current_messages, sink,
                             on_tool_route, on_plain_route=on_plain_route, **options,

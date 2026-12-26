@@ -217,6 +217,14 @@ class ContinuityContextTests(unittest.TestCase):
         )
         self.assertEqual([item.user_text for item in second.items], ["stable prior"])
 
+    def test_au_cannot_participate_in_real_channel_continuity(self):
+        self.add("everyday", provenance("web", "relay"), ts=stamp(-4))
+        fid = self.add("fiction", provenance("web", "relay", web_context_v1={"world":{"id":"story"}}), ts=stamp(-2))
+        current = self.add("here", provenance("telegram", "telegram"))
+        self.assertEqual([item.user_text for item in self.derive(current,"here").items], ["everyday"])
+        with self.assertRaises(continuity_context.ContinuityContextUnavailable):
+            self.derive(fid,"fiction")
+
     def test_prior_query_is_bounded_to_newest_64_rows(self):
         self.add(
             "eligible but beyond bounded window",

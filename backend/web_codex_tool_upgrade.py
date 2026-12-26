@@ -47,6 +47,8 @@ def _capture(integration, runtime, sid, body, *, publish=None):
             check(not json.loads(manager.store.selection(db, sid)["plugins"]))
             persona = runtime.persona_loader()
             check(hashlib.sha256(persona.encode()).hexdigest() == pin["persona_hash"])
+            from . import web_worlds
+            check(not web_worlds.bound(db, sid))
             fork._tables(db)
             rows = versions.messages(db, sid, visible_only=True)
             check(0 < len(rows) <= 5000 and sum(len(r["text"])+len(r["meta"]) for r in rows) <= 8*1024*1024)

@@ -198,7 +198,9 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             routes.install_relay(relay)
             with TestClient(relay.app) as api:
                 self.assertEqual(internal.post("/loop/au/open").status_code,401)
-                for path in ["/app/au","/app/au/open","/app/au/"+A+"/versions","/app/au/"+A+"/archive"]:
+                self.assertEqual(internal.post("/loop/au/draft").status_code,401)
+                self.assertEqual(api.get("/app/au/"+A+"/scenes").status_code,401)
+                for path in ["/app/au","/app/au/open","/app/au/draft","/app/au/"+A+"/branch","/app/au/"+A+"/versions","/app/au/"+A+"/archive"]:
                     self.assertEqual(api.post(path).status_code,401)
                 self.assertEqual(api.get("/app/au/"+A).status_code,401)
                 self.assertEqual(api.post("/app/au",json=sample(),headers=hdr).status_code,200)
@@ -210,6 +212,10 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                     sids.append(r.json()["sid"])
                 self.assertEqual(sids[0],sids[1])
                 self.assertNotEqual(sids[0],sids[2])
+                scenes = api.get("/app/au/"+A+"/scenes?provider=api",headers=hdr)
+                self.assertEqual(scenes.json()["sid"],sids[0])
+                self.assertEqual(scenes.json()["points"],[])
+                self.assertIn("no-store",scenes.headers["cache-control"])
                 self.assertIsNone(api.get("/app/au?sid=a",headers=hdr).json()["active"])
                 self.assertEqual(api.post("/app/au/open",json=dict(id=A,rev=1,provider="api",sid="a"),headers=hdr).status_code,400)
                 self.assertEqual(api.post("/app/au/"+A+"/versions",json=draft(),headers=hdr).status_code,200)

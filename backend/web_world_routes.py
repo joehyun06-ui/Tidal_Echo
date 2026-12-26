@@ -6,7 +6,7 @@ import sqlite3
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import web_worlds as worlds, web_world_archive as archive
+from . import web_worlds as worlds, web_world_archive as archive, web_elsewhere, web_au_draft
 from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
@@ -37,8 +37,17 @@ async def run(operation):
         return response({"error": "storage"}, 503)
 
 
-def install_loop(app, legacy, integration):
+def install_loop(app, legacy, integration, *, runtime=None, api=None):
     gate = asyncio.Lock()
+
+    @app.post("/loop/au/draft")
+    async def draft(request: Request):
+        legacy.check_internal_auth(request)
+
+        async def operation():
+            b = web_au_draft.validate(await body_of(request, 4800))
+            return await web_au_draft.generate(b, legacy, integration, runtime, api)
+        return await run(operation)
 
     @app.post("/loop/au/open")
     async def open_book(request: Request):
@@ -77,7 +86,7 @@ def install_relay(relay):
         async def operation():
             if request.method == "GET":
                 return await asyncio.to_thread(worlds.shelf, relay.DB_PATH, request.query_params.get("sid", ""))
-            return await asyncio.to_thread(worlds.save, relay.DB_PATH, await body_of(request, 48000))
+            return await asyncio.to_thread(worlds.save, relay.DB_PATH, await body_of(request, 80000))
         return await run(operation)
 
     @relay.app.post("/app/au/open")
@@ -98,6 +107,44 @@ def install_relay(relay):
                          and result.get("id") == b["id"] and result.get("provider") == b["provider"]
                          and isinstance(result.get("sid"), str) and worlds.SID.fullmatch(result["sid"]), "open_failed", 503)
             return {k: result[k] for k in ("sid", "provider", "id")}
+        return await run(operation)
+
+    @relay.app.post("/app/au/draft")
+    async def draft(request: Request):
+        relay.check_auth(request)
+
+        async def operation():
+            b = web_au_draft.validate(await body_of(request, 4800))
+            try:
+                result = await asyncio.to_thread(relay.loop_json, "/loop/au/draft", method="POST", body=b)
+            except HTTPException as exc:
+                if exc.status_code in (409, 422):
+                    raise worlds.Error("busy" if exc.status_code == 409 else "draft_invalid", exc.status_code) from None
+                raise worlds.Error("draft_unavailable", 503) from None
+            worlds.check(isinstance(result, dict) and result.get("ok") is True
+                         and isinstance(result.get("draft"), dict), "draft_unavailable", 503)
+            return {"draft": result["draft"]}
+        return await run(operation)
+
+    @relay.app.get("/app/au/{wid}/scenes")
+    async def scenes(wid: str, request: Request):
+        relay.check_auth(request)
+
+        async def operation():
+            q = request.query_params
+            cursor = q.get("before", str(2**53-1))
+            worlds.check(len(cursor) <= 16 and cursor.isdecimal())
+            return await asyncio.to_thread(web_elsewhere.timeline, relay.DB_PATH, wid,
+                                           q.get("provider"), q.get("sid", ""), int(cursor))
+        return await run(operation)
+
+    @relay.app.post("/app/au/{wid}/branch")
+    async def branch(wid: str, request: Request):
+        relay.check_auth(request)
+
+        async def operation():
+            b = await body_of(request, 1024)
+            return {"draft": await asyncio.to_thread(web_elsewhere.branch, relay.DB_PATH, wid, b)}
         return await run(operation)
 
     @relay.app.get("/app/au/{wid}")

@@ -1035,8 +1035,9 @@ def loop_json(path: str, method: str = "GET", body=None):
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(loop_base_url() + path, data=data, headers=headers, method=method)
+    timeout = 110 if path == "/loop/au/draft" else 35
     try:
-        with urllib.request.urlopen(req, timeout=35) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             response_bytes = resp.read(DEPLOYMENT.kelivo.internal_response_max_bytes + 1)
             if len(response_bytes) > DEPLOYMENT.kelivo.internal_response_max_bytes:
                 raise HTTPException(status_code=502, detail="loop response too large")

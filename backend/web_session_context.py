@@ -270,6 +270,9 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None, defer_docu
         config = state["config"]
         value = {"version": CURRENT_VERSION, "revision": state["revision"], "state": None, "relationship": None, "time": None}
         from .web_worlds import freeze
+        world = freeze(conn, sid, text)
+        if world:
+            return {**value, "world": world}
         from . import web_relationship
         if defer_documents:
             value["core_pending"] = True
@@ -281,9 +284,6 @@ def snapshot(path, sid, device_timezone=None, *, now=None, text=None, defer_docu
             speech_revision = web_voice_reply.revision(conn)
             if speech_revision:
                 value["voice_request"] = speech_revision
-        world = freeze(conn, sid)
-        if world:
-            value["world"] = world
         value["state"], value["relationship"] = active_fields(config, now)
         if value["state"] and value["state"].get("mode"):
             value["state"]["mode"] = web_interaction_mode.for_turn(value["state"]["mode"])
@@ -362,6 +362,11 @@ def prompt_parts(meta, core_db=None):
     value = meta.get(META_KEY)
     if value is None:
         return "", ""
+    if isinstance(value, dict) and isinstance(value.get("world"), dict) and "scene" in value["world"]:
+        from .web_worlds import prompt as world_prompt
+        if value.get("version") != CURRENT_VERSION:
+            raise ContextError("context_snapshot_invalid", 409)
+        return "", world_prompt(value["world"])
     if isinstance(value, dict) and "web_call" in value:
         from .web_calls import guide
         if value.get("version") != CURRENT_VERSION or "voice_request" in value:

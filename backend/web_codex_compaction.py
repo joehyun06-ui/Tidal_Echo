@@ -147,6 +147,9 @@ class Compactions:
         persona = self.runtime.persona_loader()
         if not isinstance(persona,str) or hashlib.sha256(persona.encode()).hexdigest() != pin['persona_hash']:
             raise CompactionError('compaction_persona_changed')
+        from . import web_elsewhere
+        if getattr(self.runtime, "relay_db", None) and web_elsewhere.in_world(self.runtime.relay_db, pin["api_session"]):
+            persona = web_elsewhere.PERSONA
         return await self.runtime.foundation.generation.resume_thread(thread_id=pin['thread_id'],model=pin['model'],
             model_provider=pin['model_provider'],reasoning_effort=pin['reasoning_effort'],cwd=Path(pin['cwd']),persona=persona)
 

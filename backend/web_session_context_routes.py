@@ -9,10 +9,10 @@ from . import web_branch_map as branches
 from .web_session_provider_authority import WebSessionProviderAuthorityError
 
 
-def install_loop(app, legacy, integration):
+def install_loop(app, legacy, integration, *, runtime=None, api=None):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_loop(app, legacy, integration)
-    web_world_routes.install_loop(app, legacy, integration)
+    web_world_routes.install_loop(app, legacy, integration, runtime=runtime, api=api)
     from . import web_relationship_routes, web_moment_routes, web_private_room_routes
     web_relationship_routes.install_loop(app, legacy, integration)
     web_moment_routes.install_loop(app, legacy)
@@ -195,7 +195,7 @@ def install_relay(relay):
                 private = extra_meta.get('private') or extra_meta.get('whisper')
                 snapshot = context.snapshot(relay.DB_PATH, api_session, extra_meta.get('client_timezone'),
                                             text=None if private else text, defer_documents=True)
-                if listening is not None and not private:
+                if listening is not None and not private and not snapshot.get("world"):
                     if listening.controller.session==api_session:
                         grant = listening.revision
                     song = listening.capture(api_session)
@@ -209,7 +209,8 @@ def install_relay(relay):
         if grant and isinstance(message,dict):
             listening.controller.admit(api_session,message.get('id'),grant)
         if (route and existing_message is None and api_session and isinstance(message,dict)
-                and extra_meta and extra_meta.get(context.META_KEY) and extra_meta.get('client_request_id')
+                and extra_meta and extra_meta.get(context.META_KEY) and not extra_meta[context.META_KEY].get('world')
+                and extra_meta.get('client_request_id')
                 and not attachments and not extra_meta.get('_gt_ticket') and not extra_meta.get('_call')
                 and getattr(relay,'DB_PATH',None)):
             web_journal.admit(relay.DB_PATH,api_session,message.get('id'),text)

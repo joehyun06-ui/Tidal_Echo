@@ -40,7 +40,9 @@ async def prepare(runtime, relay_db, cuts, rid):
     for sid, pin, plan, voice_metadata, prompt in cutovers:
         try:
             voice_texts = await prepare_voice_history(runtime, plan, voice_metadata)
-            new = await _copy_native_prefix(runtime, pin, sid, persona, plan, None, voice_texts, attempt_id=rid)
+            from . import web_elsewhere
+            scoped = web_elsewhere.PERSONA if web_elsewhere.in_world(relay_db, sid) else persona
+            new = await _copy_native_prefix(runtime, pin, sid, scoped, plan, None, voice_texts, attempt_id=rid)
         except ForkError as error:
             if error.category in {"fork_history_attachment_unavailable", "rewrite_voice_recording_unavailable",
                                   "rewrite_voice_transcript_unavailable"}:

@@ -287,6 +287,8 @@ def derive_continuity_context(
                 _unavailable()
 
             current_meta = _parse_meta(current["meta"])
+            if (current_meta.get("web_context_v1") or {}).get("world"):
+                _unavailable()
             current_provenance = _canonical_provenance(current_meta)
             # A captionless Web upload still has to pass the same handoff
             # checks. Empty text is never selected as historical handoff data.
@@ -332,6 +334,8 @@ def derive_continuity_context(
                 continue
             meta = _parse_meta(row["meta"])
             provenance = _canonical_provenance(meta)
+            if (meta.get("web_context_v1") or {}).get("world"):
+                continue
             if provenance != target_provenance:
                 continue
             if _telegram_image_only(row["text"], meta, provenance):
