@@ -73,10 +73,12 @@ def pin(sid):
 
 def settings(path, data=None):
     from .web_session_fork import ForkError
+    from . import daybook, engawa
 
     with connection(path, data is not None) as db:
         pref = selection(db)
-        if data is not None:
+        option = data is not None and "surf" in data
+        if data is not None and not option:
             keys(data, "mode", "sid", "rev")
             check(number(data["rev"]) == pref["rev"], "changed", 409)
             mode, sid = data["mode"], data["sid"]
@@ -95,7 +97,8 @@ def settings(path, data=None):
                 "INSERT OR REPLACE INTO web_wake_target VALUES(1,?,?,?)", (mode, sid, pref["rev"] + 1)
             )
             pref = selection(db)
-        return {"target": pref, "enabled": os.environ.get("AUTONOMOUS_WAKE_ENABLED") == "true"}
+        return {"target": pref, "enabled": os.environ.get("AUTONOMOUS_WAKE_ENABLED") == "true",
+                "surf_ready": engawa.enabled(), **daybook.surf(db, data if option else None)}
 
 
 def digest(*parts):
@@ -333,16 +336,20 @@ def idle(path, store_path, pref):
 
 async def while_idle(runtime, t, instruction, prompt, selected):
     """Let a foreground message interrupt a background turn, even in a different chat."""
-    from . import engawa, web_codex_rewrite
+    from . import engawa, web_codex_rewrite, daybook
 
     args = (runtime.relay_db, runtime.config.store_path, t["pref"])
     check(await asyncio.to_thread(idle, *args))
+    grant = await asyncio.to_thread(daybook.grant, runtime.relay_db) if engawa.enabled() else None
+
     def current():
+        if not grant or daybook.grant(runtime.relay_db) != grant:
+            return False
         with connection(runtime.relay_db) as db:
             verify(db, t)
         return idle(*args)
 
-    extra = {"wake_active": current} if engawa.enabled() else {}
+    extra = {"wake_active": current} if grant else {}
     task = asyncio.create_task(
         web_codex_rewrite.generate(
             runtime,

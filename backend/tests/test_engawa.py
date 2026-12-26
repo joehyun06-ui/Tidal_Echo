@@ -159,7 +159,8 @@ class Porch(unittest.IsolatedAsyncioTestCase):
         }
         body = {"op": "prepare", "run_id": "test-engawa"}
         self.addCleanup(compat._clear_run, body["run_id"])
-        self.enterContext(patch.object(compat, "_relay_database_path", return_value=e.cache_path()))
+        path = Path(self.temp.name) / "relay.db"
+        self.enterContext(patch.object(compat, "_relay_database_path", return_value=path))
         self.enterContext(patch.object(compat.codex_wake, "target", side_effect=lambda path: target.copy()))
         self.enterContext(patch.object(compat, "_canonical_context", side_effect=lambda: context.copy()))
         self.enterContext(patch.object(compat.worker, "_contact_required", return_value=True))
@@ -175,6 +176,8 @@ class Porch(unittest.IsolatedAsyncioTestCase):
         async def prepare():
             return await compat._canonical_delivery_bridge(None, None, body)
 
+        self.assertNotIn("_engawa_active", await prepare())
+        compat.codex_wake.settings(path, {"surf": True, "surf_rev": 0})
         with patch.dict(os.environ, GUITING_ENGAWA_ENABLED="0"):
             self.assertNotIn("_engawa_active", await prepare())
         context.update(shareable=False)
@@ -188,7 +191,7 @@ class Porch(unittest.IsolatedAsyncioTestCase):
         target.update(mode="paused")
         self.assertFalse(verify())
         self.assertEqual((await prepare())["status"], "silent")
-        self.assertEqual(original.await_count, 4)
+        self.assertEqual(original.await_count, 5)
 
     async def test_wake_plain_fallback_only_before_a_tool_dispatch(self):
         route = {"model": "fixture"}
@@ -405,6 +408,7 @@ class Codex(unittest.IsolatedAsyncioTestCase):
         self.commands = []
         self.enterContext(patch.dict(os.environ, **ON))
         await native.TestWake.asyncSetUp(self)
+        native.wake.settings(self.relay, {"surf": True, "surf_rev": 0})
 
     async def test_wake_adds_subscription_silently_and_foreground_can_remove_it(self):
         self.output = {"action": "silent", "did": "保持安静", "next_wakeup_minutes": 27}

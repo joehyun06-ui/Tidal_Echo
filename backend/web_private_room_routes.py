@@ -104,6 +104,9 @@ def install_loop(app, legacy):
 
 
 def install_relay(relay):
+    from . import daybook
+    daybook.install(relay)
+
     @relay.app.api_route("/app/private-room", methods=["GET", "POST"])
     async def private_room(request: Request):
         if not request.headers.get("authorization", "").startswith("Bearer "):

@@ -333,11 +333,12 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         _run_target[run_id] = pref
         # Only this local launcher can grant note creation. A remote JSON value cannot.
         floor = _run_min_idle_seconds[run_id]
-        from backend import engawa
-        if engawa.enabled() and context.get("shareable") and context.get("api_session"):
+        from backend import engawa, daybook
+        grant = await asyncio.to_thread(daybook.grant, path) if engawa.enabled() else None
+        if grant and context.get("shareable") and context.get("api_session"):
             def current():
                 now = _canonical_context()
-                return (engawa.enabled() and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
+                return (engawa.enabled() and daybook.grant(path) == grant and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
                         and now.get("shareable") and now["api_session"] == context["api_session"]
                         and now.get("last_event") == context["last_event"])
             result["_engawa_active"] = current

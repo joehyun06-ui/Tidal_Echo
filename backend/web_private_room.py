@@ -154,7 +154,9 @@ def web(path, body=None, *, include_choices=False):
         elif op in ("enable", "pause", "clear"):
             require(set(body) == common)
             if op != "enable":
+                from . import daybook
                 decor.stop(db, scope, clear=op == "clear")
+                daybook.stop(db, scope, clear=op == "clear")
             db.execute("DELETE FROM web_private_work WHERE scope=?", (scope,))
             db.execute("DELETE FROM web_private_receipts WHERE scope=?", (scope,))
             if op == "clear":

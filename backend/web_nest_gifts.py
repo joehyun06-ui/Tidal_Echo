@@ -148,6 +148,9 @@ def insert(db, ticket, item, reply):
     cur = db.execute("""INSERT INTO web_nest(id,kind,day,detail,rev,pinned,starred,on_line,created,filename,initial)
         VALUES(?,'note',?,?,1,0,0,0,?,'','ai') ON CONFLICT(id) DO NOTHING""",
         (ticket.key, day.isoformat(), detail, created))
+    if cur.rowcount == 1:
+        from . import daybook
+        daybook.receipt(db, ticket.path, "note", wake=ticket.wake)
     return cur.rowcount == 1
 
 

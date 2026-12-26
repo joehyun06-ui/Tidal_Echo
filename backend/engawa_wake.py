@@ -10,7 +10,7 @@ from . import engawa
 
 class NativeReader:
     def __init__(self, active):
-        self.reader = engawa.Reader(active)
+        self.reader = engawa.Reader(active, wake=True)
         self.ready = asyncio.Event()
         self.thread = self.turn = None
         self.pending = set()
@@ -82,7 +82,7 @@ class NativeReader:
 
 class ApiReader:
     def __init__(self, active):
-        self.reader = engawa.Reader(active)
+        self.reader = engawa.Reader(active, wake=True)
         self.remaining = 3
 
     def definitions(self):

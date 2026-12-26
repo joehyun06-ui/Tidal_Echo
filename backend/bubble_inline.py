@@ -204,6 +204,8 @@ def apply(db, t, cmd, reply):
         item["category"] = cmd.get("category", "")
     db.execute("INSERT INTO gt_bubble_actions VALUES(?,?)", (t.scope, t.mid))
     b.save(db, key, item)
+    from . import daybook
+    daybook.receipt(db, t.path, ("comment" if t.target["parent"] else "preface") if t.target else "bubble")
 
 
 def commit(t, cmd, reply, db=None):
