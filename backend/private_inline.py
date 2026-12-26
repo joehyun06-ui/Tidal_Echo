@@ -10,7 +10,9 @@ import re
 
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
-from . import web_blackbox as mood
+from . import web_blackbox as mood, bubble_inline as bubbles
+
+BUBBLE, END_BUBBLE = "<gt-bubble>", "</gt-bubble>"
 
 BOX, END_BOX = "<gt-box>", "</gt-box>"
 LATER, END_LATER = "<gt-later>", "</gt-later>"
@@ -19,14 +21,14 @@ OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later|box)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:privat|note|later|box|bubble)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, thoughts=None, boxes=None):
+def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -38,7 +40,7 @@ def project(raw, *, live=False, notes=None, thoughts=None, boxes=None):
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in ((BOX, END_BOX, 1200, boxes), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+        for start, close, size, dest in ((BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -121,7 +123,7 @@ def separate_note(data, diary, nonce):
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer
+    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
@@ -130,16 +132,25 @@ class Joint:
     action: dict | None = None
     box: mood.Offer | None = None
     change: dict | None = None
+    bubble: bubbles.Offer | None = None
+    keep: dict | None = None
 
     @property
     def guard(self):
-        if not self.box:
+        if not self.box and not self.bubble:
             return self.plan.nonce
-        return (self.box.nonce,) + tuple(item[key] for _,item in self.box.cues.values()
-            for key in ("reason", "relief") if len(item[key]) >= 4)
+        parts = [self.plan.nonce]
+        if self.box:
+            parts.extend(item[k] for _, item in self.box.cues.values()
+                         for k in ("reason", "relief") if len(item[k]) >= 4)
+        if self.bubble:
+            # Explicitly shared excerpts belong to this invitation only.
+            # Don't let verbatim copies leak to tools or other writing features.
+            parts.extend(self.bubble.excerpts)
+        return tuple(parts)
 
     def public(self, text, *, live=False):
-        return protect(text, self.guard, live) if self.box else text
+        return protect(text, self.guard, live) if self.box or self.bubble else text
 
     @property
     def sid(self):
@@ -155,38 +166,56 @@ class Joint:
         parts = [hint]
         if self.box:
             parts.append(self.box.instruction)
+        if self.bubble:
+            parts.append(self.bubble.instruction)
         if self.pending:
             parts.append(self.pending.instruction)
         if self.offer:
             parts.append(self.offer.instruction)
         if isinstance(self.plan, room.Plan):
             parts.append(self.plan.instruction)
-        if self.box:
+        if self.bubble:
+            parts.append("只用本轮获准的标记。各自单独一行，依次为 gt-box、gt-bubble、gt-later、gt-note、gt-private，不得互相抄录。")
+        elif self.box:
             parts.append("可选标记只出现在最终正文后的独立行，按 gt-box、gt-later、gt-note、gt-private 排列。不可互相复制。")
         elif self.pending and (self.offer or isinstance(self.plan, room.Plan)):
             parts.append("可选标记只出现在最终正文后的独立行，按 gt-later、gt-note、gt-private 排列。不可互相复制。")
         return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
-        notes, thoughts, boxes = [], [], []
-        self.change = None
+        notes, thoughts, boxes, keeps = [], [], [], []
+        box_reason = ""
+        self.change = self.keep = None
         self.shared = self.action = None
-        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes)
-        if self.box:
+        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps)
+        if self.box or self.bubble:
             safe = self.public(safe)
             if any(phrase in part for phrase in self.guard[1:] for part in notes + thoughts + [self.candidate or ""]):
                 notes, thoughts, self.candidate = [], [], None
-            if boxes:
+            if boxes and self.box:
                 try:
                     cmd = json.loads(boxes[0], object_pairs_hook=room.distinct)
                     parsed = mood.fields(cmd, self.box)
-                    why = parsed.get("reason", "")
-                    if (not why or (self.box.nonce not in why and why not in safe and
+                    box_reason = why = parsed.get("reason", "")
+                    copied = self.bubble and any(s in why for s in self.bubble.excerpts)
+                    if (not why or (not copied and self.box.nonce not in why and why not in safe and
                             not any(why in part for part in notes + thoughts + [self.candidate or ""]) and
                             separate({"text":why}, self.candidate, self.box.nonce))):
                         self.change = cmd
                 except Exception:
                     self.change = None
+        if keeps and self.bubble:
+            try:
+                cmd = self.bubble.validate(json.loads(keeps[0], object_pairs_hook=room.distinct))
+                content = (cmd["text"], cmd.get("title", ""))
+                blocked = [*self.guard, *[v for v in box_reason.splitlines() if v]]
+                if (not any(x in value for x in blocked for value in content)
+                        and not any(len(v) >= 4 and v in box_reason for v in content)
+                        and not any(v and v in p for v in content for p in notes + thoughts)
+                        and separate(cmd, self.candidate, self.bubble.nonce)):
+                    self.keep = cmd
+            except Exception:
+                self.keep = None
         if notes and self.offer:
             try:
                 data = json.loads(notes[0], object_pairs_hook=room.distinct)
@@ -221,11 +250,14 @@ class Joint:
         change, self.change = self.change, None
         if self.box and change:
             mood.commit(self.box, change, reply, db)
+        keep, self.keep = self.keep, None
+        if self.bubble and keep:
+            bubbles.commit(self.bubble, keep, reply, db)
 
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = pending = box = None
+    plan = offer = pending = box = bubble = None
     if provider == "api" or native:
         plan = await room.prepare(path, sid, mid, native)
         offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
@@ -234,5 +266,8 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         existing = existing or pending
         box = await asyncio.to_thread(mood.offer, path, sid, mid, native, existing.nonce if existing else None)
     joint = plan or offer or pending or box
+    if provider == "api" or native:
+        bubble = await asyncio.to_thread(bubbles.offer, path, sid, mid, native, joint.nonce if joint else None)
+        joint = joint or bubble
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
-    return Joint(joint, hint, offer=offer, pending=pending, box=box) if joint else hint
+    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble) if joint else hint
