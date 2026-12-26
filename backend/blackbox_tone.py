@@ -136,10 +136,24 @@ class State:
         elif glow and self.until <= self.stamp:
             self.until = self.stamp + GLOW
 
+    def expressive(self):
+        return self.turns < QUIET and self.strength >= 24
+
+    def snapshot(self):
+        """Only summary fields for the current window, never the event or its cause."""
+        return {
+            "mood": self.mood if self.expressive() else "平静",
+            "desire": round(self.desire),
+            "restraint": round(self.restraint),
+            "focus": self.focus if self.expressive() else "无",
+            "afterglow": self.until > self.stamp,
+            "baseline": self.last_change is None,
+        }
+
     def hint(self):
         strong = self.turns < 3 and self.strength >= 55
         lines = []
-        if self.turns < QUIET and self.strength >= 24:
+        if self.expressive():
             if strong:
                 lines.append(self.mood + "，" + STYLE[self.mood] + "。")
             else:

@@ -190,7 +190,7 @@ def describe(item, stamp):
                 relief=item["relief"], easing=item["eased"] is not None and stamp-item["eased"] < COOLDOWN)
 
 
-def tone_hint(path, db, pref, mid, now):
+def tone_state(path, db, pref, mid, now):
     """Replay bounded changes against actual delivered pairs, never page reads or retries."""
     sid = pref["sid"]
     pulses = {r["mid"]: r for r in db.execute(
@@ -198,7 +198,7 @@ def tone_hint(path, db, pref, mid, now):
            FROM gt_mood_tones t WHERE sid=? AND mid<? AND stamp>? ORDER BY mid DESC LIMIT 96""",
         (sid, mid, now - tone.LIFETIME))}
     if not pulses:
-        return ""
+        return tone.State(now)
     # Inspect only ordinary text exchanges in this window. No history text is
     # copied to the model. Crossed boundaries stop the whole earlier sequence.
     pairs = db.execute("""
@@ -241,7 +241,7 @@ def tone_hint(path, db, pref, mid, now):
         state.advance(row["stamp"])
         state.step(tone.validate(change), new_note=bool(row["new_note"]))
     state.advance(now)
-    return state.hint()
+    return state
 
 
 def save_tone(db, ticket, reply, now, change):
@@ -344,7 +344,7 @@ def offer(path, sid, mid, native, nonce=None):
             hint = ""
             if expressive and installed:
                 try:
-                    hint = tone_hint(path, db, pref, mid, now)
+                    hint = tone_state(path, db, pref, mid, now).hint()
                 except Exception:
                     # A bad short-lived signal cannot disable the independent ledger.
                     pass
@@ -488,19 +488,40 @@ class Error(Exception):
         self.status = status
 
 
+def current_tone(path, sid, provider):
+    """A separate read, even during a grant. Never replay notes or renew the lease."""
+    with closing(sqlite3.connect(path, timeout=.5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        pref = active(db, sid, provider)
+        if not pref:
+            raise Error(409)
+        now = int(time.time())
+        state = tone.State(now)
+        if windows.exists(db, "gt_mood_tones"):
+            # Include the latest delivered pair, without creating a new turn.
+            state = tone_state(path, db, pref, 2**63 - 1, now)
+        return dict(ok=True, tone=state.snapshot())
+
+
 def execute(path, sessions, body):
     sid, op = body.get("session"), body.get("op")
     if not isinstance(sid, str) or not windows.ID.fullmatch(sid) or op not in (
-            "state", "enable", "disable", "clear", "close"):
+            "state", "tone", "enable", "disable", "clear", "close"):
         raise Error()
-    if op == "state":
+    if op in ("state", "tone"):
         if set(body) != {"op", "session"}:
             raise Error()
     elif set(body) != {"op", "session", "revision"} or type(body["revision"]) is not int:
         raise Error()
     provider = sessions.get(sid)
+    if provider not in ("api", "codex"):
+        raise Error(409)
+    if op == "tone":
+        return current_tone(path, sid, provider)
     with room.transaction(path) as db:
-        if provider not in ("api", "codex") or not windows.selected(db, sid):
+        if not windows.selected(db, sid):
             raise Error(409)
         root = ctx.root_id(db, sid)
         scope = rel.freeze(db)["relationship_id"]
