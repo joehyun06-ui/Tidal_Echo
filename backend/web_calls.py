@@ -34,7 +34,7 @@ KEY = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-
 ACTIONS = {
     "info": (), "incoming": ("enabled",), "decline": ("mid",), "release": ("ticket",),
     "start": ("key", "invite", "scribe"), "ping": ("key",), "end": ("key",),
-    "speak": ("key", "mid", "part"), "voicemail": ("mid",),
+    "sound": ("key", "mid"), "speak": ("key", "mid", "part"), "voicemail": ("mid",),
 }
 
 
@@ -66,6 +66,7 @@ def validate(sid, data):
 
 
 def schema(db):
+    from . import call_scene
     # Keep only identifiers and timing here. Source text follows the normal message lifecycle.
     db.execute("""CREATE TABLE IF NOT EXISTS web_calls(
         k TEXT PRIMARY KEY, sid TEXT NOT NULL, rev INTEGER NOT NULL, started INTEGER NOT NULL,
@@ -81,6 +82,7 @@ def schema(db):
     db.execute("""CREATE TRIGGER IF NOT EXISTS web_call_edit AFTER UPDATE OF kind,text,meta ON messages
         WHEN NEW.kind!=OLD.kind OR NEW.text!=OLD.text OR instr(NEW.meta,'"web_deleted"')>0
         BEGIN DELETE FROM web_call_invites WHERE mid=OLD.id; END""")
+    call_scene.setup(db)
 
 
 def disconnect(db):
@@ -111,7 +113,7 @@ def admit(db, sid, meta, text):
     if data is None:
         return meta
     try:
-        check(isinstance(data, dict) and data.keys() == {"key", "cue", "cut"})
+        check(isinstance(data, dict) and data.keys() in ({"key", "cue", "cut"}, {"key", "cue", "cut", "scene"}))
         check(type(data["cut"]) is bool and isinstance(data["cue"], str) and data["cue"] in CUES)
         check(db.in_transaction and meta.get("api_session") == sid and meta.get("channel") == "web"
               and meta.get("source") == "relay" and meta.get("client_request_id") and not voice.private(meta)
@@ -123,6 +125,8 @@ def admit(db, sid, meta, text):
             AND json_extract(meta,'$.client_request_id')=? LIMIT 1""", (rid,)).fetchone(), "duplicate", 409)
         db.execute("UPDATE web_calls SET last_request=?,seen=?,part=0,answer=0 WHERE k=?",
                    (rid, now, call["k"]))
+        from . import call_scene
+        call_scene.bind(db, call["k"], rid, data.get("scene"))
         context = dict(meta["web_context_v1"])
         context.pop("voice_request", None)  # do not also create a voice note
         context["web_call"] = {"cue": data["cue"], "cut": data["cut"]}
@@ -238,6 +242,9 @@ def manage(path, data):
             check(db.execute("SELECT changes()").fetchone()[0], "expired", 409)
             return dict(result, started=now)
         call = active(db, sid, data["key"], now)
+        if action == "sound":
+            from . import call_scene
+            return dict(result, **call_scene.consume(db, sid, call, data["mid"], now))
         check(action in ("ping", "end"))
         db.execute("UPDATE web_calls SET seen=?, ended=? WHERE k=?",
                    (now, now if action == "end" else None, call["k"]))
