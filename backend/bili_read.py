@@ -25,6 +25,13 @@ from .web_worlds import Error, check, ident, keys, number
 API = "https://api.bilibili.com"
 PASSPORT = "https://passport.bilibili.com"
 QR = "/x/passport-login/web/qrcode/"
+# The API stays on passport. Only the scan destination in its response varies.
+SCAN_PAGES = frozenset(
+    {
+        ("account.bilibili.com", "/h5/account-h5/auth/scan-web"),
+        ("passport.bilibili.com", "/h5-app/passport/login/scan"),
+    }
+)
 BV = re.compile(r"BV[0-9A-Za-z]{10}")
 WORD = re.compile(r"[a-zA-Z0-9_~-]{5,140}")
 READ = frozenset(
@@ -215,13 +222,21 @@ class Source:
 
                 self.pending = self.scanned = None
                 qr = await self.read(QR + "generate", {}, qr=True)
-                url, key = qr["url"], qr["qrcode_key"]
+                url, key = qr.get("url"), qr.get("qrcode_key")
                 check(
-                    WORD.fullmatch(key)
+                    isinstance(url, str)
                     and len(url) <= 1500
-                    and urlsplit(url).netloc == "passport.bilibili.com"
-                    and urlsplit(url).scheme == "https"
-                    and parse_qs(urlsplit(url).query).get("qrcode_key") == [key],
+                    and not re.search(r"[\x00-\x20\\#]", url)
+                    and isinstance(key, str)
+                    and WORD.fullmatch(key),
+                    "login_failed",
+                    409,
+                )
+                scan = urlsplit(url)
+                check(
+                    scan.scheme == "https"
+                    and (scan.netloc, scan.path) in SCAN_PAGES
+                    and parse_qs(scan.query, keep_blank_values=True).get("qrcode_key") == [key],
                     "login_failed",
                     409,
                 )

@@ -30,6 +30,10 @@ class Watch(IsolatedAsyncioTestCase):
         self.app = FastAPI()
         self.events = []
         self.code = 0
+        self.scan_url = (
+            "https://account.bilibili.com/h5/account-h5/auth/scan-web"
+            "?navhide=1&callback=close&qrcode_key=key12345&from="
+        )
 
         def auth(req):
             if req.headers.get("authorization") != "Bearer fixture":
@@ -69,13 +73,11 @@ class Watch(IsolatedAsyncioTestCase):
 
         item = {"bvid": BV, "title": "<em>晚霞</em>", "pic": "https://i0.hdslb.com/test.jpg", "cid": 222}
         if path.endswith("/generate"):
-            return result(
-                {
-                    "url": "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=key12345",
-                    "qrcode_key": "key12345",
-                }
-            )
+            self.assertEqual(req.url.host, "passport.bilibili.com")
+            return result({"url": self.scan_url, "qrcode_key": "key12345"})
         if path.endswith("/poll"):
+            self.assertEqual(req.url.host, "passport.bilibili.com")
+            self.assertEqual(req.url.params["qrcode_key"], "key12345")
             return httpx.Response(
                 200,
                 json={"code": 0, "data": {"code": 0, "url": "hidden"}},
@@ -167,6 +169,28 @@ class Watch(IsolatedAsyncioTestCase):
         self.assertFalse((await self.call("status"))["pending"])
         self.assertNotIn(SESSION.encode(), bili.secret_file(self.path).read_bytes())
         self.assertEqual((await self.call("status"))["suffix"], UID[-4:])
+
+    async def test_legacy_passport_qr(self):
+        self.scan_url = "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=key12345"
+        await self.login()
+
+    async def test_untrusted_or_mismatched_qr_never_starts_a_flow(self):
+        url = self.scan_url
+        for candidate in (
+            url.replace("https://", "http://"),
+            url.replace("account.bilibili.com", "account.bilibili.com.example.invalid"),
+            url.replace("account.bilibili.com", "passport.bilibili.com"),
+            url.replace("/auth/scan-web", "/redirect"),
+            url.replace("key12345", "other-key"),
+            url + "&qrcode_key=",
+            url + "#fragment",
+        ):
+            self.scan_url = candidate
+            result = await self.call("qr", 409)
+            self.assertEqual(result["error"], "login_failed")
+            self.assertNotIn("png", result)
+            self.assertFalse((await self.call("status"))["pending"])
+        self.assertFalse(bili.secret_file(self.path).exists())
 
     async def test_owner_login_commit_read_unlink(self):
         await self.call("catalog", 409, page=1, q="", tab="history")
