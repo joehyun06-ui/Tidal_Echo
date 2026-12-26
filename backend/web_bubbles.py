@@ -216,6 +216,8 @@ def save(db, key, b):
             WHERE id=? AND scope=? AND rev=?""",
             (b["rev"], b["touched"], pending, payload, b["id"], b["scope"], b["rev"]-1))
         check(changed.rowcount, "stale", 409)
+    from . import scent_book
+    scent_book.link(db,b)
 
 
 def make(sid, scope, bid, author, title, lines):
@@ -298,6 +300,9 @@ def owner(path, q, files=()):
     with room.transaction(path) as db:
         scope = rel.freeze(db)["relationship_id"]
         ensure(db)
+        if op in ("scent_list","scent_read","scent_set"):
+            from . import scent_book
+            return scent_book.owner(db,scope,q)
         if op in ("mode", "toggle", "choose", "create"):
             sid = q.get("sid")
             binding(db, sid)

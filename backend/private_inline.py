@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import re
 
+from . import scent_book
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
 from . import web_blackbox as mood, bubble_inline as bubbles, chat_choices as choices, wake_attention as attention
@@ -97,6 +98,8 @@ def private_arguments(args, nonce):
     payload = json.dumps(args, ensure_ascii=False)
     needles = nonce if isinstance(nonce, tuple) else (nonce,)
     return (any(part in payload for part in needles) or bool(TAG.search(payload))
+            or bool(re.search(r"(?i)(?:<|&lt;|＜)\s*/?\s*(?:gt[_ -]?heart|trace(?:\s+lock))",payload))
+            or bool(re.search(r'"locked"\s*:\s*true',payload.replace('\\"', '"'),re.I))
             or bool(BARE.search(payload.replace('\\"', '"'))))
 
 
@@ -123,7 +126,7 @@ def separate_note(data, diary, nonce):
 
 @dataclass(repr=False)
 class Joint:
-    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer | choices.Offer | attention.Context
+    plan: room.Plan | gifts.Offer | later.Offer | mood.Offer | bubbles.Offer | choices.Offer | attention.Context | scent_book.Book
     heart: object
     candidate: str | None = None
     offer: gifts.Offer | None = None
@@ -138,6 +141,7 @@ class Joint:
     decision: str | None = None
     wake: attention.Context | None = None
     update: dict | None = None
+    book: scent_book.Book | None = None
 
     @property
     def muted(self):
@@ -145,7 +149,7 @@ class Joint:
 
     @property
     def guard(self):
-        if not self.box and not self.bubble and not self.chat and not self.wake:
+        if not self.box and not self.bubble and not self.chat and not self.wake and not self.book:
             return self.plan.nonce
         parts = [self.plan.nonce]
         if self.box:
@@ -157,12 +161,16 @@ class Joint:
             parts.extend(self.bubble.excerpts)
         if self.wake:
             parts.extend(self.wake.excerpts)
+        if self.book:
+            parts.extend(self.book.excerpts)
         return tuple(parts)
 
     def public(self, text, *, live=False):
+        if live and self.book and self.book.writing:
+            return ""
         if live and self.chat and (self.chat.split or self.muted or self.chat.prefs["allow"]):
             return ""
-        return protect(text, self.guard, live) if self.box or self.bubble or self.chat or self.wake else text
+        return protect(text, self.guard, live) if self.box or self.bubble or self.chat or self.wake or self.book else text
 
     @property
     def sid(self):
@@ -176,6 +184,8 @@ class Joint:
     def instruction(self):
         hint = getattr(self.heart, "instruction", self.heart)
         parts = [hint]
+        if self.book:
+            parts.append(self.book.instruction)
         if self.chat:
             parts.append(self.chat.instruction)
         if self.box:
@@ -206,6 +216,8 @@ class Joint:
         self.shared = self.action = None
         chats, wakes = [], []
         self.update = None
+        if self.book and self.book.writing:
+            raw = self.book.frame(raw, self.guard)
         safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, wakes=wakes)
         self.decision = self.chat.parse(chats[0]) if self.chat and len(chats)==1 else None
         if self.muted or self.decision == "禁言":
@@ -230,6 +242,12 @@ class Joint:
             if any(s in part for s in self.wake.excerpts for part in
                    notes + thoughts + boxes + keeps + [self.candidate or ""]):
                 notes, thoughts, boxes, keeps, self.candidate = [], [], [], [], None
+        if self.book:
+            if any(s in part for s in self.book.excerpts for part in
+                   notes + thoughts + boxes + keeps + chats + wakes + [self.candidate or ""]):
+                notes, thoughts, boxes, keeps, self.candidate = [], [], [], [], None
+                self.decision = self.update = None
+            safe = self.public(safe)
         if self.chat:
             safe = self.public(safe)
         if self.box or self.bubble:
@@ -307,7 +325,7 @@ class Joint:
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):
     from .inner_trace import prepare as heart
-    plan = offer = pending = box = bubble = chat = wake = None
+    plan = offer = pending = box = bubble = chat = wake = book = None
     if provider == "api" or native:
         chat = await asyncio.to_thread(choices.offer, path, sid, mid, native)
         if chat and chat.prefs["muted"]:
@@ -328,5 +346,14 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         wake = await asyncio.to_thread(attention.offer, path, sid, provider, mid=mid, native=native,
                                        nonce=joint.nonce if joint else None)
         joint = joint or wake
+        book = await asyncio.to_thread(scent_book.offer, path, sid, mid, provider, native,
+                                       joint.nonce if joint else None)
+        joint = joint or book
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
-    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble, chat=chat, wake=wake) if joint else hint
+    if book:
+        if book.writing and hasattr(hint, "book"):
+            hint.book = book
+        else:
+            book.writing = False
+    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble, chat=chat,
+                 wake=wake, book=book) if joint else hint

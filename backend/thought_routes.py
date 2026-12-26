@@ -28,6 +28,8 @@ class TranslationService:
         with store.connect(path) as conn:
             conn.execute("BEGIN")
             row = original(conn, sid, tid)
+            if not row["content"]:
+                raise HTTPException(404, "thought_unavailable")
             if row["source_language"] == target:
                 return row, None, None
             key = store.cache_key(row, target, self.translator)
@@ -73,11 +75,16 @@ def install(relay, translator=None):
     def show(request: Request, thought_id: str):
         sid = validate(request, thought_id)
         with store.connect(relay.DB_PATH) as conn:
+            from . import scent_book
+            conn.execute("BEGIN")
             row = original(conn, sid, thought_id)
-        payload = {"thought_id": thought_id, "message_id": row["message_id"],
-                   "summary": store.preview(row), "source_language": row["source_language"]}
-        if request.query_params.get("preview") != "1":
-            payload["content"] = row["content"]
+            preview = request.query_params.get("preview") == "1"
+            payload = {"thought_id": thought_id, "message_id": row["message_id"],
+                       **scent_book.presentation(conn,row,preview)}
+            if not payload.get("locked"):
+                payload.update(summary=payload.get("scent") or store.preview(row),source_language=row["source_language"])
+                if not preview:
+                    payload["content"] = row["content"]
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @relay.app.post("/api/thoughts/{thought_id}/translate")

@@ -119,6 +119,7 @@ class Inline:
     thresholds: object
     direction: str
     start: float
+    book: object = None
 
     @property
     def mid(self):
@@ -187,4 +188,4 @@ class Inline:
         if journal.save(self.path, self.sid, self.events, state, plan, extra, status,
                         writing, time.monotonic() - self.start, prepared=bool(self.direction)) and prose:
             stage(self.path, self.sid, item.mid, self.provider, prose, source_language='zh-CN',
-                  expected_text=item.text, summary=summary)
+                  expected_text=item.text, summary=summary, book=self.book)

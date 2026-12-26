@@ -144,6 +144,7 @@ class LegacyInline:
     provider: str
     text: str
     limit: int
+    book: object = None
 
     @property
     def instruction(self):
@@ -156,11 +157,15 @@ class LegacyInline:
         body, header = split(raw)
         if body.strip() and header:
             try:
+                if self.book:
+                    obj = json.loads(header)
+                    obj.setdefault("response_mode", "listen")
+                    header = json.dumps(obj,ensure_ascii=False)
                 prose, _, summary = _public_piece(dict(outcome="success", text=header), self.limit)
                 if prose:
                     stage(self.path, self.sid, self.mid, self.provider, prose,
                           source_language="zh-CN", legacy_text=self.text,
-                          summary=summary)
+                          summary=summary,book=self.book)
             except Exception:
                 pass
         return body

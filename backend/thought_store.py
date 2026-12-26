@@ -37,7 +37,7 @@ def initialize(conn):
 
 
 def stage(path, sid, mid, provider, prose, *, source_language=None, expected_text=None,
-          summary=None, legacy_text=None):
+          summary=None, legacy_text=None, book=None):
     # Cross-process handoff. Only seal() can attach a completed, canonical reply.
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -54,10 +54,16 @@ def stage(path, sid, mid, provider, prose, *, source_language=None, expected_tex
                     (mid,sid,expected_text)).fetchone():
                 return
         conn.execute("DELETE FROM thoughts WHERE message_id IS NULL AND created_at < unixepoch()-86400")
-        conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language,summary)
+        tid = uuid.uuid4().hex
+        locked = bool(book and book.card.get("locked"))
+        inserted = conn.execute("""INSERT OR IGNORE INTO thoughts(id,session_id,provider,prompt_id,content,source_language,summary)
             SELECT ?,?,?,id,?,?,? FROM messages WHERE id=? AND direction='in' AND kind='user'
               AND json_extract(meta,'$.api_session')=? AND json_extract(meta,'$.web_deleted') IS NULL""",
-            (uuid.uuid4().hex, sid, provider, prose, source_language, summary, mid, sid))
+            (tid, sid, provider, "" if locked else prose, source_language, None if locked else summary, mid, sid))
+        if inserted.rowcount and book and book.card:
+            if (book.sid,book.mid,book.provider)!=(sid,mid,provider):
+                raise ValueError("scent_scope_changed")
+            book.attach(path,conn,tid,prose,summary)
 
 
 def seal(conn, reply_id, meta):
