@@ -17,7 +17,7 @@ class NativeReader:
         self.calls = set()
 
     def definitions(self):
-        spec = engawa.definition()
+        spec = engawa.definition(wake=True)
         return [
             {
                 "name": engawa.NAME,
@@ -86,7 +86,7 @@ class ApiReader:
         self.remaining = 3
 
     def definitions(self):
-        return [engawa.definition()] if self.remaining else []
+        return [engawa.definition(wake=True)] if self.remaining else []
 
     async def invoke(self, name, arguments):
         if name != engawa.NAME or not self.remaining:

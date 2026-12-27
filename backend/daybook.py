@@ -14,6 +14,8 @@ from .web_world_routes import body_of, run
 from .web_mcp_credentials import cipher
 
 TITLES = {
+    "x_feed": "逛了 X 首页", "xhs_feed": "逛了小红书", "x_read": "读了 X 帖子",
+    "xhs_read": "读了小红书笔记", "x_search": "在 X 看了一个话题", "xhs_search": "在小红书看了一个话题",
     "sky_tonight": "看了今夜的天空", "daily_art": "看了今日馆藏", "daily_poem": "读了今日诗词",
     "apod": "翻了天文图", "on_this_day": "读了历史上的今天", "arxiv_new": "翻了新论文目录",
     "hobby_corner": "翻了兴趣栏", "rss_read": "浏览了订阅", "web_read": "读了网页",

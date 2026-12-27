@@ -87,21 +87,41 @@ def _describe(action, args, data):
     return label + (" · " + tag if tag else ""), [x.get("title") or x.get("name") for x in rows]
 
 
-def record(folder, action, args, data):
+def record(folder, action, args, data, *, waking=False):
     if action not in BROWSE or not remember() or data.get("ok") is not True:
         return
+    title, rows = _describe(action, args, data)
+    return write(
+        folder,
+        action,
+        title,
+        rows,
+        data.get("truncated") is True,
+        topic=args.get("feed_url") or args.get("category") or title,
+        waking=waking,
+    )
+
+
+def write(folder, action, title, rows, partial, *, topic, waking, site=""):
+    if not remember():
+        return None
     from .vendor.engawa_mcp import reads, store
 
-    title, rows = _describe(action, args, data)
     titles = [value for x in rows if (value := clean(x))]
     entry = {
         "kind": action,
         "title": clean(title),
         "headlines": titles[:5],
-        "partial": len(titles) > 5 or data.get("truncated") is True,
+        "partial": len(titles) > 5 or partial,
+        "tide": True,
+        "topic": clean(topic, 120),
+        "site": site,
+        "wake": bool(waking),
     }
     target = folder / "reads.json"
     if target.is_symlink():
         return
     journal = store.CappedStore(target, reads.MAX_ITEMS, reads.MAX_AGE_DAYS)
-    journal.put("visit:" + secrets.token_hex(12), entry)
+    key = "visit:" + secrets.token_hex(12)
+    journal.put(key, entry)
+    return key

@@ -197,7 +197,7 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
         with e._slot(self.root):
             pass
 
-    def test_all_fifteen_are_visible_to_chat_and_both_wake_modes(self):
+    def test_builtin_tools_and_private_note_visible_to_both_wake_modes(self):
         self.assertEqual(len(set(e.ACTIONS)), 15)
         self.assertEqual(set(e.EDITS), {"shelf_add", "shelf_remove", "hobby_add", "hobby_remove"})
         schemas = [
@@ -206,5 +206,5 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
             wake.NativeReader(lambda: True).definitions()[0]["inputSchema"],
         ]
         for schema in schemas:
-            self.assertEqual(set(schema["properties"]["action"]["enum"]), set(e.ACTIONS))
+            self.assertEqual(set(schema["properties"]["action"]["enum"]), {*e.ACTIONS, "surf_note"})
             self.assertNotIn("url", schema["properties"])

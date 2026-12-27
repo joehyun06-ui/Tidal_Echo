@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import engawa, engawa_collection
+from . import engawa, engawa_collection, tide_link, tide_surf
 from .engawa_visits import BROWSE, clean, remember
 
 HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -97,12 +97,13 @@ def _item(row):
             "author": clean(row.get("author"), 80),
             "sentence": clean(row["sentence"], 240),
         }
-    if kind in BROWSE and title:
+    if (kind in BROWSE or kind in tide_surf.SOCIAL) and title:
         lines = row.get("headlines")
         return {
             "kind": kind,
             "title": title,
             "partial": row.get("partial") is True,
+            **({"note": clean(row["note"], 400)} if row.get("note") else {}),
             "headlines": [value for t in lines[:5] if (value := clean(t))] if isinstance(lines, list) else [],
         }
     return None
@@ -174,6 +175,7 @@ def overview(db_path, before=0):
     }
     if not before:
         result.update(
+            social=tide_link.status(folder),
             subscriptions=_owned(folder, True, BUILTIN),
             hobbies=_owned(folder, False, BUILTIN),
             builtins=[_source(k, row) for k, row in BUILTIN.items()],
@@ -182,6 +184,8 @@ def overview(db_path, before=0):
 
 
 def install(relay):
+    tide_link.install(relay)
+
     @relay.app.get("/app/engawa")
     async def read(request: Request):
         try:
