@@ -121,6 +121,8 @@ def install_relay(relay):
         web_watch.install(relay)
         from . import web_journal
         web_journal.install(relay)
+        from . import web_memo
+        web_memo.install(relay)
         from . import web_tasogare
         web_tasogare.install_relay(relay)
         from . import night_ferry

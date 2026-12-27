@@ -139,3 +139,6 @@ class LedgerServices:
                 session_provider=lambda sid: (self._row(sid) or {}).get('provider'),
                 message_source=self.messages, continuations=self.continuations,
                 manual_compactions=self.manual_compactions, prefix=prefix)
+        if prefix == "/loop":
+            from .web_memo import install_usage
+            install_usage(app, self.ledger, check_auth)
