@@ -24,7 +24,7 @@ class PortableMemoryTests(unittest.TestCase):
             CREATE TABLE memory_items(id INTEGER PRIMARY KEY,status,sensitivity,kind,scope_type,
                 scope_ref,normalized_content,explicitness,first_observed_at,last_confirmed_at,
                 updated_at,memory_key,normalized_fingerprint);
-            CREATE TABLE messages(id INTEGER PRIMARY KEY,meta,text);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,meta,text,kind TEXT NOT NULL DEFAULT 'user');
             CREATE TABLE memory_sources(memory_id,canonical_message_id);
             CREATE TABLE memory_candidate_sources(memory_id,canonical_message_id);
         """)
@@ -39,7 +39,7 @@ class PortableMemoryTests(unittest.TestCase):
         self.conn.execute("INSERT INTO memory_items VALUES (?,?,?,'relationship',?,?,?,"
                           "'explicit','a','b','c','internal-key','fingerprint')",
                           (i, status, sensitivity, scope, ref, "正文"+str(i)))
-        self.conn.execute("INSERT INTO messages VALUES (?,?,?)",
+        self.conn.execute("INSERT INTO messages(id,meta,text) VALUES (?,?,?)",
                           (i, json.dumps({"api_session": "a", **meta}), "private-source-body"))
         table = "memory_sources" if i % 2 else "memory_candidate_sources"
         self.conn.execute("INSERT INTO "+table+" VALUES (?,?)", (i, i))
@@ -68,6 +68,35 @@ class PortableMemoryTests(unittest.TestCase):
         self.assertEqual(page["items"][0]["source_sessions"], ["a"])
         for token in ("internal-key", "fingerprint", "private-source-body"):
             self.assertNotIn(token, json.dumps(page))
+
+    def test_redaction_markers_and_missing_sources_exclude_entire_item(self):
+        self.add(1, deleted=True)
+        self.add(2, api_session="__deleted__")
+        self.add(3)
+        self.add(4, api_session=None, deleted=False)
+        self.add(5)
+        self.add(6)
+        with self.conn:
+            self.conn.execute("UPDATE messages SET kind='deleted' WHERE id=3")
+            self.conn.execute("DELETE FROM messages WHERE id=5")
+            self.conn.execute("INSERT INTO memory_sources VALUES (6,1)")
+        page = self.reader.read_portable_page(0, 0)
+        self.assertEqual(page["omitted"], 5)
+        self.assertEqual([row["content"] for row in page["items"]], ["正文4"])
+        self.assertEqual(page["items"][0]["source_sessions"], ["__legacy__"])
+
+    def test_all_omitted_page_still_advances_and_rechecks_next_page(self):
+        for i in range(1, 65):
+            self.add(i, deleted=True)
+        self.add(65)
+        self.add(66)
+        first = self.reader.read_portable_page(0, 0)
+        self.assertEqual(first, {"items": [], "omitted": 64, "next": 64, "through": 66})
+        with self.conn:
+            self.conn.execute("UPDATE messages SET kind='deleted' WHERE id=65")
+        second = self.reader.read_portable_page(first["next"], first["through"])
+        self.assertEqual([row["content"] for row in second["items"]], ["正文66"])
+        self.assertEqual((second["omitted"], second["next"]), (1, 0))
 
     def test_export_passes_retrieval_limit_and_excludes_new_arrivals(self):
         for i in range(1, 69):

@@ -2841,10 +2841,16 @@ class MemoryReader:
                 result = []
                 omitted = 0
                 for row in page:
+                    # Session purge replaces web_deleted with a redacted message
+                    # when a foreign key needs its ID. Check both forms on every
+                    # source, including candidates and mixed-source memories.
                     linked = conn.execute(
                         """SELECT m.id,
                                   json_extract(m.meta,'$.api_session') AS sid,
                                   json_extract(m.meta,'$.web_deleted') IS NOT NULL
+                                    OR m.kind = 'deleted'
+                                    OR coalesce(json_extract(m.meta,'$.deleted'),0) != 0
+                                    OR coalesce(json_extract(m.meta,'$.api_session'),'') = '__deleted__'
                                     OR coalesce(json_extract(m.meta,'$.whisper'),0) != 0
                                     OR coalesce(json_extract(m.meta,'$.private'),0) != 0 AS hidden
                              FROM (
