@@ -136,6 +136,29 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(tide_link.status(self.folder)["paired"])
         self.assertFalse(self.file.exists())
 
+    async def test_existing_pair_survives_restart_and_logs_only_authenticated_connection(self):
+        with patch("builtins.print") as printed:
+            await self.pair()
+            self.assertEqual((await self.post(secrets.token_urlsafe(32), "wait")).status_code, 401)
+            printed.assert_not_called()
+            for _ in range(2):
+                app = FastAPI()
+                tide_link.install(SimpleNamespace(app=app, DB_PATH=str(self.path)))
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="https://relay/app/engawa/"
+                ) as client:
+                    for _ in range(2):
+                        with patch.object(tide_link, "_take", return_value={"id": "fixture"}):
+                            res = await client.post(
+                                "browser",
+                                json={"op": "wait"},
+                                headers={"authorization": "Bearer " + self.device},
+                            )
+                        self.assertEqual(res.status_code, 200)
+                    printed.assert_called_once_with("engawa_mcp browser=online", flush=True)
+                    printed.reset_mock()
+            self.assertFalse(self.file.exists())
+
     async def test_api_search_read_note_and_recall(self):
         await self.pair()
         waiter = await self.listen()

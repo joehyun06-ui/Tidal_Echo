@@ -195,6 +195,7 @@ async def browse(folder, action, choice, active):
 
 def install(relay):
     folder = Path(relay.DB_PATH).resolve().parent / "engawa"
+    last_poll = None
 
     @relay.app.post("/app/engawa/connection")
     async def connection(request: Request):
@@ -221,6 +222,7 @@ def install(relay):
     @relay.app.post("/app/engawa/browser")
     async def exchange(request: Request):
         async def serve():
+            nonlocal last_poll
             h = request.headers.get("authorization", "")
             check(
                 not request.query_params
@@ -233,8 +235,16 @@ def install(relay):
             data = await body_of(request, 43000)
             answer = await asyncio.to_thread(_claim, folder, token, data)
             if answer is not None:
+                if data.get("op") == "pair":
+                    last_poll = None
                 return answer
-            limit = time.monotonic() + 17
+            # Only an authenticated wait reaches here. Report a connection once
+            # per startup/reconnect, without device, content or job metadata.
+            now = time.monotonic()
+            if last_poll is None or now - last_poll >= 48:
+                print("engawa_mcp browser=online", flush=True)
+            last_poll = now
+            limit = now + 17
             while time.monotonic() < limit and not await request.is_disconnected():
                 job = await asyncio.to_thread(_take, folder, token)
                 if job:
