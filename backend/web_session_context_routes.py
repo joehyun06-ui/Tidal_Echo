@@ -121,6 +121,8 @@ def install_relay(relay):
         web_journal.install(relay)
         from . import night_ferry
         night_ferry.install_relay(relay)
+        from . import web_sticker_mask
+        web_sticker_mask.install(relay)
         from . import web_handoff
         web_handoff.install(relay)
         from . import web_blackbox
