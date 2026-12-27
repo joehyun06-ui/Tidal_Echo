@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import engawa, engawa_collection, tide_link, tide_surf
+from . import engawa, engawa_collection, tide_interactions, tide_link, tide_surf
 from .engawa_visits import BROWSE, clean, remember
 
 HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -176,6 +176,7 @@ def overview(db_path, before=0):
     if not before:
         result.update(
             social=tide_link.status(folder),
+            interactions=tide_interactions.list_items(folder),
             subscriptions=_owned(folder, True, BUILTIN),
             hobbies=_owned(folder, False, BUILTIN),
             builtins=[_source(k, row) for k, row in BUILTIN.items()],

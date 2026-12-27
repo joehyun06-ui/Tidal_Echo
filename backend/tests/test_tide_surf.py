@@ -15,6 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from fastapi import FastAPI, HTTPException
+from PIL import Image
+
 from backend import (
     api_mcp_model,
     codex_mcp_chat,
@@ -27,8 +30,6 @@ from backend import (
     tide_surf,
     web_engawa,
 )
-from fastapi import FastAPI, HTTPException
-from PIL import Image
 
 X = "https://x.com/exhibit/status/123456"
 RED = "https://www.xiaohongshu.com/explore/" + "a" * 24
@@ -125,6 +126,167 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(value["untrusted_external_content"] and value["can_note"])
         return value
 
+    async def online_v4(self):
+        await self.pair()
+        tide_link._claim(self.folder, tide_link._digest(self.device), {"op": "wait", "visual": 4})
+        self.assertTrue(tide_link.status(self.folder)["social_v4"])
+
+    async def decide(self, ticket, decision="approve", user="fixture", **extra):
+        return await self.http.post(
+            "interaction",
+            headers={"authorization": "Bearer " + user},
+            json={"id": ticket, "decision": decision, **extra},
+        )
+
+    def approvals(self):
+        return web_engawa.overview(self.path)["interactions"]
+
+    async def test_social_approval_cannot_be_forged_or_replayed(self):
+        await self.online_v4()
+        token = tide_link._digest(self.device)
+        turn = engawa.Reader(lambda: True, wake=True)
+        with patch.object(
+            tide_link, "browse", return_value=[{"url": X, "text": "Flowers", "title": "Plants"}]
+        ):
+            await turn.invoke(args("x_search", "Garden #52"))
+            self.assertFalse((await turn.invoke(args("x_like", "post1")))["ok"])
+            await turn.invoke(args("x_read", "post1"))
+        self.assertFalse((await turn.invoke(args("xhs_comment", "post1 Hi")))["ok"])
+        self.assertFalse((await turn.invoke(args("x_reply", X + " Hi")))["ok"])
+        self.assertFalse((await turn.invoke(args("x_like", "post1 Hi")))["ok"])
+        message = "好喜欢这里的光。\nThank you!"
+        for _ in range(2):
+            proposal = await turn.invoke(args("x_reply", "post1 " + message))
+            self.assertTrue(proposal["confirmation_required"])
+            self.assertFalse(proposal["executed"])
+            self.assertNotIn("id", proposal)
+        (item,) = self.approvals()
+        ticket = item["id"]
+        self.assertEqual((item["url"], item["comment"], item["state"]), (X, message, "draft"))
+        self.assertFalse((await turn.invoke(args("approve", ticket)))["ok"])
+        self.assertIsNone(tide_link._take(self.folder, token))
+        self.assertEqual((await self.post(self.device, "begin", id=ticket)).status_code, 409)
+        self.assertEqual((await self.decide(ticket, user=self.device)).status_code, 401)
+        self.assertEqual((await self.decide(ticket, comment="Changed")).status_code, 400)
+        self.assertIsNone(tide_link._take(self.folder, token))
+        with patch.dict(os.environ, GUITING_ENGAWA_ENABLED="0"):
+            self.assertEqual((await self.decide(ticket)).status_code, 409)
+        answers = await asyncio.gather(self.decide(ticket), self.decide(ticket))
+        self.assertEqual(sorted(r.status_code for r in answers), [200, 409])
+        job = (await self.post(self.device, "wait", visual=4)).json()["job"]
+        self.assertEqual(job, {"id": ticket, "action": "interaction"})
+        self.assertIsNone(tide_link._take(self.folder, token))
+        self.assertEqual(
+            (await self.post(self.device, "begin", id=ticket, comment="Changed")).status_code, 400
+        )
+        self.assertEqual(
+            (await self.post(self.device, "begin", id=ticket)).json()["intent"],
+            {"action": "x_reply", "url": X, "comment": message},
+        )
+        self.assertEqual((await self.post(self.device, "begin", id=ticket)).status_code, 409)
+        self.assertEqual((await self.decide(ticket, "dismiss")).status_code, 409)
+        self.assertTrue((await self.post(self.device, "receipt", id=ticket, state="uncertain")).json()["ok"])
+        self.assertEqual(
+            (await self.post(self.device, "receipt", id=ticket, state="confirmed")).status_code, 409
+        )
+        self.assertEqual((await self.decide(ticket)).status_code, 409)
+        self.assertEqual(self.approvals()[0]["state"], "uncertain")
+        self.assertIsNone(tide_link._take(self.folder, token))
+        self.assertEqual((await self.decide(ticket, "dismiss")).status_code, 200)
+        self.assertFalse(self.approvals())
+
+    async def test_approval_expires_revokes_and_never_repeats_on_failure(self):
+        await self.online_v4()
+        token = tide_link._digest(self.device)
+        turn = engawa.Reader(lambda: True)
+        profile = "https://www.xiaohongshu.com/user/profile/" + "b" * 24
+        with patch.object(
+            tide_link, "browse", return_value=[{"kind": "user", "url": profile, "title": "Plant"}]
+        ):
+            result = await turn.invoke(args("xhs_users", "garden"))
+            self.assertEqual(result["entries"][0]["user_ref"], "user1")
+            self.assertFalse((await turn.invoke(args("x_follow", "user1")))["ok"])
+            self.assertTrue((await turn.invoke(args("xhs_follow", "user1")))["confirmation_required"])
+        ticket = self.approvals()[0]["id"]
+        self.assertEqual((await self.decide(ticket, "dismiss")).status_code, 200)
+        self.assertEqual((await self.decide(ticket)).status_code, 409)
+        self.assertTrue((await turn.invoke(args("xhs_follow", "user1")))["confirmation_required"])
+        ticket = self.approvals()[0]["id"]
+        with patch.object(tide_link.time, "time", return_value=5000000000):
+            self.assertEqual((await self.decide(ticket)).status_code, 409)
+            self.assertFalse(self.approvals())
+        self.assertTrue((await turn.invoke(args("xhs_follow", "user1")))["confirmation_required"])
+        ticket = self.approvals()[0]["id"]
+        await self.decide(ticket)
+        self.assertEqual(tide_link._take(self.folder, token)["id"], ticket)
+        self.assertEqual((await self.post(self.device, "begin", id=ticket)).status_code, 200)
+        with patch.object(tide_link.time, "time", return_value=5000000000):
+            self.assertEqual(self.approvals()[0]["state"], "uncertain")
+        self.assertIsNone(tide_link._take(self.folder, token))
+        self.assertTrue((await self.post("fixture", "disconnect")).json()["ok"])
+        self.assertFalse(self.approvals())
+        self.assertEqual((await self.post(self.device, "begin", id=ticket)).status_code, 401)
+
+    async def test_new_browsing_actions_and_uncapped_chat_and_wake(self):
+        await self.online_v4()
+        profile = "https://www.xiaohongshu.com/user/profile/" + "c" * 24
+        people = [{"kind": "user", "title": "test", "url": profile}]
+        turn = engawa.Reader(lambda: True)
+        actions = engawa.definition()["parameters"]["properties"]["action"]["enum"]
+        self.assertTrue(set(tide_surf.UNMETERED) <= set(actions))
+        self.assertFalse({"begin", "approve", "interaction", "receipt"} & set(actions))
+        for name in ("x_users", "xhs_users", "x_search", "xhs_search"):
+            for cmd in ("https://other.test/abc", "foo@example.org", "password=123", "KEY\ntest"):
+                self.assertEqual((await turn.invoke(args(name, cmd)))["status"], "invalid_choice")
+        with patch.object(tide_link, "browse", return_value=people) as read:
+            for action, choice, canonical in [
+                ("xhs_users", "街角 #4|2", "街角 #4#2"),
+                ("xhs_profile", "user1", profile),
+                ("xhs_following", "user1|3", profile + "#3"),
+                ("xhs_following", "", "#1"),
+                ("x_profile", "@Example", "https://x.com/example"),
+                ("x_users", "@example", "@example#1"),
+                ("x_following", "|2", "#2"),
+            ]:
+                self.assertTrue((await turn.invoke(args(action, choice)))["ok"])
+                self.assertEqual(read.await_args.args[2], canonical)
+            self.assertFalse((await turn.invoke(args("x_profile", "user1")))["ok"])
+        for wake in (False, True):
+            current = engawa.Reader(lambda: True, wake=wake)
+            with patch.object(tide_link, "browse", return_value=[{"title": "First", "url": RED}]):
+                for n in range(10):
+                    self.assertTrue((await current.invoke(args("xhs_search", f"水彩 {n}")))["ok"])
+                    self.assertTrue((await current.invoke(args("xhs_read", "post" + str(n + 1))))["ok"])
+            self.assertFalse(current.seen)
+        with patch.object(
+            tide_link, "browse", return_value=[{"title": "画册", "url": RED, "next_offset": 4}]
+        ) as read:
+            self.assertTrue((await current.invoke(args("xhs_read", "post1")))["more_images"])
+            read.return_value = [{"title": "画册", "url": RED}]
+            self.assertTrue((await current.invoke(args("xhs_more", "post1")))["ok"])
+            self.assertEqual(read.await_args.args[2], RED + "#4")
+            self.assertFalse((await current.invoke(args("xhs_more", "post1")))["ok"])
+
+    async def test_worker_writes_only_on_consumed_ticket(self):
+        for action in tide_reader.INTENTS:
+            with self.assertRaises(ValueError):
+                await tide_reader.Reader(None, None).execute(args(action, "post1"))
+        with (
+            patch.object(tide_reader, "send", side_effect=RuntimeError("no grant")),
+            patch.object(tide_reader, "approved_action") as act,
+        ):
+            with self.assertRaises(RuntimeError):
+                await tide_reader.interact(None, "device", "ticket")
+            act.assert_not_called()
+        intent = {"action": "x_like", "url": X, "comment": ""}
+        with (
+            patch.object(tide_reader, "send", return_value={"intent": intent}) as send,
+            patch.object(tide_reader, "approved_action", side_effect=TimeoutError) as act,
+        ):
+            await tide_reader.interact(None, "device", "ticket")
+            act.assert_awaited_once_with(None, intent)
+            send.assert_called_with("device", "receipt", id="ticket", state="uncertain")
+
     async def test_install_and_revoke(self):
         script = await self.http.get("reader.py")
         self.assertEqual(script.content, Path(tide_reader.__file__).read_bytes())
@@ -185,8 +347,8 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         stamps = [row["_at"] for row in tide_surf.recent(self.folder)]
         self.assertTrue((await call(args("surf_note", NOTE)))["saved"])
         self.assertEqual([row["_at"] for row in tide_surf.recent(self.folder)], stamps)
-        # A detail has its own budget. Searching and writing a note used two of the three base calls.
-        self.assertEqual(api.remaining, 1)
+        # Social reading stays available before and after a non-social call.
+        self.assertTrue(api.definitions())
         self.assertNotIn("PRIVATE", self.file.read_text())
         self.assertNotIn("https://", self.file.read_text())
         snapshot = web_engawa.overview(self.path)
@@ -199,7 +361,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await turn.invoke(args("x_read", "post1")))["ok"])
         with patch.object(engawa, "_call", return_value={"ok": True}):
             self.assertTrue((await call(args("sky_tonight")))["ok"])
-        self.assertEqual(api.definitions(), [])
+        self.assertTrue(api.definitions())
 
     async def test_codex_feed_detail_same_turn_only(self):
         await self.pair()
@@ -300,10 +462,9 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(tide_images._location(job["id"]).exists())
             for file in (self.file, self.folder / "browser.sqlite3"):
                 self.assertNotIn(received[0].encode(), file.read_bytes())
-        self.assertEqual(turn.remaining(), (1, 0))
+        self.assertFalse(turn.seen)
         self.assertTrue((await turn.invoke(args("surf_note", NOTE)))["saved"])
-        self.assertEqual(turn.remaining(), (0, 0))
-        self.assertEqual((await turn.invoke(args("sky_tonight")))["status"], "turn_limit")
+        self.assertEqual(len(turn.seen), 1)
 
     async def test_api_wake_forwards_visual_inputs_not_base64_text(self):
         reader = engawa_wake.ApiReader(lambda: True)
@@ -314,6 +475,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
                 args("xhs_feed"),
                 args("xhs_read", "post2"),
                 args("x_read", "post1"),
+                *[args("x_feed"), args("x_read", "post1")] * 8,
                 args("surf_note", NOTE),
             ]
         )
@@ -323,7 +485,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             history.append(json.loads(json.dumps(messages)))
             action = next(actions, None)
             if not action:
-                self.assertFalse(definitions)
+                self.assertTrue(definitions)
                 return "done", {}, [], []
             self.assertTrue(definitions)
             return "", {}, [], [(str(len(history)), engawa.NAME, action)]
@@ -353,7 +515,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
                 terminal_only=True,
             )
         self.assertEqual(result["outcome"], "success")
-        self.assertEqual(len(history), 6)
+        self.assertEqual(len(history), 22)
         images = [
             part
             for row in history[-1]
@@ -361,7 +523,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             for part in row["content"]
             if part["type"] == "image_url"
         ]
-        self.assertEqual(len(images), 2)
+        self.assertEqual(len(images), 10)
         self.assertNotIn("_tide_images", str(history))
         self.assertNotIn(photo, str([row for row in history[-1] if row.get("role") != "user"]))
         self.assertNotIn(photo, self.file.read_text())

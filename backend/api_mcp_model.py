@@ -43,7 +43,7 @@ def _arguments(pairs):
 
 
 def parse_calls(values, responses=False):
-    if not isinstance(values, list) or len(values) > 4:
+    if not isinstance(values, list):
         raise McpError('invalid_model_tools')
     calls = []
     for item in values:
@@ -60,7 +60,7 @@ def parse_calls(values, responses=False):
         if not isinstance(args, dict):
             raise McpError('invalid_model_tools')
         calls.append((cid, name, args))
-    if len({c[0] for c in calls}) != len(calls):
+    if sum(not engawa.social_call(name, args) for _, name, args in calls) > 4 or len({c[0] for c in calls}) != len(calls):
         raise McpError('invalid_model_tools')
     return calls
 
@@ -166,7 +166,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 await emit(delta['content'])
                             for part in delta.get('tool_calls', []):
                                 index = part.get('index')
-                                if type(index) is not int or not 0 <= index < 4:
+                                if type(index) is not int or not 0 <= index <= len(calls):
                                     raise McpError('invalid_model_tools')
                                 target = calls.setdefault(index, {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}})
                                 if part.get('type', 'function') != 'function':
@@ -211,15 +211,23 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
         all_text += chunk
         await sink(chunk)
     try:
-        detail_turns = 0
-        for iteration in range(8):
+        regular_rounds = regular_calls = 0
+        deadline = asyncio.get_running_loop().time() + 900
+        while True:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise McpError('generation_ended')
             requests += 1
             if all_text:
                 await emit('\n\n')
             available = context.definitions()
-            if iteration >= 4:
-                # Only selected social cards and the existing Engawa grant may use extra rounds.
-                available = [item for item in available if item.get("name") == engawa.NAME] if iteration < 4 + detail_turns else []
+            if regular_rounds >= 4 or regular_calls >= 8:
+                # Only the same turn's authorized social actions remain available.
+                available = [item for item in available if item.get("name") == engawa.NAME]
+                if available:
+                    spec = available[0]["parameters"]["properties"]["action"]
+                    spec["enum"] = [a for a in spec["enum"] if a in tide_surf.UNMETERED]
+                    if not spec["enum"]:
+                        available = []
             text, round_usage, output, calls = await round_trip(legacy, route, history, available, emit, responses=responses)
             if round_usage:
                 reports += 1
@@ -232,10 +240,15 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
             if terminal_only:
                 # Wake parses only the final decision JSON, never intermediate tool prose.
                 all_text = ''
-            if iteration >= 4 and (not available or any(name != engawa.NAME for _, name, _ in calls)):
+            counted = sum(not engawa.social_call(name, args) for _, name, args in calls)
+            # A hidden tool can still be authorized by its own context. Only
+            # extend the normal budget for an active social grant.
+            if ((counted < len(calls) and not any(item.get("name") == engawa.NAME for item in available))
+                    or (counted and (regular_rounds >= 4 or regular_calls + counted > 8))
+                    or any(c[0] in seen for c in calls)):
                 raise McpError('tool_limit')
-            if iteration >= 4 + detail_turns or len(seen) + len(calls) > 8 or any(c[0] in seen for c in calls):
-                raise McpError('tool_limit')
+            regular_rounds += bool(counted)
+            regular_calls += counted
             if diary:
                 # Only a terminal message may submit a diary. A misplaced
                 # frame must never become tool history or a plugin action.
@@ -263,8 +276,6 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
                 if name == engawa.NAME and arguments.get("action") in tide_surf.DETAILS:
                     receipt = json.loads(result)
                     photos = receipt.pop("_tide_images", [])
-                    if receipt.get("detail") and receipt.get("ok"):
-                        detail_turns = min(3, detail_turns + 1)
                     if photos:
                         tool_images.append({"type": "text", "text": tide_images.INSTRUCTIONS + " " + arguments["choice"]})
                         tool_images.extend({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + photo}}
