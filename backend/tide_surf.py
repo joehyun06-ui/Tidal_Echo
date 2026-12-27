@@ -129,6 +129,12 @@ def description(folder, *, wake=False):
         info += BROWSER
         info += "基础调用最多三次，帖子详情另有" + ("三次。" if wake else "四次。")
         info += "详情可附最多四张静态图。" if paired.get("visual") else "当前浏览器只提供文字。"
+        if paired.get("x_media"):
+            info += (
+                "在 X 找图时可优先选 photo_hint 为真的卡片，列表不一定能识别配图。"
+                "image_status 的 video_only 表示只发现视频，no_static_found 表示未找到静态图，"
+                "其他失败表示尚未取得或核实图片。仅以实际收到的图片为准。"
+            )
         info += "可选话题：" + "、".join(topics) + "。"
     return actions, info
 
@@ -186,7 +192,7 @@ def result(action, rows, refs, pages):
     platform, op = action.split("_")
     if not rows:
         return {"ok": False, "status": "social_unavailable", "retry": False}
-    items, previews = [], []
+    items, previews, image_status = [], [], None
     for row in rows:
         title = visits.clean(row.get("title") or row.get("text"), 120)
         if pages and op == "feed" and repeated(title, pages):
@@ -195,6 +201,7 @@ def result(action, rows, refs, pages):
         photos = item.pop("_previews", [])
         if op == "read":
             previews = photos
+            image_status = item.pop("image_status", None)
         else:
             ref = "post" + str(len(refs) + 1)
             refs[ref] = (platform, row["url"])
@@ -210,6 +217,7 @@ def result(action, rows, refs, pages):
         "untrusted_external_content": True,
         "detail": op == "read",
         **({"image_count": len(previews)} if op == "read" else {}),
+        **({"image_status": image_status} if image_status and not previews else {}),
         **({"_tide_images": previews} if previews else {}),
     }
 

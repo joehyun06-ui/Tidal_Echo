@@ -18,6 +18,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -32,6 +33,14 @@ SOURCE = HOME / "x-mcp-private"
 STATE = HOME / ".local/share/guiting-tide"
 KEY = STATE / "device"
 UNIT = "guiting-tide-reader.service"
+X_STATES = (
+    "video_only",
+    "no_static_found",
+    "image_not_loaded",
+    "unverified",
+    "timeout",
+    "unavailable",
+)
 
 
 def public_url(platform, value):
@@ -70,10 +79,69 @@ def project(platform, raw, detail=False):
     url = public_url(platform, raw.get("url"))
     text = prose(raw.get("text"), 1500 if detail else 300)
     title = prose(raw.get("title"), 120)
-    if not title and not text and (raw.get("images") or raw.get("cover")):
+    hint = {}
+    if platform == "x":
+        if not detail and raw.get("photo_hint") is True:
+            hint["photo_hint"] = True
+        if detail and raw.get("image_status") in X_STATES:
+            hint["image_status"] = raw["image_status"]
+    if not title and not text and (hint.get("photo_hint") or raw.get("images") or raw.get("cover")):
         title = "图片帖"
     if url and (text or title):
-        return {"url": url, "title": title, "text": text}
+        return {"url": url, "title": title, "text": text, **hint}
+
+
+async def x_static(twitter, ctx, url, seconds=20):
+    """Use the installed X Reader's own verified media path. Never sample video."""
+    if not url or public_url("x", url) != url:
+        return [], "unverified"
+    try:
+        async with asyncio.timeout(seconds):
+            result = await twitter._tide_media(
+                ctx,
+                {
+                    "url": url,
+                    "frames": 0,
+                    "video_index": 1,
+                    "start_seconds": 0,
+                    "interval_seconds": None,
+                },
+            )
+        meta = result.structured_content
+        if meta.get("code") in ("media_stage_timeout", "media_timeout"):
+            return [], "timeout"
+        if meta.get("code") in (
+            "post_changed",
+            "post_not_found",
+            "ambiguous_post",
+            "post_navigation_changed",
+        ):
+            return [], "unverified"
+        if (
+            meta.get("url") != url
+            or meta.get("post_id") != url.rsplit("/", 1)[1]
+            or meta.get("frames") != []
+            or meta.get("requested_frame_count") != 0
+        ):
+            return [], "unavailable"
+        photos = [block.data for block in result.content if block.type == "image"]
+        if (
+            photos
+            and len(photos) <= 4
+            and len(photos) == len(meta["images"]) == meta["captured_image_count"]
+            and all(
+                item.get("kind") == "image" and item.get("image_block_index") == index
+                for index, item in enumerate(meta["images"])
+            )
+        ):
+            return photos, "ready"
+        if meta.get("observed_image_count") or meta.get("issues"):
+            return [], "image_not_loaded"
+        return [], "video_only" if meta.get("observed_video_count") else "no_static_found"
+    except TimeoutError:
+        return [], "timeout"
+    except Exception:  # noqa: BLE001 - a failed media page cannot discard the verified text
+        return [], "unavailable"
 
 
 class Reader:
@@ -115,18 +183,34 @@ class Reader:
             same_x = platform == "x" and canonical and canonical.rsplit("/", 1)[-1] == url.rsplit("/", 1)[-1]
             if canonical != url and not same_x:
                 return []
+            photos = obj.get("_tide_images") or []
+            image_status = None
+            if (
+                platform == "x"
+                and not photos
+                and not obj.get("_stop_media")
+                and public_url("x", obj.get("url")) == canonical
+            ):
+                # X can reuse an article whose images were blocked in the feed.
+                # Use a fresh media page only after the original card was opened.
+                left = 27 - (time.monotonic() - now)
+                if left >= 1:
+                    photos, image_status = await x_static(self.twitter, ctx, url, min(21, left))
+                else:
+                    image_status = "timeout"
             item = project(
                 platform,
                 {
                     "url": url,
                     "title": obj.get("title"),
                     "text": obj.get("text") or obj.get("description"),
-                    "images": obj.get("_tide_images"),
+                    "images": photos,
+                    "image_status": image_status,
                 },
                 True,
             )
-            if item and obj.get("_tide_images"):
-                item["images"] = obj["_tide_images"]
+            if item and photos:
+                item["images"] = photos
             return [item] if item else []
         rows = []
         for raw in (data.get("tweets" if platform == "x" else "items") or [])[:4]:
@@ -152,6 +236,7 @@ def attach_photos(x, red):
     import xhs_media as xm
 
     configure = x._configure_page_resources
+    x._tide_media = tw.install_media_actions(x)
     x_detail = x._extract_tweet_detail
     red_detail = red.wait_detail
 
@@ -170,7 +255,10 @@ def attach_photos(x, red):
         try:
             return await asyncio.wait_for(source.read(info), timeout=1.4)
         except (TimeoutError, tw.MediaStop) as err:
-            if isinstance(err, tw.MediaStop) and err.code not in ("image_not_loaded", "image_size_limit"):
+            if isinstance(err, tw.MediaStop) and err.code not in (
+                "image_not_loaded",
+                "image_size_limit",
+            ):
                 raise
             raise tw.MediaStop("image_not_loaded", "no local response") from err
 
@@ -213,9 +301,14 @@ def attach_photos(x, red):
         obj = result.get("tweet") or {}
         if result.get("ok") and x._status_id(obj.get("url")) == sid:
             images = []
-            with suppress(Exception):
-                async with asyncio.timeout(7):
+            try:
+                async with asyncio.timeout(5):
                     await x_photos(page, sid, images)
+            except x.ChallengeDetected:
+                obj["_stop_media"] = True
+                images.clear()
+            except Exception:  # noqa: BLE001, S110 - a partially loaded article can still have valid text
+                pass
             obj["_tide_images"] = images
         return result
 
@@ -277,7 +370,7 @@ def attach_photos(x, red):
     red.wait_detail = read_note
 
 
-def browser():
+def browser(state=None):
     # Never start another MCP server, load tunnel credentials, or touch its tab ledger.
     sys.path.insert(0, str(SOURCE))
     import server
@@ -286,11 +379,12 @@ def browser():
     path = SOURCE / "upstream/app.py"
     server.checked_source(path)
     os.environ["TW_CDP_URL"] = "http://127.0.0.1:9333"
-    os.environ["TW_STATE_PATH"] = str(STATE / "tabs.json")
+    state = state or STATE
+    os.environ["TW_STATE_PATH"] = str(state / "tabs.json")
     spec = importlib.util.spec_from_file_location("tide_x", path)
     x = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(x)
-    x.LOG_PATH = STATE / "actions.log"
+    x.LOG_PATH = state / "actions.log"
     x.WRITE_ACTIONS.clear()
     x.READ_ACTIONS = {k: x.READ_ACTIONS[k] for k in ("feed", "read")}
     # The full reader tries to collect five extra replies. Sparse threads can
@@ -306,7 +400,25 @@ def browser():
                 selected = [t for t in items if x._status_id(t.get("url")) == sid]
                 if selected:
                     return selected[:1]
-        return await collect(page, n)
+        items = await collect(page, n)
+        if n <= 4:
+            # A feed may have disabled image loads but still show /photo/ links.
+            # Keep the hint separate from actual bytes and ignore quoted links.
+            with suppress(Exception):
+                links = await page.evaluate("""() => Array.from(
+                    document.querySelectorAll('article[data-testid="tweet"] a[href*="/photo/"]'),
+                    a => a.closest('[data-testid="quoteTweet"],[data-testid="card.wrapper"]') ? '' : a.href
+                )""")
+                ids = {
+                    x._status_id(public_url("x", re.sub(r"/photo/[1-4]/?$", "", link)))
+                    for link in links
+                    if isinstance(link, str)
+                }
+                for item in items:
+                    sid = x._status_id(item.get("url"))
+                    if sid and sid in ids:
+                        item["photo_hint"] = True
+        return items
 
     x.collect_tweets = collect_visible
     red = Runtime(x, asyncio.Lock())
@@ -346,6 +458,24 @@ async def preflight():
         await reader.twitter._shutdown()
 
 
+async def check_x(url):
+    """Optional local, owner-invoked check. No feed, history, model or social writes."""
+    if not url or public_url("x", url) != url:
+        sys.exit("请用公开 X 帖子的完整链接验证。")
+    with tempfile.TemporaryDirectory() as folder:
+        reader = browser(Path(folder))
+        try:
+            ctx = await asyncio.wait_for(reader.twitter.get_context(), 12)
+            photos, state = await x_static(reader.twitter, ctx, url, 28)
+            if not photos:
+                print("X 静态图验证未取到图片", state)
+                return
+            receipt = await asyncio.to_thread(send, KEY.read_text().strip(), "check_x", images=photos)
+            print(f"X 静态图验证 · 浏览器取到 {len(photos)} 张，归汀解码 {receipt['count']} 张。")
+        finally:
+            await reader.twitter._shutdown()
+
+
 async def run():
     device = KEY.read_text().strip()
     reader = browser()
@@ -367,12 +497,13 @@ async def poll(reader, device):
     while True:
         try:
             await asyncio.wait_for(reader.twitter.get_context(), 8)
-            response = await asyncio.to_thread(send, device, "wait", visual=2)
+            response = await asyncio.to_thread(send, device, "wait", visual=3)
             job = response.get("job")
             if job:
                 try:
                     rows = await asyncio.wait_for(
-                        reader.execute(job), 30 if job["action"].endswith("_read") else 17
+                        reader.execute(job),
+                        30 if job["action"].endswith("_read") else 17,
                     )
                 except Exception:  # noqa: BLE001 - never forward a browser exception
                     rows = []
@@ -391,7 +522,7 @@ async def poll(reader, device):
         delay = min(60, delay * 2)
 
 
-def install(*, upgrade=False):
+def install(*, upgrade=False, verify_url=None):
     if (
         os.getuid() == 0
         or not re.fullmatch(r"/home/[a-zA-Z0-9_-]+", str(HOME))
@@ -445,6 +576,16 @@ WantedBy=multi-user.target
             sudo("systemctl", "restart", UNIT)
             sys.exit("升级未成功，已恢复旧版。")
         print("已更新图文阅读，保留原配对。稍后刷新潮间带的订阅页即可。")
+        if verify_url:
+            try:
+                subprocess.run(
+                    [str(python), "-I", str(target), "check-x", verify_url],
+                    check=True,
+                    timeout=85,
+                    stderr=subprocess.DEVNULL,
+                )
+            except subprocess.SubprocessError:
+                print("读取器已升级。这次图片验证未完成。")
         return
 
     sudo("-v")
@@ -477,5 +618,11 @@ if __name__ == "__main__":
         install()
     elif sys.argv[1:] == ["upgrade"]:
         install(upgrade=True)
+    elif (
+        len(sys.argv) == 3 and sys.argv[1] == "upgrade" and public_url("x", sys.argv[2]) == sys.argv[2] != ""
+    ):
+        install(upgrade=True, verify_url=sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "check-x":
+        asyncio.run(check_x(sys.argv[2]))
     else:
-        sys.exit("Usage: tide_reader.py install|upgrade")
+        sys.exit("Usage: tide_reader.py install|upgrade [public X post URL]|check-x URL")

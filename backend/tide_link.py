@@ -63,7 +63,8 @@ def status(folder):
                 return {
                     "paired": bool(row["device"]),
                     "online": online,
-                    **({"visual": True} if online and dict(row).get("visual") == 2 else {}),
+                    **({"visual": True} if online and dict(row).get("visual") in (2, 3) else {}),
+                    **({"x_media": True} if online and dict(row).get("visual") == 3 else {}),
                 }
         except (TypeError, IndexError, sqlite3.Error):
             pass
@@ -110,7 +111,7 @@ def _claim(folder, token, data):
         db.execute("DELETE FROM pending WHERE deadline<=?", (now,))
         db.execute("UPDATE browser SET seen=?", (now,))
         if data.get("op") == "wait":
-            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2))
+            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3))
             version = data.get("visual", 0)
             old_version = dict(row).get("visual")
             if old_version is None and version:
@@ -133,6 +134,8 @@ def _claim(folder, token, data):
                 rows.append(item)
                 if op == "read":
                     tide_images.stage(job["ticket"], raw.get("images"))
+                    if raw.get("images") and platform == "x":
+                        item["image_status"] = "transfer_failed"
                     break
         db.execute("UPDATE pending SET result=?", (json.dumps(rows, ensure_ascii=False),))
         return {}
@@ -187,6 +190,7 @@ def _result(folder, ticket):
     rows = json.loads(item[0])
     if rows and (images := tide_images.collect(ticket)):
         rows[0]["_previews"] = images
+        rows[0].pop("image_status", None)
     return rows
 
 
@@ -220,6 +224,20 @@ def _verify_device(folder, token):
     with closing(sqlite3.connect(_file(folder), timeout=1)) as db:
         db.row_factory = sqlite3.Row
         _authorized(db.execute("SELECT device FROM browser WHERE id=1").fetchone(), token)
+
+
+def _check_photos(folder, token, data):
+    # Only the optional local check uses this branch. No URL or account metadata.
+    check(
+        set(data) == {"op", "images"} and isinstance(data["images"], list) and 1 <= len(data["images"]) <= 4
+    )
+    ticket = secrets.token_hex(16)
+    with tide_images.slot(ticket, True):
+        tide_images.stage(ticket, data["images"])
+        count = len(tide_images.collect(ticket))
+    _verify_device(folder, token)
+    print(f"engawa_mcp x_check decoded={count} received={len(data['images'])}", flush=True)
+    return {"count": count}
 
 
 def install(relay):
@@ -264,6 +282,8 @@ def install(relay):
             if len(h[7:]) == 43:
                 await asyncio.to_thread(_verify_device, folder, token)
                 data = await body_of(request, tide_images.MAX_REQUEST)
+                if data.get("op") == "check_x":
+                    return await asyncio.to_thread(_check_photos, folder, token, data)
             else:
                 data = await body_of(request, 512)
             answer = await asyncio.to_thread(_claim, folder, token, data)
@@ -274,7 +294,7 @@ def install(relay):
             # Only an authenticated wait reaches here. Report a connection once
             # per startup/reconnect, without device, content or job metadata.
             now = time.monotonic()
-            mode = "photos" if data.get("visual") == 2 else "text"
+            mode = {2: "photos", 3: "x_media"}.get(data.get("visual"), "text")
             if last_poll is None or now - last_poll[0] >= 48 or mode != last_poll[1]:
                 print(f"engawa_mcp browser=online mode={mode}", flush=True)
             last_poll = (now, mode)

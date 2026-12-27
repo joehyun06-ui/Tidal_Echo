@@ -455,3 +455,93 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             "https://x.com@bad.com/name/status/1",
         ):
             self.assertFalse(tide_reader.public_url("x", link))
+
+    async def test_x_verified_media_uses_already_read_card_and_fails_closed(self):
+        photo = fixture_photo(1)
+        ctx = object()
+        card = {"url": X, "text": "灯塔", "photo_hint": True}
+        feed = AsyncMock(return_value={"ok": True, "tweets": [card]})
+        tweet = {"url": X, "text": "灯塔", "_tide_images": []}
+        read = AsyncMock(return_value={"ok": True, "tweet": tweet})
+        meta = {
+            "url": X,
+            "post_id": "123456",
+            "frames": [],
+            "requested_frame_count": 0,
+            "captured_image_count": 1,
+            "images": [{"kind": "image", "image_block_index": 0}],
+        }
+        result = SimpleNamespace(structured_content=meta, content=[SimpleNamespace(type="image", data=photo)])
+        media = AsyncMock(return_value=result)
+        twitter = SimpleNamespace(
+            get_context=AsyncMock(return_value=ctx),
+            READ_ACTIONS={"feed": feed, "read": read},
+            _tide_media=media,
+        )
+        reader = tide_reader.Reader(twitter, None)
+        with self.assertRaises(ValueError):
+            await reader.execute(args("x_read", X))
+        media.assert_not_awaited()
+        self.assertTrue((await reader.execute(args("x_feed")))[0]["photo_hint"])
+        self.assertEqual((await reader.execute(args("x_read", X)))[0]["images"], [photo])
+        media.assert_awaited_once_with(
+            ctx, {"url": X, "frames": 0, "video_index": 1, "start_seconds": 0, "interval_seconds": None}
+        )
+        tweet["_tide_images"] = [photo]
+        self.assertEqual((await reader.execute(args("x_read", X)))[0]["images"], [photo])
+        media.assert_awaited_once()
+        tweet["_tide_images"] = []
+        for bad in (
+            {"post_id": "1212"},
+            {"url": RED},
+            {"frames": [1]},
+            {"requested_frame_count": 1},
+            {"images": [{"kind": "video_frame", "image_block_index": 0}]},
+        ):
+            result.structured_content = {**meta, **bad}
+            (item,) = await reader.execute(args("x_read", X))
+            self.assertNotIn("images", item)
+            self.assertEqual(item["text"], "灯塔")
+        result.content = []
+        for extra, status in (
+            ({"observed_video_count": 1}, "video_only"),
+            ({}, "no_static_found"),
+            ({"observed_image_count": 1}, "image_not_loaded"),
+            ({"code": "post_changed"}, "unverified"),
+        ):
+            result.structured_content = {**meta, "captured_image_count": 0, "images": [], **extra}
+            rows = await reader.execute(args("x_read", X))
+            with self.subTest(status=status):
+                returned = tide_surf.result("x_read", rows, {}, [])
+                self.assertEqual(returned["image_status"], status)
+                self.assertEqual(returned["image_count"], 0)
+                self.assertNotIn("_tide_images", returned)
+        media.side_effect = TimeoutError()
+        self.assertEqual((await reader.execute(args("x_read", X)))[0]["image_status"], "timeout")
+        media.reset_mock()
+        tweet["url"] = X + "5"
+        self.assertEqual(await reader.execute(args("x_read", X)), [])
+        media.assert_not_awaited()
+
+    async def test_x_media_capability_and_explicit_check_do_not_touch_history(self):
+        await self.pair()
+        token = tide_link._digest(self.device)
+        for version in (2, 3, 2, 3):
+            tide_link._claim(self.folder, token, {"op": "wait", "visual": version})
+            state = tide_link.status(self.folder)
+            self.assertTrue(state.get("visual"))
+            self.assertEqual(bool(state.get("x_media")), version == 3)
+        photos = [fixture_photo(i) for i in range(1, 4)]
+        with patch("builtins.print") as printed:
+            self.assertEqual((await self.post("a" * 43, "check_x", images=photos)).status_code, 401)
+            self.assertFalse((await self.post(self.device, "check_x", url=X, images=photos)).json()["ok"])
+            printed.assert_not_called()
+            checked = await self.post(self.device, "check_x", images=photos)
+            self.assertEqual(checked.json(), {"ok": True, "contract_version": 1, "count": 3})
+            printed.assert_called_once_with("engawa_mcp x_check decoded=3 received=3", flush=True)
+        self.assertFalse(self.file.exists())
+        with closing(sqlite3.connect(self.folder / "browser.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 0)
+        self.assertNotIn(photos[0].encode(), (self.folder / "browser.sqlite3").read_bytes())
+        await self.post("fixture", "disconnect")
+        self.assertEqual((await self.post(self.device, "check_x", images=photos)).status_code, 401)
