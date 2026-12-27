@@ -151,7 +151,9 @@ def description(folder, *, wake=False):
             info += (
                 "xhs_profile 也可填 xhslink.com 或 xhslink.cn 的主页分享短链。"
                 "source=visible_author 是从公开笔记作者中匹配的候选，并非平台完整用户搜索。"
+                "following_count_unavailable 表示无可核实的计数入口，following_not_visible 表示未展开列表，following_links_unavailable 表示未显示可核实的主页链接。都不能推断没有关注。"
                 "live_preview 是实况照片的静态封面。image_status 表示配图缺失或不完整的原因，"
+                "图片超时仍有 more_images 时，用同一 post_ref 调 xhs_more 从 next_image_offset 续读，勿重读开头。连续无进展就停下并说明断点。"
                 "只按实际收到的图作答。note_404 表示本次链接打开了错误页，不能据此判断笔记被删除。遇到 note_changed 时只能重新选择同一篇笔记。"
             )
         if paired.get("x_media"):
@@ -243,7 +245,12 @@ def query(folder, action, choice, nav, expanded):
         if op == "read":
             return url
         if choice in nav.offsets:
-            return url + "#" + str(nav.offsets[choice])
+            offset = nav.offsets[choice]
+            if site == "xhs" and offset % 4 and not tide_link.status(folder).get("reader_v6"):
+                # Older workers only accept whole groups. Replay that one
+                # group and trim its already delivered prefix in result().
+                offset -= offset % 4
+            return url + "#" + str(offset)
     if expanded and action == "xhs_profile" and (short := tide_reader.short_profile(choice)):
         return short if tide_link.status(folder).get("reader_v5") else None
     if expanded and op in ("users", "following", "profile"):
@@ -270,8 +277,23 @@ def query(folder, action, choice, nav, expanded):
 
 def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
     platform, op = action.split("_")
+    continuation = action == "xhs_more" and nav is not None and choice in nav.offsets
+    prior = nav.offsets[choice] if continuation else 0
     if rows and rows[0].get("read_status") in tide_reader.READ_ERRORS:
         code = rows[0]["read_status"]
+        if continuation and code in ("timeout", "browser_busy"):
+            return {
+                "ok": False,
+                "status": code,
+                "retry": True,
+                "detail": True,
+                "image_count": 0,
+                "image_status": code,
+                "more_images": True,
+                "next_image_offset": prior,
+            }
+        if continuation:
+            nav.offsets.pop(choice, None)
         return {
             "ok": False,
             "status": code,
@@ -279,6 +301,8 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
             **({"detail": True, "image_count": 0, "image_status": code} if action in DETAILS else {}),
         }
     if not rows and action in DETAILS:
+        if continuation:
+            nav.offsets.pop(choice, None)
         return {
             "ok": False,
             "status": "page_unavailable",
@@ -311,12 +335,53 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
         elif detail:
             previews = photos
             image_status = item.pop("image_status", None)
+            if platform == "xhs" and expanded and nav:
+                start = item.get("image_offset", prior)
+                count = item.get("observed_image_count", 0)
+                if start > prior or prior - start > 3:
+                    nav.offsets.pop(choice, None)
+                    return {
+                        "ok": False,
+                        "status": "carousel_position_changed",
+                        "retry": False,
+                        "detail": True,
+                        "image_count": 0,
+                        "image_status": "carousel_position_changed",
+                    }
+                if start < prior:
+                    previews = previews[prior - start :]
+                    item["image_offset"] = prior
+                cursor = prior + len(previews)
+                if image_status in tide_reader.RETRY_IMAGES:
+                    offset = cursor if (count > cursor or (not count and continuation)) else None
+                elif image_status and image_status not in ("unreported",):
+                    offset = None
+                if offset and count and offset >= count:
+                    offset = None
+                # Older readers may end a gallery with a valid text-only
+                # detail and no image status. Only explicit failures
+                # should convert that response into a failed continuation.
+                if not previews and continuation and image_status not in (None, "unreported"):
+                    if offset is not None:
+                        nav.offsets[choice] = offset
+                    else:
+                        nav.offsets.pop(choice, None)
+                    return {
+                        "ok": False,
+                        "status": image_status or "image_not_loaded",
+                        "detail": True,
+                        "retry": offset is not None,
+                        "image_count": 0,
+                        "image_status": image_status or "image_not_loaded",
+                        "entries": [item],
+                        **({"more_images": True, "next_image_offset": offset} if offset is not None else {}),
+                    }
             if nav:
                 nav.read.add(choice)
                 if op != "more":
                     nav.labels[choice] = title
                 nav.offsets.pop(choice, None)
-                if expanded and offset:
+                if expanded and offset is not None:
                     nav.offsets[choice] = offset
                     more = True
         else:
@@ -349,6 +414,7 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
         ),
         **({"_tide_images": previews} if previews else {}),
         **({"more_images": True} if more else {}),
+        **({"next_image_offset": nav.offsets[choice]} if more and nav and platform == "xhs" else {}),
         **(
             {"scope": "visible_only", "next_page_possible": len(items) == 12}
             if op in ("following", "users")

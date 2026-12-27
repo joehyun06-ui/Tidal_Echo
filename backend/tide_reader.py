@@ -163,6 +163,10 @@ READ_ERRORS = frozenset(
         "user_search_unavailable",
         "no_visible_matches",
         "following_not_visible",
+        "following_count_unavailable",
+        "following_links_unavailable",
+        "following_private",
+        "user_page_not_loaded",
         "account_unavailable",
         "page_unavailable",
         "expired_reference",
@@ -198,6 +202,18 @@ IMAGE_STATES = frozenset(X_STATES) | {
     "login_required",
     "ambiguous_note",
 }
+
+
+RETRY_IMAGES = frozenset(
+    {
+        "timeout",
+        "partial",
+        "image_not_loaded",
+        "live_preview_unavailable",
+        "carousel_not_advanced",
+        "carousel_position_changed",
+    }
+)
 
 
 class ReadError(ValueError):
@@ -310,7 +326,11 @@ def project(platform, raw, detail=False):
         title = "帖子详情" if detail and not raw.get("images") else "图片帖"
     if detail:
         next_offset = raw.get("next_offset")
-        if type(next_offset) is int and next_offset > 0 and not next_offset % 4:
+        if (
+            type(next_offset) is int
+            and 0 < next_offset <= 10000
+            and (platform == "xhs" or not next_offset % 4)
+        ):
             hint["next_offset"] = next_offset
     if url and (text or title):
         return {"url": url, "title": title, "text": text, **hint}
@@ -441,7 +461,7 @@ async def account_profile(reader, site, page):
     return next(iter(targets.values()))
 
 
-async def visible_people(reader, page, op, query, target, page_no):
+async def visible_people(reader, page, op, query, target, page_no, *, saved=None):
     """Read the site's own user tab or visibly matched authors. Never infer follows."""
     import xhs_search
     from playwright.async_api import TimeoutError as PageTimeout
@@ -458,13 +478,14 @@ async def visible_people(reader, page, op, query, target, page_no):
         # Match the visible tab label across desktop layouts. Never select
         # arbitrary body text or a card action that happens to have that label.
         tabs = page.get_by_text(re.compile(r"^\s*(?:用户|Users)\s*$", re.IGNORECASE)).filter(visible=True)
-        with suppress(PageTimeout):
-            await tabs.first.wait_for(timeout=5500)
+        if not saved:
+            with suppress(PageTimeout):
+                await tabs.first.wait_for(timeout=5500)
         for el in await tabs.element_handles():
             if await el.evaluate("""e=>!!e.closest('[role=tab],[role=tablist],.tab-item,.filter-item,.channel,.search-filter,.tabs-list,.channel-list,[class*=tabs],[class*=tab-item]')
                 && !e.closest('a,form,.note-item,.user-item,.user-card,.comment-item,aside,nav.side-bar')"""):
                 candidates.append(el)
-        if len(candidates) == 1:
+        if not saved and len(candidates) == 1:
             await verify()
             await candidates[0].click(timeout=4000)
             await verify()
@@ -472,29 +493,50 @@ async def visible_people(reader, page, op, query, target, page_no):
             .user-info-item,[data-testid=user-card],.user-result,.search-user-container,
             [class*=user-result],[class*=user-card],[class*=users-container],[class*=userList]"""
     else:
-        counts = (
-            page.locator(".user-interactions,.user-stats,.profile-stats,[data-testid=profile-stats]")
-            .get_by_text(re.compile(r"^\s*(?:关注|Following)\s*$", re.IGNORECASE))
-            .filter(visible=True)
+        region = ".user-interactions,.user-stats,.profile-stats,[data-testid=profile-stats],.user-info .data-info,[class*=user-interaction]"
+        stats = page.locator(region).filter(visible=True)
+        try:
+            await stats.first.wait_for(timeout=8500)
+        except PageTimeout as exc:
+            raise ReadError("following_count_unavailable") from exc
+        # Only click an unambiguous, numbered statistics cell. Never click
+        # a follow/unfollow control, a card, or an arbitrary text match.
+        label = await page.evaluate_handle(
+            r"""region=>{
+            const boxes=document.querySelectorAll(region);
+            const exact=/^(?:[\d,.]+(?:万|亿|[KMB])?\+?(?:关注|Following)|(?:关注|Following)[\d,.]+(?:万|亿|[KMB])?\+?)$/i;
+            const blocked='a,button,form,[role=button],.follow-button,.follow-btn,.note-item,.user-card,.comment-item,[aria-pressed]';
+            const choices=new Set();
+            for(const box of boxes)for(const e of box.querySelectorAll('div,span,li,p')){
+              if(!e.getClientRects().length||e.closest(blocked)||e.querySelector(blocked)||getComputedStyle(e).visibility!=='visible') continue;
+              const t=e.innerText?.replace(/\s+/g,'')||'';
+              if(exact.test(t))choices.add(e);
+            }
+            const cells=[...choices].filter(x=>![...choices].some(y=>x!==y&&x.contains(y)));
+            if(cells.length!==1)return null;
+            const cell=cells[0];
+            return [...cell.querySelectorAll("span,div")].find(x=>/^\s*(关注|Following)\s*$/i.test(x.innerText)&&x.getClientRects().length)||cell;
+        }""",
+            region,
         )
         try:
-            label = await one(counts, 9000)
-        except (PageTimeout, ValueError) as exc:
-            raise ReadError("following_not_visible") from exc
-        node = await label.element_handle()
-        if not node or not await node.evaluate(r"""el=>{
-              const container=el.parentElement;
-              return !el.closest('button,[role=button],.follow-button,.note-item,.user-card,a,.comment-item,form')
-              && !!container && /^\s*(?:[\d,.]+\s*(?:万|亿|[KMB])?\+?\s*(?:关注|Following)|(?:关注|Following)\s*[\d,.]+\s*(?:万|亿|[KMB])?\+?)\s*$/i.test(container.innerText);
-            }"""):
-            raise ReadError("following_not_visible")
-        await verify()
-        await node.click(timeout=4000)
+            node = label.as_element()
+            if not node:
+                raise ReadError("following_count_unavailable")
+            await verify()
+            await node.click(timeout=4000)
+        finally:
+            await label.dispose()
         selector = """.follow-list,.following-list,.user-follow-list,.following-container,
             .follow-container,.follow-modal,[data-testid=following-list],[class*=following-list],
-            [class*=follow-list],[role=dialog]:has(.user-item),[role=dialog]:has(.user-card)"""
+            [class*=follow-list],[class*=followingList],[class*=followList],
+            :is(.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container):has-text("关注"),
+            :is(.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container):has-text("Following")"""
     await verify()
     boxes = page.locator(selector).filter(visible=True)
+    if op == "following":
+        boxes = boxes.filter(has_not=page.locator(".recommend-list,.suggested-users,.related-users"))
+
     links = boxes.locator('a[href*="/user/profile/"]').filter(visible=True)
     if op == "users":
         links = links.or_(
@@ -508,6 +550,15 @@ async def visible_people(reader, page, op, query, target, page_no):
     except PageTimeout as exc:
         await verify()
         if op == "following":
+            privacy = page.get_by_text(
+                re.compile(
+                    r"(?:关注列表|关注信息).{0,12}(?:不可见|仅自己|已隐藏|不公开)|(?:无权|无法)查看.{0,12}关注"
+                )
+            ).filter(visible=True)
+            if await privacy.count():
+                raise ReadError("following_private") from exc
+            if await boxes.count():
+                raise ReadError("following_links_unavailable") from exc
             raise ReadError("following_not_visible") from exc
         links = page.locator(
             'section.note-item a.author[href*="/user/profile/"]:visible, .note-item .author-wrapper a[href*="/user/profile/"]:visible'
@@ -517,9 +568,10 @@ async def visible_people(reader, page, op, query, target, page_no):
         except PageTimeout as err:
             raise ReadError("no_visible_matches" if candidates else "user_search_unavailable") from err
         fallback = True
-    result = {}
+    result = dict(saved["rows"]) if saved else {}
     previous = None
     stable = 0
+    deadline = time.monotonic() + 17
     while len(result) < 12 * page_no:
         await verify()
         rows = await links.evaluate_all(
@@ -546,50 +598,98 @@ async def visible_people(reader, page, op, query, target, page_no):
                 result[item["url"]] = item
         marker = (len(rows), len(result), rows[-1]["url"] if rows else None)
         stable = stable + 1 if marker == previous else 0
-        if len(result) >= 12 * page_no or stable >= 2 or not rows:
+        if len(result) >= 12 * page_no or stable >= 4 or time.monotonic() >= deadline:
             break
         previous = marker
-        await links.last.evaluate("e=>e.scrollIntoView({block:'end'})")
-        await asyncio.sleep(0.7)
+        # A virtual list can replace the last link while a locator is
+        # waiting. Scroll the current DOM in one operation, including its
+        # own scrollable viewport, and poll for new distinct IDs.
+        await links.evaluate_all("""links=>{
+          const e=links.at(-1);
+          if(!e||!e.isConnected)return;
+          e.scrollIntoView({block:'end',behavior:'instant'});
+          for(let box=e.parentElement;box;box=box.parentElement){
+            if(box.scrollHeight>box.clientHeight+4&&/(auto|scroll)/.test(getComputedStyle(box).overflowY)){
+              box.scrollBy({top:Math.max(180,box.clientHeight*.72),behavior:'instant'});return;
+            }
+          }
+          window.scrollBy({top:Math.max(180,innerHeight*.72),behavior:'instant'});
+        }""")
+        await asyncio.sleep(0.75)
     batch = list(result.values())[(page_no - 1) * 12 : page_no * 12]
     if not batch:
+        if page_no > 1 and op == "users":
+            raise ReadError("user_page_not_loaded")
         raise ReadError("no_visible_matches" if op == "users" or page_no > 1 else "following_not_visible")
+    if op == "users" and len(batch) == 12:
+        await reader.red.retain_diagnostic(page, {"kind": "tide_users", "query": query, "rows": result})
     return batch
+
+
+async def red_directory(reader, op, raw, page_no):
+    import xhs_search
+
+    red = reader.red
+    if op == "users" and not public_keyword(raw):
+        raise ValueError("query")
+    if op == "following" and raw and profile_url("xhs", raw) != raw:
+        raise ValueError("profile")
+    async with red.lock:
+        prev = red.diagnostic
+        saved = None
+        if (
+            op == "users"
+            and page_no > 1
+            and prev
+            and prev["expires"] > time.monotonic()
+            and prev["info"].get("kind") == "tide_users"
+            and prev["info"].get("query") == raw
+            and not prev["page"].is_closed()
+        ):
+            page = prev["page"]
+            saved = prev["info"]
+            red.diagnostic = None
+        else:
+            await red.close_diagnostic()
+            page = await red.new_page()
+        try:
+            if op == "users":
+                if not saved:
+                    await load_page(reader, "xhs", page, xhs_search.search_url(raw))
+                return await visible_people(reader, page, op, raw, None, page_no, saved=saved)
+            target = linked(reader, raw) if raw else await account_profile(reader, "xhs", page)
+            await load_page(reader, "xhs", page, target)
+            return await visible_people(reader, page, op, raw, profile_url("xhs", target), page_no)
+        finally:
+            if not red.diagnostic or red.diagnostic.get("page") is not page:
+                await reader.twitter._close_owned_page(page)
 
 
 async def directory(reader, site, op, choice):
     """Read only the visible people/results UI. Never infer a hidden list from other sources."""
-    import xhs_search
-
+    raw, num = choice.rsplit("#", 1)
+    page_no = int(num)
+    if page_no < 1:
+        raise ValueError("page")
+    if site == "xhs":
+        return await red_directory(reader, op, raw, page_no)
     ctx = await reader.twitter.get_context()
     p = await open_page(reader, site, ctx)
     try:
-        raw, page_no = choice.rsplit("#", 1)
-        page_no = int(page_no)
-        if page_no < 1:
-            raise ValueError("page")
         if op == "users":
             if not public_keyword(raw):
                 raise ValueError("query")
-            if site == "x":
-                await load_page(
-                    reader,
-                    site,
-                    p,
-                    "https://x.com/search?" + urlencode({"q": raw, "src": "typed_query", "f": "user"}),
-                )
-            else:
-                await load_page(reader, site, p, xhs_search.search_url(raw))
-                return await visible_people(reader, p, op, raw, None, page_no)
+            await load_page(
+                reader,
+                site,
+                p,
+                "https://x.com/search?" + urlencode({"q": raw, "src": "typed_query", "f": "user"}),
+            )
         else:
             if raw and profile_url(site, raw) != raw:
                 raise ValueError("profile")
             target = linked(reader, raw) if raw else await account_profile(reader, site, p)
-            if site == "x":
-                await load_page(reader, site, p, profile_url(site, target) + "/following")
-            else:
-                await load_page(reader, site, p, target)
-                return await visible_people(reader, p, op, raw, profile_url(site, target), page_no)
+            await load_page(reader, site, p, profile_url(site, target) + "/following")
         selector = 'main [data-testid="primaryColumn"] [data-testid="UserCell"]'
 
         async def guard():
@@ -628,6 +728,24 @@ async def directory(reader, site, op, choice):
         return list(rows.values())[(page_no - 1) * 12 : page_no * 12]
     finally:
         await reader.twitter._close_owned_page(p)
+
+
+def profile_note(owner, post):
+    # The desktop profile also links to /user/profile/<owner>/<note>.
+    # Only the verified profile may supply that route. Preserve its signed
+    # query in the worker and never expose it as a public link.
+    if not isinstance(post, dict) or not isinstance(post.get("url"), str):
+        return None
+    actual = post["url"]
+    if public_url("xhs", actual):
+        return post
+    if not owner or profile_url("xhs", owner) != owner or not actual.startswith(owner + "/"):
+        return None
+    rest = actual[len(owner) + 1 :]
+    match = re.fullmatch(r"([0-9a-f]{24})/?(\?[^#\s\\]*)?(?:#[^\s]*)?", rest)
+    if not match or (post.get("id") and post.get("id") != match[1]):
+        return None
+    return {**post, "url": "https://www.xiaohongshu.com/explore/" + match[1] + (match[2] or "")}
 
 
 async def profile(reader, site, url):
@@ -685,6 +803,15 @@ async def profile(reader, site, url):
         name, about, posts = info.get("nickname"), info.get("description"), raw.get("items", [])
     rows = [person(site, {"url": url, "title": name, "text": about})]
     for post in posts[:10]:
+        if site == "xhs":
+            normalized = profile_note(url, post)
+            if not normalized:
+                continue
+            if normalized is not post:
+                # A profile card click remains on the unsupported nested
+                # path. Open its signed, canonical detail URL instead.
+                getattr(reader.red, "list_ids", set()).discard(post.get("id"))
+            post = normalized
         item = project(site, post)
         if item:
             remember(reader, site, item["url"], post["url"])
@@ -896,6 +1023,17 @@ class Reader:
         now = time.monotonic()
         self.last_use = now
         self.links = {k: v for k, v in self.links.items() if v[0] > now}
+        # The pinned adapter owns only two background tabs. Do not let
+        # unrelated idle lists starve a directory lookup or a media retry.
+        if platform == "xhs" and getattr(self.twitter, "_browse_session", None):
+            async with self.twitter._browse_lock:
+                await self.twitter._drop_browse_session_locked("guiting_change_site")
+        if self.red and hasattr(self.red, "close_diagnostic"):
+            async with self.red.lock:
+                if platform != "xhs" or op in ("users", "following", "profile"):
+                    await self.red.close_list()
+                if platform != "xhs" or op not in ("more", "users"):
+                    await self.red.close_diagnostic()
         body = {"n": 4}
         offset = 0
         if op == "profile":
@@ -912,7 +1050,7 @@ class Reader:
             if op == "more":
                 url, num = url.rsplit("#", 1)
                 offset = int(num)
-                if offset <= 0 or offset % 4:
+                if offset <= 0 or offset > 10000 or (platform == "x" and offset % 4):
                     raise ValueError("offset")
                 op = "read"
             if not public_url(platform, url) or url not in self.links:
@@ -930,7 +1068,13 @@ class Reader:
                 card = getattr(self.red, "list_page", None) if op == "read" else None
                 self.red._tide_card = (card, card.url) if card is not None and not card.is_closed() else None
                 try:
-                    data = await self.red.read(op, body)
+                    data = None
+                    if offset and hasattr(self.red, "_tide_continue"):
+                        data = await self.red._tide_continue(url, offset)
+                    if data is None:
+                        if offset and hasattr(self.red, "close_diagnostic"):
+                            await self.red.close_diagnostic()
+                        data = await self.red.read(op, body)
                 finally:
                     self.red._tide_offset = 0
                     self.red._tide_card = None
@@ -1239,7 +1383,7 @@ def attach_photos(x, red):
         live:!!item?.live,video:!!list.find(e=>e.tagName==='VIDEO'),candidates:list.length};
     }"""
 
-    async def red_photos(page, sid, images, meta):
+    async def red_photos(page, sid, images, meta, *, resume=False):
         offset = getattr(red, "_tide_offset", 0)
         observer = page._tide_images[1]
         root = None
@@ -1395,8 +1539,27 @@ def attach_photos(x, red):
 
         try:
             index = 0
+            if resume:
+                # A timeout can occur before or after advancing the arrow.
+                # Read the actual slide, not an assumed last click position.
+                until = time.monotonic() + 4
+                while True:
+                    first, state = await inspect(offset)
+                    await first.dispose()
+                    if state.get("error"):
+                        raise ReadError(state["error"])
+                    if state.get("count"):
+                        if state["count"] != meta["observed_image_count"]:
+                            raise ReadError("carousel_changed")
+                        index = state["index"] if state.get("slider") else offset
+                        if index < 0 or index > offset:
+                            raise ReadError("carousel_position_changed")
+                        break
+                    if time.monotonic() >= until:
+                        raise ReadError("carousel_not_advanced")
+                    await asyncio.sleep(0.14)
             while index < offset + 4:
-                snap, state = await ready(index, 9 if index == 0 else 5, skip=0 < index < offset)
+                snap, state = await ready(index, 9 if index == 0 else 6, skip=index < offset)
                 try:
                     count = state["count"]
                     if index >= offset:
@@ -1437,36 +1600,78 @@ def attach_photos(x, red):
                 raise ReadError("note_404") from exc
             raise
         if detail.get("found") and detail.get("note"):
-            images = []
-            meta = {}
-            offset = getattr(red, "_tide_offset", 0)
-            note = detail["note"]
-            try:
-                async with asyncio.timeout(
-                    min(
-                        35, max(0.1, getattr(red, "_tide_deadline", time.monotonic() + 35) - time.monotonic())
-                    )
-                ):
-                    await red_photos(page, sid, images, meta)
-            except Exception as exc:  # noqa: BLE001 - retain the verified note and an allowlisted media status
-                note["_tide_status"] = note_error(page, exc, media=True)
-                if note["_tide_status"] in (
-                    "note_changed",
-                    "note_404",
-                    "ambiguous_note",
-                    "challenge",
-                    "login_required",
-                ):
-                    images.clear()
-                    meta.clear()
-            count = meta.get("observed_image_count", 0)
-            if count > offset + 4 and len(images) == 4:
-                note["_tide_next"] = offset + 4
-            note["_tide_observed"] = count
-            note["_tide_live"] = meta.get("live_preview", False)
-            note["_tide_images"] = images
+            await fill_photos(page, sid, detail["note"])
         return detail, comments
 
+    async def fill_photos(page, sid, note, previous_count=0):
+        images = []
+        meta = {"observed_image_count": previous_count} if previous_count else {}
+        offset = getattr(red, "_tide_offset", 0)
+        try:
+            async with asyncio.timeout(
+                min(36, max(0.1, getattr(red, "_tide_deadline", time.monotonic() + 36) - time.monotonic()))
+            ):
+                await red_photos(page, sid, images, meta, resume=bool(previous_count))
+        except Exception as exc:  # noqa: BLE001 - only report bounded status codes
+            note["_tide_status"] = note_error(page, exc, media=True)
+            if note["_tide_status"] in (
+                "note_changed",
+                "note_404",
+                "ambiguous_note",
+                "challenge",
+                "login_required",
+                "carousel_changed",
+                "carousel_image_changed",
+            ):
+                images.clear()
+                meta.clear()
+        count = meta.get("observed_image_count", 0)
+        cursor = offset + len(images)
+        status = note.get("_tide_status")
+        if cursor < count and (not status or status in RETRY_IMAGES):
+            if cursor:
+                note["_tide_next"] = cursor
+            # Retain at most one owned, verified page. The adapter sweeps
+            # this slot after 150 seconds and closes it on a new list or stop.
+            if (
+                cursor
+                and not page.is_closed()
+                and status not in ("carousel_position_changed", "carousel_not_advanced")
+            ):
+                with suppress(Exception):
+                    await red.retain_diagnostic(
+                        page, {"kind": "tide_images", "id": sid, "offset": cursor, "count": count}
+                    )
+        note["_tide_observed"] = count
+        note["_tide_live"] = meta.get("live_preview", False)
+        note["_tide_images"] = images
+
+    async def continue_photos(url, offset):
+        saved = red.diagnostic
+        sid = url.rsplit("/", 1)[-1]
+        if not saved or saved["expires"] <= time.monotonic():
+            return None
+        info = saved.get("info") or {}
+        page = saved["page"]
+        if (
+            info.get("kind") != "tide_images"
+            or info.get("id") != sid
+            or info.get("offset") != offset
+            or page.is_closed()
+            or public_url("xhs", page.url) != url
+        ):
+            return None
+        red.diagnostic = None
+        try:
+            await red.assert_note_page(page, sid)
+            note = {"title": "续看配图"}
+            await fill_photos(page, sid, note, info["count"])
+            return {"ok": True, "url": url, "note": note}
+        finally:
+            if not red.diagnostic or red.diagnostic.get("page") is not page:
+                await red.owner._close_owned_page(page)
+
+    red._tide_continue = continue_photos
     x._configure_page_resources = configure_page
     x._extract_tweet_detail = x_read
     x._tide_more = x_more
@@ -1588,6 +1793,96 @@ async def check_x(url):
             await reader.twitter._shutdown()
 
 
+async def check_xhs(url):
+    """Owner-invoked installation check. Never forward profile URLs, names or lists."""
+    if not url or short_profile(url) != url:
+        sys.exit("请使用小红书主页分享短链。")
+    with tempfile.TemporaryDirectory() as folder:
+        reader = browser(Path(folder))
+        try:
+            await reader.red.start()
+            await verify_xhs(reader, url, KEY.read_text().strip())
+        finally:
+            await reader.red.stop()
+            await reader.twitter._shutdown()
+
+
+async def verify_xhs(reader, url, device):
+    # Keep this outside chat, history and engagement queues. The same worker
+    # methods, private transport and temporary image decoder are exercised.
+    async def report(step, status, *, images=None, offset=0, total=0):
+        receipt = await asyncio.to_thread(
+            send,
+            device,
+            "check_xhs",
+            step=step,
+            state=status,
+            images=images or [],
+            offset=offset,
+            total=total,
+        )
+        if step == "images":
+            print(
+                f"小红书图片 · 从第 {offset + 1} 张开始，本批收到 {len(images or [])} 张，归汀解码 {receipt['count']} 张，已识别 {total} 张 · {status}",
+                flush=True,
+            )
+        else:
+            print(f"小红书 · {step} · {status}", flush=True)
+        return receipt["count"]
+
+    async def lookup(step, action, choice):
+        try:
+            rows = await asyncio.wait_for(reader.execute({"action": action, "choice": choice}), 56)
+        except Exception as exc:  # noqa: BLE001 - never log raw site errors
+            await report(step, reason(exc))
+            return []
+        if step == "profile":
+            valid = any(row.get("kind") != "user" for row in rows)
+        else:
+            valid = bool(rows)
+        await report(step, "ready" if valid else "no_visible_matches")
+        return rows
+
+    profile_rows = await lookup("profile", "xhs_profile", url)
+    post = next((r["url"] for r in profile_rows if r.get("kind") != "user"), None)
+    target = next((r["url"] for r in profile_rows if r.get("kind") == "user"), None)
+    cursor = 0
+    seen = set()
+    retried = False
+    # A single diagnostic sample, not a browsing limit.
+    while post and cursor < 20:
+        job = {
+            "action": "xhs_more" if cursor else "xhs_read",
+            "choice": post + ("#" + str(cursor) if cursor else ""),
+        }
+        try:
+            rows = await asyncio.wait_for(reader.execute(job), 56)
+        except Exception as exc:  # noqa: BLE001
+            await report("images", reason(exc), offset=cursor)
+            break
+        item = rows[0] if rows else {}
+        images = item.get("images") or []
+        state = item.get("image_status") or ("ready" if images else "unreported")
+        total = item.get("observed_image_count", 0)
+        if any(hash(image) in seen for image in images) or len(set(images)) != len(images):
+            await report("images", "duplicate", offset=cursor, total=total)
+            break
+        count = await report("images", state, images=images, offset=cursor, total=total)
+        seen.update(hash(image) for image in images)
+        if count != len(images) or item.get("next_offset") != cursor + len(images):
+            break
+        if not images and (retried or state not in RETRY_IMAGES):
+            break
+        retried = not images
+        cursor += len(images)
+    first = await lookup("users", "xhs_users", "小红书#1")
+    if len(first) == 12:
+        await lookup("users_next", "xhs_users", "小红书#2")
+    await lookup("own_list", "xhs_following", "#1")
+    if target:
+        await lookup("profile_list", "xhs_following", target + "#1")
+
+
 async def run():
     device = KEY.read_text().strip()
     reader = browser()
@@ -1609,7 +1904,7 @@ async def poll(reader, device):
     while True:
         try:
             await asyncio.wait_for(reader.twitter.get_context(), 8)
-            response = await asyncio.to_thread(send, device, "wait", visual=5)
+            response = await asyncio.to_thread(send, device, "wait", visual=6)
             job = response.get("job")
             if job and job.get("action") == "interaction":
                 await interact(reader, device, job["id"])
@@ -1691,13 +1986,14 @@ WantedBy=multi-user.target
             backup.replace(target)
             sudo("systemctl", "restart", UNIT)
             sys.exit("升级未成功，已恢复旧版。")
-        print("已更新潮间带图文读取和主页识别，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。")
+        print("已更新潮间带断点续读和用户翻页，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。")
         if verify_url:
+            xhs = bool(short_profile(verify_url))
             try:
                 subprocess.run(
-                    [str(python), "-I", str(target), "check-x", verify_url],
+                    [str(python), "-I", str(target), "check-xhs" if xhs else "check-x", verify_url],
                     check=True,
-                    timeout=85,
+                    timeout=260 if xhs else 85,
                     stderr=subprocess.DEVNULL,
                 )
             except subprocess.SubprocessError:
@@ -1735,10 +2031,17 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["upgrade"]:
         install(upgrade=True)
     elif (
-        len(sys.argv) == 3 and sys.argv[1] == "upgrade" and public_url("x", sys.argv[2]) == sys.argv[2] != ""
+        len(sys.argv) == 3
+        and sys.argv[1] == "upgrade"
+        and sys.argv[2]
+        and sys.argv[2] in (public_url("x", sys.argv[2]), short_profile(sys.argv[2]))
     ):
         install(upgrade=True, verify_url=sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "check-xhs":
+        asyncio.run(check_xhs(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == "check-x":
         asyncio.run(check_x(sys.argv[2]))
     else:
-        sys.exit("Usage: tide_reader.py install|upgrade [public X post URL]|check-x URL")
+        sys.exit(
+            "Usage: tide_reader.py install|upgrade [public X post or XHS profile share URL]|check-x URL|check-xhs URL"
+        )

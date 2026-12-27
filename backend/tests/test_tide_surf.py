@@ -400,6 +400,150 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("images", row)
         self.assertEqual((row["image_status"], row["text"]), ("timeout", "灯塔"))
 
+    async def test_v6_resume_partial_and_empty_batches_from_exact_photo(self):
+        await self.pair()
+        tide_link._claim(self.folder, tide_link._digest(self.device), {"op": "wait", "visual": 6})
+        self.assertTrue(tide_link.status(self.folder)["reader_v6"])
+        for batches in ([4, 4, 4, 2, 4], [4, 4, 4, 4, 0, 2], [4, 4, 4, 1, 0, 4, 1]):
+            api = engawa_wake.ApiReader(lambda: True)
+
+            async def call(action, choice="", api=api):
+                return json.loads(await api.invoke(engawa.NAME, args(action, choice)))
+
+            with patch.object(tide_link, "browse", return_value=[{"title": "photo", "url": RED}]) as job:
+                ref = (await call("xhs_feed"))["entries"][0]["post_ref"]
+                start = 0
+                sequence = []
+                for size in batches:
+                    more = start + size < 18
+                    batch = {
+                        "url": RED,
+                        "title": "photo",
+                        "observed_image_count": 18,
+                        "image_offset": start,
+                        "_previews": [str(x) for x in range(start, start + size)],
+                    }
+                    if more and size < 4:
+                        batch["image_status"] = "timeout"
+                    elif more:
+                        batch["next_offset"] = start + size
+                    job.return_value = [batch]
+                    receipt = await call("xhs_more" if start else "xhs_read", ref)
+                    self.assertEqual(job.await_args.args[2], RED + ("#" + str(start) if start else ""))
+                    self.assertEqual(receipt["image_count"], size)
+                    self.assertEqual(receipt.get("more_images", False), more)
+                    if not size:
+                        self.assertEqual(receipt["status"], "timeout")
+                        self.assertFalse(receipt["ok"])
+                        self.assertTrue(receipt["retry"] and api.definitions())
+                    if more:
+                        self.assertEqual(receipt["next_image_offset"], start + size)
+                    sequence.extend(receipt.get("_tide_images", []))
+                    start += size
+                self.assertEqual(sequence, [str(i) for i in range(18)])
+                self.assertNotIn(ref, api.reader.nav.offsets)
+                self.assertNotIn("PRIVATE", repr(web_engawa.overview(self.path)))
+
+    async def test_v6_relay_timeout_preserves_only_live_turn_cursor(self):
+        nav = tide_surf.Navigation()
+        nav.posts["post1"] = ("xhs", RED)
+        nav.offsets["post1"] = 16
+        for state in ("timeout", "browser_busy", "note_changed"):
+            result = tide_surf.result(
+                "xhs_more", [{"read_status": state}], nav.posts, [], nav=nav, choice="post1", expanded=True
+            )
+            if state == "note_changed":
+                self.assertNotIn("more_images", result)
+                self.assertNotIn("post1", nav.offsets)
+            else:
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["more_images"] and result["retry"])
+                self.assertEqual(nav.offsets["post1"], 16)
+        self.assertIsNone(tide_surf.query(self.folder, "xhs_more", "post1", tide_surf.Navigation(), True))
+        self.assertNotIn(
+            "next_offset", tide_reader.project("x", {"title": "x", "url": X, "next_offset": 14}, True)
+        )
+        self.assertEqual(
+            tide_reader.project("xhs", {"title": "a", "url": RED, "next_offset": 14}, True)["next_offset"], 14
+        )
+
+    async def test_v5_resume_avoids_repeated_prefix_without_requiring_upgrade(self):
+        nav = tide_surf.Navigation()
+        nav.posts["post1"] = ("xhs", RED)
+        nav.offsets["post1"] = 14
+        self.assertEqual(tide_surf.query(self.folder, "xhs_more", "post1", nav, True), RED + "#12")
+        result = tide_surf.result(
+            "xhs_more",
+            [
+                {
+                    "title": "photo",
+                    "url": RED,
+                    "image_offset": 12,
+                    "observed_image_count": 18,
+                    "_previews": ["13", "14", "15", "16"],
+                    "next_offset": 16,
+                }
+            ],
+            nav.posts,
+            [],
+            nav=nav,
+            choice="post1",
+            expanded=True,
+        )
+        self.assertEqual(result["_tide_images"], ["15", "16"])
+        self.assertEqual(result["next_image_offset"], 16)
+        self.assertEqual(result["entries"][0]["image_offset"], 14)
+
+    async def test_v6_profile_note_path_checks_owner_note_and_local_parameters(self):
+        owner = "https://www.xiaohongshu.com/user/profile/" + "b" * 24
+        sid = RED.split("/")[-1]
+        url = owner + "/" + sid + "?xsec_token=PRIVATE"
+        row = {"url": url, "title": "studio", "id": sid}
+        result = tide_reader.profile_note(owner, row)
+        self.assertEqual(result["url"], RED + "?xsec_token=PRIVATE")
+        self.assertNotIn("PRIVATE", repr(tide_reader.project("xhs", result)))
+        for alternate in (
+            url.replace("b" * 24, "c" * 24),
+            url.replace("com/", "com.evil/"),
+            url.replace(sid, "1" * 24),
+        ):
+            self.assertIsNone(tide_reader.profile_note(owner, {**row, "url": alternate}))
+        red = SimpleNamespace(
+            lock=asyncio.Lock(),
+            list_ids={sid},
+            read=AsyncMock(return_value={"ok": True, "profile": {"url": owner}, "items": [row]}),
+        )
+        worker = tide_reader.Reader(None, red)
+        rows = await worker.execute(args("xhs_profile", owner))
+        self.assertEqual(rows[1]["url"], RED)
+        self.assertNotIn("PRIVATE", repr(rows))
+        self.assertEqual(tide_reader.linked(worker, RED), result["url"])
+        self.assertNotIn(sid, red.list_ids)
+
+    async def test_v6_optional_check_has_no_account_payload_and_no_visits(self):
+        await self.pair()
+        payload = {
+            "step": "images",
+            "state": "ready",
+            "images": [fixture_photo(1)],
+            "offset": 16,
+            "total": 18,
+        }
+        self.assertEqual((await self.post(self.device, "check_xhs", **payload)).json()["count"], 1)
+        for extra in (
+            {"url": SIGNED},
+            {"state": "PRIVATE"},
+            {"step": "https://example.org"},
+            {"step": "own_list"},
+            {"total": -1},
+        ):
+            self.assertEqual(
+                (await self.post(self.device, "check_xhs", **{**payload, **extra})).status_code, 400
+            )
+        self.assertEqual((await self.post("bad", "check_xhs", **payload)).status_code, 401)
+        self.assertFalse(web_engawa.overview(self.path)["history"])
+        self.assertNotIn(payload["images"][0].encode(), (self.folder / "browser.sqlite3").read_bytes())
+
     async def test_install_and_revoke(self):
         script = await self.http.get("reader.py")
         self.assertEqual(script.content, Path(tide_reader.__file__).read_bytes())

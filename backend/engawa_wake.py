@@ -93,7 +93,7 @@ class ApiReader:
         value = await self.reader.invoke(arguments)
         if value.get("status") == "expired":
             raise RuntimeError("wake_expired")
-        if not value.get("ok"):
+        if not value.get("ok") and not (value.get("retry") and value.get("more_images")):
             self.stopped = True
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
 

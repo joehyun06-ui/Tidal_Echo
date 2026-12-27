@@ -60,15 +60,17 @@ def status(folder):
                 db.row_factory = sqlite3.Row
                 row = db.execute("SELECT * FROM browser WHERE id=1").fetchone()
                 online = bool(
-                    row["device"] and row["seen"] > time.time() - (75 if dict(row).get("visual") == 5 else 48)
+                    row["device"]
+                    and row["seen"] > time.time() - (75 if dict(row).get("visual") in (5, 6) else 48)
                 )
                 return {
                     "paired": bool(row["device"]),
                     "online": online,
-                    **({"visual": True} if online and dict(row).get("visual") in (2, 3, 4, 5) else {}),
-                    **({"x_media": True} if online and dict(row).get("visual") in (3, 4, 5) else {}),
-                    **({"reader_v5": True} if online and dict(row).get("visual") == 5 else {}),
-                    **({"social_v4": True} if online and dict(row).get("visual") in (4, 5) else {}),
+                    **({"visual": True} if online and dict(row).get("visual") in (2, 3, 4, 5, 6) else {}),
+                    **({"x_media": True} if online and dict(row).get("visual") in (3, 4, 5, 6) else {}),
+                    **({"reader_v6": True} if online and dict(row).get("visual") == 6 else {}),
+                    **({"reader_v5": True} if online and dict(row).get("visual") in (5, 6) else {}),
+                    **({"social_v4": True} if online and dict(row).get("visual") in (4, 5, 6) else {}),
                 }
         except (TypeError, IndexError, sqlite3.Error):
             pass
@@ -119,9 +121,9 @@ def _claim(folder, token, data):
         db.execute("DELETE FROM pending WHERE deadline<=?", (now,))
         db.execute("UPDATE browser SET seen=?", (now,))
         if data.get("op") == "wait":
-            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3, 4, 5))
+            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3, 4, 5, 6))
             version = data.get("visual", 0)
-            if version in (4, 5):
+            if version in (4, 5, 6):
                 tide_interactions.setup(db)
             old_version = dict(row).get("visual")
             if old_version is None and version:
@@ -130,7 +132,7 @@ def _claim(folder, token, data):
                 db.execute("UPDATE browser SET visual=? WHERE id=1", (version,))
             return None
         if data.get("op") in ("begin", "receipt"):
-            check(dict(row).get("visual") in (4, 5), "offline", 409)
+            check(dict(row).get("visual") in (4, 5, 6), "offline", 409)
             return tide_interactions.exchange(db, data, now)
         check(data.get("op") == "finish" and set(data) == {"op", "id", "rows"})
         check(isinstance(data["id"], str) and isinstance(data["rows"], list) and len(data["rows"]) <= 24)
@@ -170,6 +172,10 @@ def _claim(folder, token, data):
             if item and (not detail or item["url"] == target):
                 rows.append(item)
                 if detail:
+                    if op == "more":
+                        # Offset is part of the authenticated request, not a
+                        # suggestion from untrusted external page content.
+                        item["image_offset"] = int(job["choice"].rsplit("#", 1)[1])
                     tide_images.stage(job["ticket"], raw.get("images"))
                     if raw.get("images"):
                         item["_sent"] = len(raw["images"]) if isinstance(raw["images"], list) else 0
@@ -186,7 +192,7 @@ def _take(folder, token):
         row = db.execute("SELECT * FROM browser").fetchone()
         check(row and secrets.compare_digest(row["device"], token), "offline", 401)
         can_act = (
-            dict(row).get("visual") in (4, 5)
+            dict(row).get("visual") in (4, 5, 6)
             and db.execute(
                 "SELECT 1 FROM social_approvals WHERE state='approved' AND deadline>?", (time.time(),)
             ).fetchone()
@@ -200,13 +206,15 @@ def _take(folder, token):
             return None
     with _db(folder) as (db, row):
         _authorized(row, token)
-        if dict(row).get("visual") in (4, 5):
+        if dict(row).get("visual") in (4, 5, 6):
             reserved = tide_interactions.reserve(db, time.time())
             if reserved:
                 return reserved
         task = db.execute("SELECT * FROM pending WHERE taken=0 AND deadline>?", (time.time(),)).fetchone()
         if task:
             db.execute("UPDATE pending SET taken=1")
+            if task["action"] == "xhs_more" and task["choice"].endswith("#0"):
+                return {"id": task["ticket"], "action": "xhs_read", "choice": task["choice"][:-2]}
             return {
                 "id": task["ticket"],
                 "action": task["action"],
@@ -220,7 +228,9 @@ def _seconds(action):
 
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
-        if not row["device"] or row["seen"] <= time.time() - (75 if dict(row).get("visual") == 5 else 48):
+        if not row["device"] or row["seen"] <= time.time() - (
+            75 if dict(row).get("visual") in (5, 6) else 48
+        ):
             return False
         db.execute("DELETE FROM pending WHERE deadline<=?", (time.time(),))
         return (
@@ -289,6 +299,31 @@ def _verify_device(folder, token):
     with closing(sqlite3.connect(_file(folder), timeout=1)) as db:
         db.row_factory = sqlite3.Row
         _authorized(db.execute("SELECT device FROM browser WHERE id=1").fetchone(), token)
+
+
+def _check_xhs(folder, token, data):
+    # Allow only fixed diagnostic labels and counts. Never accept a URL,
+    # profile identity, log text, follower list or serialized browser state.
+    check(set(data) == {"op", "step", "state", "images", "offset", "total"})
+    step, state, images = data["step"], data["state"], data["images"]
+    check(step in ("users", "users_next", "own_list", "profile_list", "profile", "images"))
+    check(
+        isinstance(state, str) and state in bridge.READ_ERRORS | bridge.IMAGE_STATES | {"ready", "duplicate"}
+    )
+    check(isinstance(images, list) and len(images) <= 4 and (step == "images" or not images))
+    check(all(type(data[k]) is int and 0 <= data[k] <= 10000 for k in ("offset", "total")))
+    count = 0
+    if images:
+        ticket = secrets.token_hex(16)
+        with tide_images.slot(ticket, True):
+            tide_images.stage(ticket, images)
+            count = len(tide_images.collect(ticket))
+    _verify_device(folder, token)
+    print(
+        f"engawa_mcp xhs_check step={step} state={state} offset={data['offset']} total={data['total']} received={len(images)} decoded={count}",
+        flush=True,
+    )
+    return {"count": count}
 
 
 def _check_photos(folder, token, data):
@@ -360,6 +395,8 @@ def install(relay):
             if len(h[7:]) == 43:
                 await asyncio.to_thread(_verify_device, folder, token)
                 data = await body_of(request, tide_images.MAX_REQUEST)
+                if data.get("op") == "check_xhs":
+                    return await asyncio.to_thread(_check_xhs, folder, token, data)
                 if data.get("op") == "check_x":
                     return await asyncio.to_thread(_check_photos, folder, token, data)
             else:
@@ -372,7 +409,9 @@ def install(relay):
             # Only an authenticated wait reaches here. Report a connection once
             # per startup/reconnect, without device, content or job metadata.
             now = time.monotonic()
-            mode = {2: "photos", 3: "x_media", 4: "social_v4", 5: "reader_v5"}.get(data.get("visual"), "text")
+            mode = {2: "photos", 3: "x_media", 4: "social_v4", 5: "reader_v5", 6: "reader_v6"}.get(
+                data.get("visual"), "text"
+            )
             if last_poll is None or now - last_poll[0] >= 48 or mode != last_poll[1]:
                 print(f"engawa_mcp browser=online mode={mode}", flush=True)
             last_poll = (now, mode)
