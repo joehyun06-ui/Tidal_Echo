@@ -59,13 +59,16 @@ def status(folder):
             with closing(sqlite3.connect(_file(folder), timeout=0.5)) as db:
                 db.row_factory = sqlite3.Row
                 row = db.execute("SELECT * FROM browser WHERE id=1").fetchone()
-                online = bool(row["device"] and row["seen"] > time.time() - 48)
+                online = bool(
+                    row["device"] and row["seen"] > time.time() - (75 if dict(row).get("visual") == 5 else 48)
+                )
                 return {
                     "paired": bool(row["device"]),
                     "online": online,
-                    **({"visual": True} if online and dict(row).get("visual") in (2, 3, 4) else {}),
-                    **({"x_media": True} if online and dict(row).get("visual") in (3, 4) else {}),
-                    **({"social_v4": True} if online and dict(row).get("visual") == 4 else {}),
+                    **({"visual": True} if online and dict(row).get("visual") in (2, 3, 4, 5) else {}),
+                    **({"x_media": True} if online and dict(row).get("visual") in (3, 4, 5) else {}),
+                    **({"reader_v5": True} if online and dict(row).get("visual") == 5 else {}),
+                    **({"social_v4": True} if online and dict(row).get("visual") in (4, 5) else {}),
                 }
         except (TypeError, IndexError, sqlite3.Error):
             pass
@@ -116,9 +119,9 @@ def _claim(folder, token, data):
         db.execute("DELETE FROM pending WHERE deadline<=?", (now,))
         db.execute("UPDATE browser SET seen=?", (now,))
         if data.get("op") == "wait":
-            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3, 4))
+            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3, 4, 5))
             version = data.get("visual", 0)
-            if version == 4:
+            if version in (4, 5):
                 tide_interactions.setup(db)
             old_version = dict(row).get("visual")
             if old_version is None and version:
@@ -127,7 +130,7 @@ def _claim(folder, token, data):
                 db.execute("UPDATE browser SET visual=? WHERE id=1", (version,))
             return None
         if data.get("op") in ("begin", "receipt"):
-            check(dict(row).get("visual") == 4, "offline", 409)
+            check(dict(row).get("visual") in (4, 5), "offline", 409)
             return tide_interactions.exchange(db, data, now)
         check(data.get("op") == "finish" and set(data) == {"op", "id", "rows"})
         check(isinstance(data["id"], str) and isinstance(data["rows"], list) and len(data["rows"]) <= 24)
@@ -142,12 +145,23 @@ def _claim(folder, token, data):
         rows = []
         for raw in data["rows"]:
             if (
+                isinstance(raw, dict)
+                and len(data["rows"]) == 1
+                and isinstance(raw.get("read_status"), str)
+                and raw["read_status"] in bridge.READ_ERRORS
+            ):
+                rows.append({"read_status": raw["read_status"]})
+                break
+            if (
                 op in ("users", "following", "profile")
                 and isinstance(raw, dict)
                 and raw.get("kind") == "user"
             ):
                 person = bridge.person(platform, raw)
-                if person and (op != "profile" or person["url"] == target):
+                short = platform == "xhs" and bridge.short_profile(target) == target and bool(target)
+                if person and (op != "profile" or person["url"] == target or short):
+                    if op == "users" and raw.get("source") == "visible_author":
+                        person["source"] = "visible_author"
                     rows.append(person)
                 continue
             if op in ("users", "following"):
@@ -157,8 +171,10 @@ def _claim(folder, token, data):
                 rows.append(item)
                 if detail:
                     tide_images.stage(job["ticket"], raw.get("images"))
-                    if raw.get("images") and platform == "x":
-                        item["image_status"] = "transfer_failed"
+                    if raw.get("images"):
+                        item["_sent"] = len(raw["images"]) if isinstance(raw["images"], list) else 0
+                    else:
+                        item.setdefault("image_status", "unreported")
                     break
         db.execute("UPDATE pending SET result=?", (json.dumps(rows, ensure_ascii=False),))
         return {}
@@ -170,7 +186,7 @@ def _take(folder, token):
         row = db.execute("SELECT * FROM browser").fetchone()
         check(row and secrets.compare_digest(row["device"], token), "offline", 401)
         can_act = (
-            dict(row).get("visual") == 4
+            dict(row).get("visual") in (4, 5)
             and db.execute(
                 "SELECT 1 FROM social_approvals WHERE state='approved' AND deadline>?", (time.time(),)
             ).fetchone()
@@ -184,7 +200,7 @@ def _take(folder, token):
             return None
     with _db(folder) as (db, row):
         _authorized(row, token)
-        if dict(row).get("visual") == 4:
+        if dict(row).get("visual") in (4, 5):
             reserved = tide_interactions.reserve(db, time.time())
             if reserved:
                 return reserved
@@ -199,12 +215,12 @@ def _take(folder, token):
 
 
 def _seconds(action):
-    return 43 if action in bridge.DETAILS or action in bridge.DIRECTORY else 30
+    return 68 if action in bridge.DETAILS or action in bridge.DIRECTORY else 41
 
 
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
-        if not row["device"] or row["seen"] <= time.time() - 48:
+        if not row["device"] or row["seen"] <= time.time() - (75 if dict(row).get("visual") == 5 else 48):
             return False
         db.execute("DELETE FROM pending WHERE deadline<=?", (time.time(),))
         return (
@@ -227,9 +243,17 @@ def _result(folder, ticket):
     if item[0] is None:
         return None
     rows = json.loads(item[0])
-    if rows and (images := tide_images.collect(ticket)):
-        rows[0]["_previews"] = images
-        rows[0].pop("image_status", None)
+    if rows and "_sent" in rows[0]:
+        count = rows[0].pop("_sent")
+        images = tide_images.collect(ticket)
+        if images:
+            rows[0]["_previews"] = images
+            if len(images) < count:
+                rows[0].setdefault("image_status", "partial")
+        else:
+            rows[0]["image_status"] = (
+                "decode_failed" if (tide_images._location(ticket) / "images").is_file() else "transfer_failed"
+            )
     return rows
 
 
@@ -245,7 +269,7 @@ async def browse(folder, action, choice, active):
     with tide_images.slot(ticket, action in bridge.DETAILS):
         try:
             if not await asyncio.to_thread(_submit, folder, ticket, action, choice):
-                return []
+                return [{"read_status": "browser_busy"}]
             async with asyncio.timeout(_seconds(action)):
                 while True:
                     await asyncio.sleep(0.25)
@@ -254,6 +278,8 @@ async def browse(folder, action, choice, active):
                     rows = await asyncio.to_thread(_result, folder, ticket)
                     if rows is not None:
                         return rows
+        except TimeoutError:
+            return [{"read_status": "timeout"}]
         finally:
             with suppress(OSError, sqlite3.Error):
                 await asyncio.to_thread(_clear, folder, ticket)
@@ -346,7 +372,7 @@ def install(relay):
             # Only an authenticated wait reaches here. Report a connection once
             # per startup/reconnect, without device, content or job metadata.
             now = time.monotonic()
-            mode = {2: "photos", 3: "x_media", 4: "social_v4"}.get(data.get("visual"), "text")
+            mode = {2: "photos", 3: "x_media", 4: "social_v4", 5: "reader_v5"}.get(data.get("visual"), "text")
             if last_poll is None or now - last_poll[0] >= 48 or mode != last_poll[1]:
                 print(f"engawa_mcp browser=online mode={mode}", flush=True)
             last_poll = (now, mode)

@@ -287,6 +287,119 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             act.assert_awaited_once_with(None, intent)
             send.assert_called_with("device", "receipt", id="ticket", state="uncertain")
 
+    async def test_reader_v5_preserves_detail_and_reports_image_failures(self):
+        await self.pair()
+        token = tide_link._digest(self.device)
+        tide_link._claim(self.folder, token, {"op": "wait", "visual": 5})
+        online = tide_link.status(self.folder)
+        self.assertTrue(online["reader_v5"] and online["social_v4"] and online["x_media"])
+
+        async def complete(row):
+            ticket = secrets.token_hex(16)
+            with tide_images.slot(ticket, True):
+                self.assertTrue(tide_link._submit(self.folder, ticket, "xhs_read", RED))
+                self.assertEqual(tide_link._take(self.folder, token)["id"], ticket)
+                self.assertTrue((await self.post(self.device, "finish", id=ticket, rows=[row])).json()["ok"])
+                rows = tide_link._result(self.folder, ticket)
+                tide_link._clear(self.folder, ticket)
+            self.assertFalse(tide_images._location(ticket).exists())
+            return tide_surf.result("xhs_read", rows, {}, [])
+
+        for raw, expected in (
+            ({"images": ["invalid"]}, "decode_failed"),
+            ({"images": ["bad"] * 5}, "transfer_failed"),
+            ({"image_status": "timeout"}, "timeout"),
+            ({"image_status": "live_preview_unavailable"}, "live_preview_unavailable"),
+            ({"image_status": "https://example.invalid/PRIVATE"}, "unreported"),
+            ({}, "unreported"),
+        ):
+            with self.subTest(status=expected):
+                data = await complete({"url": SIGNED, "title": "庭院", "text": "雨声", **raw})
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["entries"][0]["text"], "雨声")
+                self.assertEqual((data["image_count"], data["image_status"]), (0, expected))
+                self.assertNotIn("PRIVATE", repr(data))
+        img = fixture_photo(1)
+        data = await complete(
+            {"url": RED, "images": [img, "invalid"], "live_preview": True, "observed_image_count": 18}
+        )
+        self.assertEqual((data["image_count"], data["image_status"]), (1, "partial"))
+        self.assertTrue(data["entries"][0]["live_preview"])
+        self.assertEqual(data["entries"][0]["observed_image_count"], 18)
+        data = await complete({"read_status": "note_changed", "text": "PRIVATE", "images": [img]})
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["image_status"], "note_changed")
+        self.assertNotIn("PRIVATE", repr(data))
+        data = await complete({"read_status": "note_404"})
+        self.assertEqual((data["status"], data["image_count"]), ("note_404", 0))
+        raw = (self.folder / "browser.sqlite3").read_bytes()
+        for private in (img.encode(), b"PRIVATE"):
+            self.assertNotIn(private, raw)
+
+    async def test_reader_v5_profile_short_links_are_scoped_to_public_profiles(self):
+        nav = tide_surf.Navigation()
+        share = "看看 http://xhslink.cn/o/Example5?share=PRIVATE"
+        short = "https://xhslink.cn/o/Example5"
+        profile = "https://www.xiaohongshu.com/user/profile/" + "e" * 24
+        await self.online_v4()
+
+        def query(value):
+            return tide_surf.query(self.folder, "xhs_profile", value, nav, True)
+
+        self.assertIsNone(query(share))
+        tide_link._claim(self.folder, tide_link._digest(self.device), {"op": "wait", "visual": 5})
+        self.assertEqual(query(share), short)
+        self.assertEqual(query("https://xhslink.com/Abc123"), "https://xhslink.com/Abc123")
+        for bad in (
+            short + " " + short,
+            short.replace(".cn", ".cn.evil"),
+            RED,
+            short.replace("://", "://bad@"),
+            "https://example.org/",
+        ):
+            self.assertIsNone(query(bad))
+        self.assertIsNone(tide_surf.query(self.folder, "xhs_read", share, nav, True))
+        red = SimpleNamespace(
+            lock=asyncio.Lock(),
+            resolve_url=AsyncMock(return_value=SIGNED),
+            read=AsyncMock(return_value={"ok": True, "profile": {"url": profile, "nickname": "花园"}}),
+        )
+        reader = tide_reader.Reader(None, red)
+        with self.assertRaisesRegex(tide_reader.ReadError, "profile_link_required"):
+            await reader.execute(args("xhs_profile", short))
+        red.read.assert_not_called()
+        signed = profile + "?xsec_token=PRIVATE"
+        red.resolve_url.return_value = signed
+        rows = await reader.execute(args("xhs_profile", short))
+        self.assertEqual(rows[0]["url"], profile)
+        self.assertNotIn("PRIVATE", repr(rows))
+        tide_reader.remember(reader, "xhs", profile, profile)
+        self.assertEqual(tide_reader.linked(reader, profile), signed)
+        self.assertEqual(tide_reader.reason(tide_reader.ReadError("PRIVATE")), "unavailable")
+
+    async def test_x_same_post_retry_retains_text_and_does_not_cross_post(self):
+        card = {"url": X, "text": "灯塔"}
+        retry = AsyncMock(
+            return_value=[
+                {"url": X, "images": [fixture_photo(2)], "observed_image_count": 5, "next_offset": 4}
+            ]
+        )
+        twitter = SimpleNamespace(
+            get_context=AsyncMock(return_value="ctx"),
+            READ_ACTIONS={"read": AsyncMock(return_value={"ok": True, "tweet": card})},
+            _tide_media=AsyncMock(side_effect=TimeoutError()),
+            _tide_more=retry,
+        )
+        reader = tide_reader.Reader(twitter, None)
+        tide_reader.remember(reader, "x", X, X)
+        (row,) = await reader.execute(args("x_read", X))
+        retry.assert_awaited_once_with("ctx", X, 0)
+        self.assertEqual((len(row["images"]), row["next_offset"], row["text"]), (1, 4, "灯塔"))
+        retry.return_value = [{"url": X + "999", "images": ["PRIVATE"]}]
+        (row,) = await reader.execute(args("x_read", X))
+        self.assertNotIn("images", row)
+        self.assertEqual((row["image_status"], row["text"]), ("timeout", "灯塔"))
+
     async def test_install_and_revoke(self):
         script = await self.http.get("reader.py")
         self.assertEqual(script.content, Path(tide_reader.__file__).read_bytes())
@@ -596,7 +709,8 @@ class Tide(unittest.IsolatedAsyncioTestCase):
             await reader.execute(args("xhs_search", "建筑")), [{"url": RED, "title": "庭院", "text": ""}]
         )
         self.assertEqual(
-            await reader.execute(args("xhs_read", RED)), [{"url": RED, "title": "庭院", "text": "雨声"}]
+            await reader.execute(args("xhs_read", RED)),
+            [{"url": RED, "title": "庭院", "text": "雨声", "image_status": "unreported"}],
         )
         red.read.assert_awaited_with("read", {"url": SIGNED, "n": 1})
         self.assertEqual((await reader.execute(args("x_search", "建筑")))[0]["url"], X)

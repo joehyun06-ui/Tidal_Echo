@@ -140,6 +140,113 @@ X_STATES = (
 )
 
 
+# Return only these bounded codes to the relay. Browser exceptions can contain
+# signed URLs, selectors and details of the account.
+READ_ERRORS = frozenset(
+    {
+        "timeout",
+        "browser_busy",
+        "unavailable",
+        "login_required",
+        "challenge",
+        "wrong_target",
+        "card_not_found",
+        "note_changed",
+        "note_404",
+        "ambiguous_note",
+        "note_unavailable",
+        "detail_not_ready",
+        "short_link_failed",
+        "short_link_unresolved",
+        "profile_link_required",
+        "profile_unavailable",
+        "user_search_unavailable",
+        "no_visible_matches",
+        "following_not_visible",
+        "account_unavailable",
+        "page_unavailable",
+        "expired_reference",
+        "http_error",
+        "navigation_changed",
+        "navigation_failed",
+        "search_query_changed",
+        "search_cards_unreadable",
+        "search_result_not_ready",
+        "search_navigation_changed",
+    }
+)
+IMAGE_STATES = frozenset(X_STATES) | {
+    "unreported",
+    "transfer_failed",
+    "decode_failed",
+    "image_http_error",
+    "image_size_limit",
+    "image_not_loaded",
+    "carousel_ambiguous",
+    "carousel_changed",
+    "carousel_next_unavailable",
+    "carousel_not_advanced",
+    "carousel_image_changed",
+    "carousel_position_changed",
+    "image_host_unverified",
+    "live_preview_unavailable",
+    "partial",
+    "note_changed",
+    "note_404",
+    "image_capture_failed",
+    "challenge",
+    "login_required",
+    "ambiguous_note",
+}
+
+
+class ReadError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def reason(exc, media=False):
+    code = getattr(exc, "code", None)
+    if (
+        isinstance(exc, TimeoutError)
+        or type(exc).__name__ == "TimeoutError"
+        or code in ("media_stage_timeout", "media_timeout", "navigation_timeout", "document_timeout")
+    ):
+        return "timeout"
+    if type(exc).__name__ == "ChallengeDetected":
+        return "challenge"
+    if code in (IMAGE_STATES if media else READ_ERRORS):
+        return code
+    return "image_capture_failed" if media else "unavailable"
+
+
+def short_profile(value):
+    if not isinstance(value, str) or len(value) > 600:
+        return ""
+    found = re.findall(
+        r"(?i)(?<![a-z0-9_./])https?://((?:www\.)?xhslink\.(?:com|cn))/(?:([a-z0-9_-]{1,32})/)?([a-z0-9_-]{4,120})/?(?=$|[?\s#，。！,])",
+        value,
+    )
+    if len(found) != 1 or len(re.findall(r"(?i)https?://", value)) != 1:
+        return ""
+    host, prefix, code = found[0]
+    return "https://" + host.lower() + "/" + (prefix + "/" if prefix else "") + code
+
+
+def remember(reader, site, canonical, actual):
+    # Keep a site's original navigation URL locally. A later bare card must
+    # not replace the verified link from an earlier search/author result.
+    if not canonical or not actual:
+        return
+    if canonical not in (public_url(site, actual), profile_url(site, actual)):
+        return
+    previous = linked(reader, canonical)
+    if site == "xhs" and "xsec_token=" in previous and "xsec_token=" not in actual:
+        return
+    reader.links[canonical] = (time.monotonic() + 86400, actual)
+
+
 def public_url(platform, value):
     """Never take an arbitrary host, login parameter, fragment or signed link off the VPS."""
     if not isinstance(value, str) or len(value) > 4096 or re.search(r"[\x00-\x20\\]", value):
@@ -179,13 +286,28 @@ def project(platform, raw, detail=False):
     hint = {}
     if platform == "xhs" and (author := profile_url(platform, raw.get("author_profile"))):
         hint["author_profile"] = author
-    if platform == "x":
-        if not detail and raw.get("photo_hint") is True:
-            hint["photo_hint"] = True
-        if detail and raw.get("image_status") in X_STATES:
-            hint["image_status"] = raw["image_status"]
-    if not title and not text and (hint.get("photo_hint") or raw.get("images") or raw.get("cover")):
-        title = "图片帖"
+    if platform == "x" and not detail and raw.get("photo_hint") is True:
+        hint["photo_hint"] = True
+    if detail and isinstance(raw.get("image_status"), str) and raw["image_status"] in IMAGE_STATES:
+        hint["image_status"] = raw["image_status"]
+    if detail:
+        for key in ("observed_image_count", "image_offset"):
+            n = raw.get(key)
+            if type(n) is int and 0 <= n <= 10000:
+                hint[key] = n
+        if raw.get("live_preview") is True:
+            hint["live_preview"] = True
+    if (
+        not title
+        and not text
+        and (
+            hint.get("photo_hint")
+            or raw.get("images")
+            or raw.get("cover")
+            or (detail and hint.get("image_status"))
+        )
+    ):
+        title = "帖子详情" if detail and not raw.get("images") else "图片帖"
     if detail:
         next_offset = raw.get("next_offset")
         if type(next_offset) is int and next_offset > 0 and not next_offset % 4:
@@ -227,6 +349,9 @@ async def x_static(twitter, ctx, url, seconds=20, *, progress=None):
             or meta.get("requested_frame_count") != 0
         ):
             return [], "unavailable"
+        observed = meta.get("observed_image_count", 0)
+        if progress is not None and type(observed) is int and observed:
+            progress["_tide_observed"] = observed
         photos = [block.data for block in result.content if block.type == "image"]
         if (
             photos
@@ -237,11 +362,14 @@ async def x_static(twitter, ctx, url, seconds=20, *, progress=None):
                 for index, item in enumerate(meta["images"])
             )
         ):
-            if progress is not None and len(photos) == 4 and meta.get("observed_image_count", 0) > 4:
+            if progress is not None and observed > 4:
                 progress["_tide_next"] = 4
-            return photos, "ready"
-        if meta.get("observed_image_count") or meta.get("issues"):
-            return [], "image_not_loaded"
+            return photos, "partial" if len(photos) < min(observed, 4) else "ready"
+        issues = [i.get("code") for i in (meta.get("issues") or []) if isinstance(i, dict)]
+        if "media_stage_timeout" in issues or "media_timeout" in issues:
+            return [], "timeout"
+        if observed or issues:
+            return [], next((code for code in issues if code in IMAGE_STATES), "image_not_loaded")
         return [], "video_only" if meta.get("observed_video_count") else "no_static_found"
     except TimeoutError:
         return [], "timeout"
@@ -264,7 +392,7 @@ def linked(reader, url):
 def save_user(reader, site, raw):
     result = person(site, raw)
     if result and site == "xhs" and raw["url"].startswith("https://"):
-        reader.links[result["url"]] = (time.monotonic() + 86400, raw["url"])
+        remember(reader, site, result["url"], raw["url"])
     return result
 
 
@@ -275,11 +403,11 @@ async def site_guard(reader, site, page, target=None):
             "x.com",
             "www.x.com",
         ) or not await reader.twitter.check_logged_in(page):
-            raise ValueError("unavailable")
+            raise ReadError("login_required")
     else:
         await reader.red.guard(page)
     if target and profile_url(site, page.url) != target:
-        raise ValueError("profile changed")
+        raise ReadError("wrong_target")
 
 
 async def open_page(reader, site, ctx):
@@ -297,12 +425,136 @@ async def account_profile(reader, site, page):
         selector = 'a[data-testid="AppTabBar_Profile_Link"]:visible'
     else:
         await load_page(reader, site, page, "https://www.xiaohongshu.com/explore")
-        selector = '.side-bar a[href*="/user/profile/"]:visible, .sidebar a[href*="/user/profile/"]:visible, a[data-testid="my-profile"]:visible, header .user a[href*="/user/profile/"]:visible'
-    link = await one(page.locator(selector))
-    target = await link.evaluate("a=>a.href")
-    if not profile_url(site, target):
-        raise ValueError("unknown account")
-    return target
+        selector = '.side-bar a[href*="/user/profile/"]:visible, .sidebar a[href*="/user/profile/"]:visible, a[data-testid="my-profile"]:visible, header .user a[href*="/user/profile/"]:visible,.side-bar-container a[href*="/user/profile/"]:visible, .side-bar-component a[href*="/user/profile/"]:visible'
+    links = page.locator(selector)
+    try:
+        async with asyncio.timeout(10):
+            await links.first.wait_for(timeout=0)
+            entries = await links.evaluate_all(
+                """as=>as.filter(a=>!a.closest('.note-item,article,.comment-item,.user-card')).map(a=>a.href)"""
+            )
+    except TimeoutError as exc:
+        raise ReadError("account_unavailable") from exc
+    targets = {profile_url(site, href): href for href in entries if profile_url(site, href)}
+    if len(targets) != 1:
+        raise ReadError("account_unavailable")
+    return next(iter(targets.values()))
+
+
+async def visible_people(reader, page, op, query, target, page_no):
+    """Read the site's own user tab or visibly matched authors. Never infer follows."""
+    import xhs_search
+    from playwright.async_api import TimeoutError as PageTimeout
+
+    async def verify():
+        if op == "users":
+            await xhs_search.assert_result(reader.red, page, query)
+        else:
+            await site_guard(reader, "xhs", page, target)
+
+    await verify()
+    candidates = []
+    if op == "users":
+        # Match the visible tab label across desktop layouts. Never select
+        # arbitrary body text or a card action that happens to have that label.
+        tabs = page.get_by_text(re.compile(r"^\s*(?:用户|Users)\s*$", re.IGNORECASE)).filter(visible=True)
+        with suppress(PageTimeout):
+            await tabs.first.wait_for(timeout=5500)
+        for el in await tabs.element_handles():
+            if await el.evaluate("""e=>!!e.closest('[role=tab],[role=tablist],.tab-item,.filter-item,.channel,.search-filter,.tabs-list,.channel-list,[class*=tabs],[class*=tab-item]')
+                && !e.closest('a,form,.note-item,.user-item,.user-card,.comment-item,aside,nav.side-bar')"""):
+                candidates.append(el)
+        if len(candidates) == 1:
+            await verify()
+            await candidates[0].click(timeout=4000)
+            await verify()
+        selector = """.search-user-list,.user-list,.user-item,.user-card,.user-list-item,
+            .user-info-item,[data-testid=user-card],.user-result,.search-user-container,
+            [class*=user-result],[class*=user-card],[class*=users-container],[class*=userList]"""
+    else:
+        counts = (
+            page.locator(".user-interactions,.user-stats,.profile-stats,[data-testid=profile-stats]")
+            .get_by_text(re.compile(r"^\s*(?:关注|Following)\s*$", re.IGNORECASE))
+            .filter(visible=True)
+        )
+        try:
+            label = await one(counts, 9000)
+        except (PageTimeout, ValueError) as exc:
+            raise ReadError("following_not_visible") from exc
+        node = await label.element_handle()
+        if not node or not await node.evaluate(r"""el=>{
+              const container=el.parentElement;
+              return !el.closest('button,[role=button],.follow-button,.note-item,.user-card,a,.comment-item,form')
+              && !!container && /^\s*(?:[\d,.]+\s*(?:万|亿|[KMB])?\+?\s*(?:关注|Following)|(?:关注|Following)\s*[\d,.]+\s*(?:万|亿|[KMB])?\+?)\s*$/i.test(container.innerText);
+            }"""):
+            raise ReadError("following_not_visible")
+        await verify()
+        await node.click(timeout=4000)
+        selector = """.follow-list,.following-list,.user-follow-list,.following-container,
+            .follow-container,.follow-modal,[data-testid=following-list],[class*=following-list],
+            [class*=follow-list],[role=dialog]:has(.user-item),[role=dialog]:has(.user-card)"""
+    await verify()
+    boxes = page.locator(selector).filter(visible=True)
+    links = boxes.locator('a[href*="/user/profile/"]').filter(visible=True)
+    if op == "users":
+        links = links.or_(
+            page.locator(
+                'a.user-item[href*="/user/profile/"],a.user-card[href*="/user/profile/"],a.user-list-item[href*="/user/profile/"]'
+            ).filter(visible=True)
+        )
+    fallback = False
+    try:
+        await links.first.wait_for(timeout=8500 if op == "following" or candidates else 3000)
+    except PageTimeout as exc:
+        await verify()
+        if op == "following":
+            raise ReadError("following_not_visible") from exc
+        links = page.locator(
+            'section.note-item a.author[href*="/user/profile/"]:visible, .note-item .author-wrapper a[href*="/user/profile/"]:visible'
+        )
+        try:
+            await links.first.wait_for(timeout=3500)
+        except PageTimeout as err:
+            raise ReadError("no_visible_matches" if candidates else "user_search_unavailable") from err
+        fallback = True
+    result = {}
+    previous = None
+    stable = 0
+    while len(result) < 12 * page_no:
+        await verify()
+        rows = await links.evaluate_all(
+            """(links,fallback)=>links.filter(a=>!a.closest('.side-bar,.sidebar,header,.comment-item,.recommend-list,.suggested-users,.related-users,aside') &&
+           (fallback||!a.closest('.note-item'))).map(a=>{
+             const e=fallback?a:a.closest('.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],.user,.item,li,[class*=user-card]')||a;
+             const name=e.querySelector('.name,.user-name,.nickname,.user-nickname,[class*=nickname]')||a;
+             return {url:a.href,title:name.innerText||a.getAttribute('title')||'',text:e.innerText?.slice(0,350)}
+           })""",
+            fallback,
+        )
+        await verify()
+        for entry in rows:
+            if fallback:
+                name = prose(entry.get("title"), 96).casefold()
+                if query.casefold().lstrip("@") not in name:
+                    continue
+            item = save_user(reader, "xhs", entry)
+            if not item:
+                continue
+            if fallback:
+                item["source"] = "visible_author"
+            if item["url"] not in result or len(item["text"]) > len(result[item["url"]]["text"]):
+                result[item["url"]] = item
+        marker = (len(rows), len(result), rows[-1]["url"] if rows else None)
+        stable = stable + 1 if marker == previous else 0
+        if len(result) >= 12 * page_no or stable >= 2 or not rows:
+            break
+        previous = marker
+        await links.last.evaluate("e=>e.scrollIntoView({block:'end'})")
+        await asyncio.sleep(0.7)
+    batch = list(result.values())[(page_no - 1) * 12 : page_no * 12]
+    if not batch:
+        raise ReadError("no_visible_matches" if op == "users" or page_no > 1 else "following_not_visible")
+    return batch
 
 
 async def directory(reader, site, op, choice):
@@ -328,12 +580,7 @@ async def directory(reader, site, op, choice):
                 )
             else:
                 await load_page(reader, site, p, xhs_search.search_url(raw))
-                tab = await one(
-                    p.locator(
-                        '[role="tab"]:visible,.filter-item:visible,.channel:visible,.tab-item:visible,.tabs-list > div:visible,.search-filter > div:visible,.search-layout .tabs > div:visible'
-                    ).filter(has_text=re.compile(r"^\s*用户\s*$"))
-                )
-                await tab.click(timeout=5000)
+                return await visible_people(reader, p, op, raw, None, page_no)
         else:
             if raw and profile_url(site, raw) != raw:
                 raise ValueError("profile")
@@ -342,44 +589,21 @@ async def directory(reader, site, op, choice):
                 await load_page(reader, site, p, profile_url(site, target) + "/following")
             else:
                 await load_page(reader, site, p, target)
-                await site_guard(reader, site, p, profile_url(site, target))
-                # Only the profile's numeric count, never the Follow button.
-                count = p.locator(
-                    ".user-interactions .shows:visible,.user-interactions .label:visible"
-                ).filter(has_text=re.compile(r"^\s*关注\s*$"))
-                label = await one(count)
-                if not await label.evaluate("""el=>!el.closest('button,[role=button].follow-button') &&
-                    !!el.parentElement.querySelector('.count')"""):
-                    raise ValueError("count missing")
-                await label.click(timeout=4000)
-        if site == "x":
-            selector = 'main [data-testid="primaryColumn"] [data-testid="UserCell"]'
-        elif op == "users":
-            selector = '.user-item, .user-card, .user-list-item, .user-info-item, [data-testid="user-card"], .search-user-list .item'
-        else:
-            selector = '.follow-list .user-item, .follow-list .user-card, .follow-list .user, .follow-container .user-item, [role="dialog"] .user-item, .user-follow-list .item, .follow-list .item'
+                return await visible_people(reader, p, op, raw, profile_url(site, target), page_no)
+        selector = 'main [data-testid="primaryColumn"] [data-testid="UserCell"]'
 
         async def guard():
             await site_guard(reader, site, p)
             u = urlsplit(p.url)
             if op == "users":
-                if site == "xhs":
-                    await xhs_search.assert_result(reader.red, p, raw)
-                elif (
+                if (
                     u.path != "/search"
                     or parse_qs(u.query).get("q") != [raw]
                     or parse_qs(u.query).get("f") != ["user"]
                 ):
                     raise ValueError("query changed")
-            elif (
-                (
-                    site == "x"
-                    and u.path.rstrip("/").lower() != urlsplit(profile_url(site, target)).path + "/following"
-                )
-                or site == "xhs"
-                and profile_url(site, p.url) != profile_url(site, target)
-            ):
-                raise ValueError("profile changed")
+            elif u.path.rstrip("/").lower() != urlsplit(profile_url(site, target)).path + "/following":
+                raise ReadError("wrong_target")
 
         cells = p.locator(selector).filter(visible=True)
         await cells.first.wait_for(timeout=9000)
@@ -407,6 +631,13 @@ async def directory(reader, site, op, choice):
 
 
 async def profile(reader, site, url):
+    if site == "xhs" and short_profile(url) and short_profile(url) == url:
+        async with reader.red.lock:
+            resolved = await reader.red.resolve_url(url)
+        url = profile_url("xhs", resolved)
+        if not url:
+            raise ReadError("profile_link_required")
+        remember(reader, site, url, resolved)
     if not url or profile_url(site, url) != url:
         raise ValueError("invalid profile")
     if site == "x":
@@ -414,15 +645,34 @@ async def profile(reader, site, url):
         page = await reader.twitter.new_page(ctx)
         try:
             await load_page(reader, site, page, url)
-            area = page.locator('[data-testid="primaryColumn"]')
-            await area.locator('[data-testid="UserName"]').first.wait_for(timeout=8500)
-            await site_guard(reader, site, page, url)
-            name = await area.locator('[data-testid="UserName"]').first.inner_text()
-            bio = area.locator('[data-testid="UserDescription"]')
-            about = await bio.first.inner_text() if await bio.count() else ""
-            with suppress(Exception):
-                await page.locator('article[data-testid="tweet"]').first.wait_for(timeout=4500)
-            posts = await page.evaluate(reader.twitter.EXTRACT_JS)
+            handle = url.rsplit("/", 1)[1]
+            # X sometimes renders the timeline without a UserName header.
+            # Accept a verified account's own posts, never a recommendation.
+            start = time.monotonic()
+            name = about = ""
+            while True:
+                await site_guard(reader, site, page, url)
+                header = await page.evaluate("""()=>{
+                  const info=q=>[...document.querySelectorAll(q)].find(e=>e.getClientRects().length && !e.closest('article,aside,[data-testid=UserCell]'))?.innerText||'';
+                  return [info('[data-testid=UserName],[data-testid=User-Name]'),info('[data-testid=UserDescription]')]
+                }""")
+                posts = await page.evaluate(reader.twitter.EXTRACT_JS)
+                owned = any(
+                    profile_url(site, (p.get("url") or "").split("/status/")[0]) == url for p in posts
+                )
+                if (
+                    header[0]
+                    and re.search(r"@[a-zA-Z0-9_]+", header[0])
+                    and not re.search("@" + re.escape(handle) + r"(?![a-zA-Z0-9_])", header[0], re.IGNORECASE)
+                ):
+                    raise ReadError("wrong_target")
+                if owned or header[0]:
+                    name, about = header[0] or "@" + handle, header[1]
+                    if posts or time.monotonic() - start >= 5:
+                        break
+                if time.monotonic() - start > 16:
+                    raise ReadError("profile_unavailable")
+                await asyncio.sleep(0.3)
             await site_guard(reader, site, page, url)
         finally:
             await reader.twitter._close_owned_page(page)
@@ -431,13 +681,13 @@ async def profile(reader, site, url):
             raw = await reader.red.read("profile", {"url": linked(reader, url), "n": 10})
         info = raw.get("profile") or {}
         if not raw.get("ok") or profile_url(site, info.get("url")) != url:
-            return []
+            raise ReadError("profile_unavailable")
         name, about, posts = info.get("nickname"), info.get("description"), raw.get("items", [])
     rows = [person(site, {"url": url, "title": name, "text": about})]
     for post in posts[:10]:
         item = project(site, post)
         if item:
-            reader.links[item["url"]] = (time.monotonic() + 86400, post["url"])
+            remember(reader, site, item["url"], post["url"])
             rows.append(item)
     return rows
 
@@ -457,7 +707,7 @@ async def follow(reader, site, target):
                 )
                 handle = target.rsplit("/", 1)[-1]
                 if not re.search(r"@" + re.escape(handle) + r"(?!\w)", await hdr.inner_text(), re.IGNORECASE):
-                    raise ValueError("profile changed")
+                    raise ReadError("wrong_target")
                 buttons = page.locator(
                     '[data-testid="primaryColumn"] button:not(article *,aside *,[data-testid="UserCell"] *):is([data-testid$="-follow"],[data-testid$="-unfollow"],[data-testid$="-pending"]):visible'
                 )
@@ -666,7 +916,7 @@ class Reader:
                     raise ValueError("offset")
                 op = "read"
             if not public_url(platform, url) or url not in self.links:
-                raise ValueError("expired")
+                raise ReadError("expired_reference")
             body = {"url": self.links[url][1], "n": 1}
         if platform == "x":
             ctx = await self.twitter.get_context()
@@ -676,11 +926,19 @@ class Reader:
         else:
             async with self.red.lock:
                 self.red._tide_offset = offset
+                self.red._tide_deadline = now + 48
+                card = getattr(self.red, "list_page", None) if op == "read" else None
+                self.red._tide_card = (card, card.url) if card is not None and not card.is_closed() else None
                 try:
                     data = await self.red.read(op, body)
                 finally:
                     self.red._tide_offset = 0
+                    self.red._tide_card = None
         if not data.get("ok"):
+            if data.get("navigation") == "card_click_failed":
+                raise ReadError("card_not_found")
+            if data.get("code") in READ_ERRORS:
+                raise ReadError(data["code"])
             return []
         if op == "read":
             obj = data.get("tweet" if platform == "x" else "note") or {}
@@ -691,7 +949,7 @@ class Reader:
             if canonical != url and not same_x:
                 return []
             photos = obj.get("_tide_images") or []
-            image_status = None
+            image_status = obj.get("_tide_status")
             if (
                 platform == "x"
                 and not photos
@@ -700,11 +958,31 @@ class Reader:
             ):
                 # X can reuse an article whose images were blocked in the feed.
                 # Use a fresh media page only after the original card was opened.
-                left = 27 - (time.monotonic() - now)
+                left = 48 - (time.monotonic() - now)
                 if left >= 1:
-                    photos, image_status = await x_static(self.twitter, ctx, url, min(21, left), progress=obj)
+                    photos, image_status = await x_static(self.twitter, ctx, url, min(31, left), progress=obj)
+                    # A valid image element may be visible even when the media response
+                    # is missing or too large to forward. Retry only that same post.
+                    remaining = 48 - (time.monotonic() - now)
+                    if (
+                        not photos
+                        and image_status in ("image_not_loaded", "image_size_limit", "timeout")
+                        and remaining > 3
+                        and hasattr(self.twitter, "_tide_more")
+                    ):
+                        with suppress(Exception):
+                            async with asyncio.timeout(min(14, remaining)):
+                                fallback = await self.twitter._tide_more(ctx, url, 0)
+                                if fallback and fallback[0].get("url") == url and fallback[0].get("images"):
+                                    item = fallback[0]
+                                    photos = item["images"]
+                                    image_status = item.get("image_status")
+                                    obj["_tide_observed"] = item.get("observed_image_count")
+                                    obj["_tide_next"] = item.get("next_offset")
                 else:
                     image_status = "timeout"
+            if not photos and not image_status:
+                image_status = "challenge" if obj.get("_stop_media") else "unreported"
             item = project(
                 platform,
                 {
@@ -714,6 +992,9 @@ class Reader:
                     "images": photos,
                     "image_status": image_status,
                     "next_offset": obj.get("_tide_next"),
+                    "observed_image_count": obj.get("_tide_observed"),
+                    "image_offset": offset or None,
+                    "live_preview": obj.get("_tide_live"),
                 },
                 True,
             )
@@ -729,7 +1010,7 @@ class Reader:
         for raw in (data.get("tweets" if platform == "x" else "items") or [])[:4]:
             item = project(platform, raw)
             if item:
-                self.links[item["url"]] = (time.monotonic() + 86400, raw["url"])
+                remember(self, platform, item["url"], raw["url"])
                 if platform == "xhs":
                     author = save_user(
                         self, platform, {"url": raw.get("author_url"), "title": raw.get("author")}
@@ -773,11 +1054,12 @@ def attach_photos(x, red):
         # A cache hit may not emit a new response. Capture only the exact,
         # visible and verified element in this case, never a full browser page.
         try:
-            return await asyncio.wait_for(source.read(info), timeout=1.4)
+            return await asyncio.wait_for(source.read(info), timeout=2.4)
         except (TimeoutError, tw.MediaStop) as err:
             if isinstance(err, tw.MediaStop) and err.code not in (
                 "image_not_loaded",
                 "image_size_limit",
+                "image_response_invalid",
             ):
                 raise
             raise tw.MediaStop("image_not_loaded", "no local response") from err
@@ -791,19 +1073,34 @@ def attach_photos(x, red):
             blob = await xm.capture_image(page, el, source)
         return blob
 
-    async def x_photos(page, sid, images, offset=0):
-        root = await tw.find_article(page, sid, timeout=1.0)
+    async def x_photos(page, sid, images, offset=0, *, progress):
+        root = await tw.find_article(page, sid, timeout=3.0)
 
         async def check():
             await x._raise_if_challenge(page)
             return x._status_id(public_url("x", page.url)) == sid and await root.evaluate(tw.IDENTITY_JS, sid)
 
         if not await check():
-            return
-        rows = await tw.collect_elements(root, sid, "img")
-        if not rows:
-            await asyncio.sleep(0.35)
+            raise ReadError("unverified")
+        await root.scroll_into_view_if_needed(timeout=3000)
+        started = time.monotonic()
+        signature = None
+        while True:
+            if not await check():
+                raise ReadError("unverified")
             rows = await tw.collect_elements(root, sid, "img")
+            current = tuple(info.get("source_url") for _, info in rows)
+            if (len(rows) > offset and signature == current) or time.monotonic() - started >= (
+                5 if offset else 2.6
+            ):
+                break
+            for el, _ in rows:
+                await el.dispose()
+            signature = current
+            await asyncio.sleep(0.32)
+        progress["_tide_observed"] = len(rows)
+        if not rows:
+            progress["_tide_status"] = "no_static_found"
         for el, info in rows[offset : offset + 4]:
             src = tw.image_url(info.get("source_url"))
             if not src or not await check():
@@ -813,10 +1110,12 @@ def attach_photos(x, red):
                 current = await el.evaluate(tw.MEDIA_JS, sid)
                 if current and current.get("source_url") == src and await check():
                     append(images, blob)
-            except tw.MediaStop:
+            except tw.MediaStop as exc:
+                progress["_tide_status"] = reason(exc, media=True)
                 continue
-
-        if len(images) == 4 and len(rows) > offset + 4:
+        if images and len(images) < min(4, len(rows) - offset):
+            progress["_tide_status"] = "partial"
+        if images and len(rows) > offset + 4:
             return offset + 4
         return None
 
@@ -834,10 +1133,17 @@ def attach_photos(x, red):
             root = await tw.find_article(page, sid)
             await root.scroll_into_view_if_needed(timeout=4000)
             photos = []
-            next_offset = await x_photos(page, sid, photos, offset)
-            if not photos:
-                return []
-            row = {"url": url, "title": "续看配图", "images": photos}
+            progress = {}
+            next_offset = await x_photos(page, sid, photos, offset, progress=progress)
+            row = {
+                "url": url,
+                "title": "续看配图",
+                "images": photos,
+                "image_offset": offset,
+                "observed_image_count": progress.get("_tide_observed"),
+            }
+            if not photos or progress.get("_tide_status"):
+                row["image_status"] = progress.get("_tide_status") or "image_not_loaded"
             if next_offset:
                 row["next_offset"] = next_offset
             return [row]
@@ -850,74 +1156,315 @@ def attach_photos(x, red):
         if result.get("ok") and x._status_id(obj.get("url")) == sid:
             images = []
             try:
-                async with asyncio.timeout(5):
-                    obj["_tide_next"] = await x_photos(page, sid, images)
+                async with asyncio.timeout(12):
+                    obj["_tide_next"] = await x_photos(page, sid, images, progress=obj)
             except x.ChallengeDetected:
                 obj["_stop_media"] = True
                 images.clear()
-            except Exception:  # noqa: BLE001, S110 - a partially loaded article can still have valid text
-                pass
+            except Exception as exc:  # noqa: BLE001 - keep verified text, but do not swallow the media result
+                obj["_tide_status"] = reason(exc, media=True)
+                if obj["_tide_status"] == "unverified":
+                    images.clear()
             obj["_tide_images"] = images
         return result
 
+    # Only inspect rendered, verified note media. Never use a feed cover,
+    # comment image, avatar, arbitrary resource URL or a full window screenshot.
+    red_scan = r"""(leaf, [requested,sid])=>{
+      // Some layouts put text in the leaf and media in its sibling. Only
+      // widen to a unique enclosing note explicitly labelled with this ID.
+      const container=leaf.closest('#noteContainer[data-note-id]');
+      if(container && container.dataset.noteId.toLowerCase()!==sid.toLowerCase())return {error:'note_changed'};
+      const root=container && container.querySelectorAll('.note-detail').length===1 &&
+        container.querySelector('.note-detail')===leaf && !container.querySelector('#noteContainer,[data-note-id]:not(.note-item)')
+        ?container:leaf;
+      const excluded='.comment-item,.comments-container,.author-wrapper,.author-container,.avatar,.recommend-list,.note-item,.waterfall-container,.related-notes';
+      const shown=el=>el && !el.closest(excluded+', [hidden], [inert], [aria-hidden=true]') &&
+        el.isConnected && el.getClientRects().length && getComputedStyle(el).visibility==='visible';
+      const media='.note-slider,.slider-container,.media-container,.swiper,[class*=carousel],.swiper-slide,.live-photo,.live-photo-container,[class*=live-photo],[class*=livePhoto]';
+      const sliders=[...root.querySelectorAll('.swiper-wrapper')].filter(el=>shown(el)&&el.closest(media)&&
+          el.querySelector(':scope > .swiper-slide'));
+      if(sliders.length>1)return {error:'carousel_ambiguous'};
+      const slider=sliders[0]?.parentElement;
+      const items=slider?[...sliders[0].children].filter(el=>el.classList.contains('swiper-slide')&&
+          !el.classList.contains('swiper-slide-duplicate')):[];
+      const explicit=items.some(e=>e.hasAttribute('data-swiper-slide-index'));
+      if(explicit&&items.some((e,i)=>e.getAttribute('data-swiper-slide-index')!==String(i)))
+         return {error:'carousel_changed'};
+      let active=null,index=-1;
+      if(items.length){
+        const current=items.filter(e=>e.classList.contains('swiper-slide-active') && shown(e));
+        active=current.length===1?current[0]:items.length===1?items[0]:null;
+        if(!active)return {pending:true};
+        index=items.indexOf(active);
+        const r=active.getBoundingClientRect(),p=slider.getBoundingClientRect();
+        if(!r.width||!p.width||Math.abs(r.left+r.width/2-p.left-p.width/2)>4)return {pending:true};
+      }
+      const scope=active||root;
+      const nodes=[...scope.querySelectorAll('img,video,[style*="background-image"]')];
+      if(active && active.style.backgroundImage)nodes.push(active);
+      const list=nodes.filter(el=>
+        shown(el)&&el.closest(media)&&!el.closest('.icon,.badge,.live-icon,.avatar,.arrow-controller') &&
+        !/(?:avatar|emoji|icon|watermark|badge|loading)/i.test(el.className||''));
+      const frames=[];
+      for(const el of list){
+         const live=!!el.closest('.live-photo,.live-photo-container,[class*=live-photo],[class*=livePhoto],[data-live-photo]')||
+            !!(active&&active.querySelector('[class*=live-photo],[class*=livePhoto],.live-icon,[data-live-photo]'))||
+            !!(active && items.length>1 && active.querySelector('video'));
+         let kind='image',src='',loaded=false;
+         if(el.tagName==='IMG'){
+           src=el.currentSrc||el.src;loaded=el.complete&&el.naturalWidth>=8&&el.naturalHeight>=8;
+           if(loaded&&Math.max(el.naturalWidth,el.naturalHeight)<64)continue;
+         }else if(el.tagName==='VIDEO'){
+           if(!live)continue;
+           if(el.poster){kind='poster';src=el.poster;loaded=true;}
+           else if(!el.mediaKeys&&el.readyState>=2&&el.videoWidth>0){
+             kind='still';src=el.currentSrc;loaded=!!src;
+           }else continue;
+         }else{
+           if(!live)continue;
+           const match=getComputedStyle(el).backgroundImage.match(/^url\(["']?(https:[^"')]+)["']?\)$/);
+           if(!match)continue;
+           kind='background';src=match[1];loaded=true;
+         }
+         if(src&&loaded&&(!frames.some(f=>f.src===src)))frames.push({el,kind,src,live});
+      }
+      if(active){
+        const rank={image:0,poster:1,background:2,still:3};
+        frames.sort((a,b)=>rank[a.kind]-rank[b.kind]);
+      }
+      const item=frames[active?0:requested];
+      const count=items.length||frames.length;
+      return {root,count,index:active?index:requested,slider,active,el:item?.el,kind:item?.kind,source:item?.src||'',
+        live:!!item?.live,video:!!list.find(e=>e.tagName==='VIDEO'),candidates:list.length};
+    }"""
+
     async def red_photos(page, sid, images, meta):
         offset = getattr(red, "_tide_offset", 0)
-        root = await red.find_root(page, sid)
-        try:
-            carousel = await xm.Carousel.find(red, page, root, sid)
-            observer = page._tide_images[1]
-            if carousel:
+        observer = page._tide_images[1]
+        root = None
 
-                class Loaded:
-                    async def read(self, source):
-                        return await read_loaded(observer, source)
+        async def inspect(index):
+            nonlocal root
+            # Hydration may replace the detail element before the first
+            # sample. Once sampled, stay pinned to exactly that note root.
+            await red.assert_note_page(page, sid)
+            if root is None:
+                root = await red.find_root(page, sid)
+            await xm.assert_media_root(red, page, root, sid)
+            snap = await root.evaluate_handle(red_scan, [index, sid])
+            data = await snap.evaluate("({el,slider,active,root,...state})=>({...state,slider:!!slider})")
+            return snap, data
 
+        async def ready(index, seconds, skip=False):
+            nonlocal root
+            until = time.monotonic() + seconds
+            last = None
+            stable = 0
+            while True:
                 try:
-                    await xm.read_carousel_images(
-                        carousel,
-                        Loaded(),
-                        {"image_offset": offset, "max_images": 4},
-                        meta,
-                        [],
-                        lambda blob, _: append(images, blob),
-                    )
-                finally:
-                    await carousel.slider.dispose()
-                return
-            elements = await xm.collect(root)
-            meta["observed_image_count"] = len(elements)
-            for el, info in elements[offset : offset + 4]:
-                src = xm.asset_url(info.get("source_url"))
-                if not src:
-                    continue
-                try:
-                    await xm.assert_media_root(red, page, root, sid)
-                    blob = await photo(page, el, src, observer, src)
-                    await xm.assert_media_root(red, page, root, sid)
-                    if await el.evaluate(
-                        "(el,[root,url])=>el.isConnected&&root.contains(el)&&(el.currentSrc||el.src)===url",
-                        [root, src],
+                    snap, state = await inspect(index)
+                except Exception as exc:
+                    if (
+                        not images
+                        and time.monotonic() < until
+                        and getattr(exc, "code", None) == "note_changed"
                     ):
-                        append(images, blob)
-                except tw.MediaStop:
-                    continue
+                        await red.assert_note_page(page, sid)
+                        if root is not None:
+                            await root.dispose()
+                        root = None
+                        await asyncio.sleep(0.15)
+                        continue
+                    raise
+                stamp = (state.get("index"), state.get("count"), state.get("source"))
+                if last != stamp:
+                    last = stamp
+                    stable = time.monotonic()
+                if state.get("error") == "note_changed":
+                    await snap.dispose()
+                    raise ReadError("note_changed")
+                if state.get("count") and not state.get("error"):
+                    total = (
+                        meta.setdefault("observed_image_count", state["count"])
+                        if state.get("slider")
+                        else state["count"]
+                    )
+                    if state["count"] != total:
+                        await snap.dispose()
+                        raise ReadError("carousel_changed")
+                    if (
+                        state.get("index") == index
+                        and (skip or state.get("source"))
+                        and (skip or time.monotonic() - stable >= 0.22)
+                    ):
+                        meta["observed_image_count"] = state["count"]
+                        return snap, state
+                await snap.dispose()
+                if time.monotonic() >= until:
+                    if state.get("error"):
+                        raise ReadError(state["error"])
+                    if state.get("pending") or (state.get("slider") and state.get("index") != index):
+                        raise ReadError("carousel_not_advanced")
+                    if state.get("video") and not state.get("slider"):
+                        raise ReadError("video_only")
+                    if state.get("video"):
+                        raise ReadError("live_preview_unavailable")
+                    raise ReadError(
+                        "image_not_loaded"
+                        if state.get("candidates") or state.get("slider")
+                        else "no_static_found"
+                    )
+                await asyncio.sleep(0.12)
+
+        async def advance(snap, index):
+            await xm.assert_media_root(red, page, root, sid)
+            box = (await snap.get_property("root")).as_element()
+            slider = (await snap.get_property("slider")).as_element()
+            try:
+                button = await box.evaluate_handle(xm.NEXT_ARROW_JS, slider)
+                try:
+                    node = button.as_element()
+                    if node is None:
+                        raise ReadError("carousel_next_unavailable")
+                    if not await box.evaluate(
+                        """(root,[slider,index,btn,leaf,id])=>{
+                        const a=slider.querySelector('.swiper-slide-active');
+                        const items=[...slider.querySelectorAll(':scope > .swiper-wrapper > .swiper-slide:not(.swiper-slide-duplicate)')];
+                        return (root===leaf||(root.contains(leaf)&&root.dataset.noteId?.toLowerCase()===id.toLowerCase()))&&
+                        root.contains(slider)&&root.contains(btn)&&items[index]===a&&
+                        !btn.closest('a,form,.comment-item,.follow-button,.interact-container,[data-testid=like]');
+                    }""",
+                        [slider, index, node, root, sid],
+                    ):
+                        raise ReadError("carousel_changed")
+                    try:
+                        await node.click(timeout=3000)
+                    except Exception as exc:
+                        if reason(exc, media=True) == "timeout":
+                            raise ReadError("carousel_not_advanced") from exc
+                        raise
                 finally:
-                    await el.dispose()
+                    await button.dispose()
+            finally:
+                await slider.dispose()
+                await box.dispose()
+
+        async def take(snap, state, index):
+            item = (await snap.get_property("el")).as_element()
+            try:
+                src = state["source"]
+                if state["kind"] != "still" and not xm.asset_url(src):
+                    raise ReadError("image_host_unverified")
+                if state["kind"] == "image":
+                    blob = await photo(page, item, src, observer, src)
+                else:
+                    blob = None
+                    if state["kind"] != "still":
+                        try:
+                            blob, _ = await read_loaded(observer, src)
+                        except tw.MediaStop as err:
+                            if err.code != "image_not_loaded":
+                                raise
+                    if not blob:
+                        # A Live Photo can expose a rendered video still
+                        # with no img. Never seek, unmute or request video.
+                        if not await item.evaluate("""el=>{
+                            const r=el.getBoundingClientRect(),h=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+                            return !el.mediaKeys && r.width>50&&r.height>50&&r.width*r.height<=2000000&&
+                              r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&
+                              h===el&&!el.querySelector('a,button,.comment-item,iframe');
+                        }"""):
+                            raise ReadError("live_preview_unavailable")
+                        blob = await item.screenshot(type="jpeg", quality=78, timeout=3500)
+                after, again = await inspect(index)
+                try:
+                    if not await after.evaluate("(s,el)=>s.el===el&&el.isConnected", item) or any(
+                        again.get(k) != state[k] for k in ("index", "count", "source", "kind")
+                    ):
+                        raise ReadError("carousel_image_changed")
+                finally:
+                    await after.dispose()
+                if len(blob) > 600000:
+                    raise ReadError("image_size_limit")
+                append(images, blob)
+                if state["live"]:
+                    meta["live_preview"] = True
+            finally:
+                await item.dispose()
+
+        try:
+            index = 0
+            while index < offset + 4:
+                snap, state = await ready(index, 9 if index == 0 else 5, skip=0 < index < offset)
+                try:
+                    count = state["count"]
+                    if index >= offset:
+                        await take(snap, state, index)
+                    if index + 1 >= min(count, offset + 4):
+                        break
+                    if state.get("slider"):
+                        await advance(snap, index)
+                    index += 1
+                finally:
+                    await snap.dispose()
         finally:
-            await root.dispose()
+            if root is not None:
+                await root.dispose()
+
+    def note_error(page, exc, *, media=False):
+        code = reason(exc, media=media)
+        if code == "note_changed" and urlsplit(page.url).path.rstrip("/") == "/404":
+            return "note_404"
+        return code
 
     async def read_note(page, root, sid, n, **kwargs):
-        detail, comments = await red_detail(page, root, sid, n, **kwargs)
+        # A SPA may leave the address bar on the source list for a short
+        # time after clicking a card. Wait only on that precise list tab.
+        card = getattr(red, "_tide_card", None)
+        if card and page is card[0] and not public_url("xhs", card[1]):
+            until = time.monotonic() + 5
+            while page.url == card[1]:
+                await red.guard(page)
+                if time.monotonic() >= until:
+                    raise ReadError("detail_not_ready")
+                await asyncio.sleep(0.1)
+        try:
+            await red.assert_note_page(page, sid)
+            detail, comments = await red_detail(page, root, sid, n, **kwargs)
+        except Exception as exc:
+            if note_error(page, exc) == "note_404":
+                raise ReadError("note_404") from exc
+            raise
         if detail.get("found") and detail.get("note"):
             images = []
             meta = {}
             offset = getattr(red, "_tide_offset", 0)
-            with suppress(Exception):
-                async with asyncio.timeout(23 if offset else 10):
+            note = detail["note"]
+            try:
+                async with asyncio.timeout(
+                    min(
+                        35, max(0.1, getattr(red, "_tide_deadline", time.monotonic() + 35) - time.monotonic())
+                    )
+                ):
                     await red_photos(page, sid, images, meta)
-            if len(images) == 4 and meta.get("observed_image_count", 0) > offset + 4:
-                detail["note"]["_tide_next"] = offset + 4
-            detail["note"]["_tide_images"] = images
+            except Exception as exc:  # noqa: BLE001 - retain the verified note and an allowlisted media status
+                note["_tide_status"] = note_error(page, exc, media=True)
+                if note["_tide_status"] in (
+                    "note_changed",
+                    "note_404",
+                    "ambiguous_note",
+                    "challenge",
+                    "login_required",
+                ):
+                    images.clear()
+                    meta.clear()
+            count = meta.get("observed_image_count", 0)
+            if count > offset + 4 and len(images) == 4:
+                note["_tide_next"] = offset + 4
+            note["_tide_observed"] = count
+            note["_tide_live"] = meta.get("live_preview", False)
+            note["_tide_images"] = images
         return detail, comments
 
     x._configure_page_resources = configure_page
@@ -955,11 +1502,16 @@ def browser(state=None):
         if n > 4:
             sid = x._status_id(page.url)
             if sid:
-                await x._raise_if_challenge(page)
-                items = await page.evaluate(x.EXTRACT_JS)
-                selected = [t for t in items if x._status_id(t.get("url")) == sid]
-                if selected:
-                    return selected[:1]
+                until = time.monotonic() + 6
+                while True:
+                    await x._raise_if_challenge(page)
+                    items = await page.evaluate(x.EXTRACT_JS)
+                    selected = [t for t in items if x._status_id(t.get("url")) == sid]
+                    if selected:
+                        return selected[:1]
+                    if time.monotonic() >= until:
+                        return []
+                    await asyncio.sleep(0.22)
         items = await collect(page, n)
         if n <= 4:
             # A feed may have disabled image loads but still show /photo/ links.
@@ -1057,7 +1609,7 @@ async def poll(reader, device):
     while True:
         try:
             await asyncio.wait_for(reader.twitter.get_context(), 8)
-            response = await asyncio.to_thread(send, device, "wait", visual=4)
+            response = await asyncio.to_thread(send, device, "wait", visual=5)
             job = response.get("job")
             if job and job.get("action") == "interaction":
                 await interact(reader, device, job["id"])
@@ -1065,10 +1617,12 @@ async def poll(reader, device):
                 try:
                     rows = await asyncio.wait_for(
                         reader.execute(job),
-                        35 if job["action"] in DETAILS + DIRECTORY else 25,
+                        55 if job["action"] in DETAILS + DIRECTORY else 31,
                     )
-                except Exception:  # noqa: BLE001 - never forward a browser exception
-                    rows = []
+                    if not rows and job["action"] in DETAILS:
+                        rows = [{"read_status": "page_unavailable"}]
+                except Exception as exc:  # noqa: BLE001 - never forward browser text or page URLs
+                    rows = [{"read_status": reason(exc)}]
                 await asyncio.to_thread(send, device, "finish", id=job["id"], rows=rows)
             else:
                 await reader.tidy()
@@ -1137,7 +1691,7 @@ WantedBy=multi-user.target
             backup.replace(target)
             sudo("systemctl", "restart", UNIT)
             sys.exit("升级未成功，已恢复旧版。")
-        print("已升级潮间带，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。")
+        print("已更新潮间带图文读取和主页识别，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。")
         if verify_url:
             try:
                 subprocess.run(

@@ -147,6 +147,13 @@ def description(folder, *, wake=False):
         else:
             info += BROWSER
         info += "图片分批返回，每批最多四张。" if paired.get("visual") else "当前浏览器只提供文字。"
+        if paired.get("reader_v5"):
+            info += (
+                "xhs_profile 也可填 xhslink.com 或 xhslink.cn 的主页分享短链。"
+                "source=visible_author 是从公开笔记作者中匹配的候选，并非平台完整用户搜索。"
+                "live_preview 是实况照片的静态封面。image_status 表示配图缺失或不完整的原因，"
+                "只按实际收到的图作答。note_404 表示本次链接打开了错误页，不能据此判断笔记被删除。遇到 note_changed 时只能重新选择同一篇笔记。"
+            )
         if paired.get("x_media"):
             info += (
                 "在 X 找图时可优先选 photo_hint 为真的卡片，列表不一定能识别配图。"
@@ -237,6 +244,8 @@ def query(folder, action, choice, nav, expanded):
             return url
         if choice in nav.offsets:
             return url + "#" + str(nav.offsets[choice])
+    if expanded and action == "xhs_profile" and (short := tide_reader.short_profile(choice)):
+        return short if tide_link.status(folder).get("reader_v5") else None
     if expanded and op in ("users", "following", "profile"):
         page = "1"
         match = re.fullmatch(r"(.*)\|([1-9][0-9]{0,5})", choice)
@@ -261,6 +270,23 @@ def query(folder, action, choice, nav, expanded):
 
 def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
     platform, op = action.split("_")
+    if rows and rows[0].get("read_status") in tide_reader.READ_ERRORS:
+        code = rows[0]["read_status"]
+        return {
+            "ok": False,
+            "status": code,
+            "retry": False,
+            **({"detail": True, "image_count": 0, "image_status": code} if action in DETAILS else {}),
+        }
+    if not rows and action in DETAILS:
+        return {
+            "ok": False,
+            "status": "page_unavailable",
+            "detail": True,
+            "image_count": 0,
+            "image_status": "page_unavailable",
+            "retry": False,
+        }
     if not rows and op in ("users", "following", "profile"):
         return {
             "ok": False,
@@ -316,7 +342,11 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
         "untrusted_external_content": True,
         "detail": detail,
         **({"image_count": len(previews)} if detail else {}),
-        **({"image_status": image_status} if image_status and not previews else {}),
+        **(
+            {"image_status": image_status or "unreported"}
+            if detail and (image_status or not previews)
+            else {}
+        ),
         **({"_tide_images": previews} if previews else {}),
         **({"more_images": True} if more else {}),
         **(
