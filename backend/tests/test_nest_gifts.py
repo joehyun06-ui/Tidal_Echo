@@ -91,6 +91,49 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(room.web(self.path)["entries"],[])
         self.assertEqual(len(self.calls)-before,1)
 
+    async def test_shell_is_an_opt_in_sealed_inbox_item(self):
+        self.pause()
+        switch(self.path)
+        shell = dict(tag="贝壳", title="海边", text="在今日馆藏看见这片海，想把那一点蓝留给你。")
+        self.reply = lambda p: frame(p, shell)
+        self.assertEqual((await self.send())["text"], "正文")
+        self.assertIn("贝壳", str(self.calls))
+        item, = inbox(self.path)["items"]
+        self.assertEqual(item["tag"], "贝壳")
+        self.assertEqual((item["title"], item["text"]), ("", ""))
+        shells = nest.read(self.path, "shells", "")
+        self.assertNotIn("left", shells)
+        self.assertNotIn("textHash", str(shells))
+        self.assertNotIn(shell["text"], str(shells))
+        self.assertFalse(shells["items"][0]["viewed"])
+        self.assertFalse(inbox(self.path)["items"][0]["viewed"])
+        self.assertEqual(view(self.path, item)["text"], shell["text"])
+        self.assertEqual(nest.read(self.path, "shells", "")["items"][0]["text"], shell["text"])
+        deleted = nest.save(self.path, dict(op="delete", shelf="note", id=item["id"], rev=item["rev"]))
+        self.assertEqual(nest.read(self.path, "shells", "")["items"], [])
+        nest.save(self.path, dict(op="restore", shelf="note", id=item["id"], rev=deleted["rev"]))
+        self.assertTrue(nest.read(self.path, "shells", "")["items"][0]["viewed"])
+
+    async def test_shells_filter_before_pagination_and_never_relabel_other_mail(self):
+        self.pause()
+        switch(self.path)
+        nest.save(self.path, new(text="贝壳"))
+        with self.assertRaises(Error):
+            nest.save(self.path, new(k="d"*32, tag="贝壳"))
+        for tag in ("贝壳", "链接", "贝壳", "音乐"):
+            self.reply = lambda p: frame(p, dict(NOTE, tag=tag))
+            await self.send()
+        switch(self.path, False, 1)
+        expected = [r["id"] for r in inbox(self.path)["items"] if r["tag"] == "贝壳"]
+        self.assertEqual(len(expected), 2)
+        with patch.object(nest, "PAGE", 1):
+            first = nest.read(self.path, "shells", "")
+            self.assertFalse(first["giving"]["enabled"])
+            self.assertTrue(first["next"])
+            second = nest.read(self.path, "shells", first["next"])
+            self.assertEqual([p["items"][0]["id"] for p in (first, second)], expected)
+            self.assertEqual(second["next"], "")
+
     async def test_one_pass_three_paths_and_manual_actions(self):
         pin=nest.save(self.path,new())["item"]
         switch(self.path)
@@ -202,7 +245,7 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         switch(self.path)
         self.reply=lambda p:"普通聊天"
         await self.send()
-        raw=json.dumps(dict(action="silent",did=NOTE["text"],gift=NOTE,next_wakeup_minutes=45))
+        raw=json.dumps(dict(action="silent",did=NOTE["text"],gift=dict(NOTE, tag="贝壳"),next_wakeup_minutes=45))
         for invalid in (raw,raw.replace('"silent"','"message"')):
             with self.assertRaises(ValueError):
                 w._parse_model_decision(invalid)
@@ -231,6 +274,7 @@ class Shared(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(inbox(self.path)["items"]),int(i==2))
         row,=inbox(self.path)["items"]
         self.assertEqual(view(self.path,row)["origin"],"wake")
+        self.assertEqual(nest.read(self.path,"shells","")["items"][0]["id"],row["id"])
 
 
 class Native(unittest.IsolatedAsyncioTestCase):
@@ -245,7 +289,7 @@ class Native(unittest.IsolatedAsyncioTestCase):
             p=str(request["input"])
             prompts.append(p)
             reply["phase"]="final_answer"
-            reply["content"][0]["text"]=frame(p) if n==1 else "下一回"
+            reply["content"][0]["text"]=frame(p,dict(NOTE,tag="贝壳")) if n==1 else "下一回"
             return reply
         switch(self.relay)
         foundation,_,send=await self.start_companion("notes-native",respond)
@@ -253,7 +297,9 @@ class Native(unittest.IsolatedAsyncioTestCase):
         await send("嗯")
         await foundation.close()
         self.assertEqual(len(prompts),2)
+        self.assertIn("贝壳", prompts[0])
         self.assertNotIn(NOTE["text"],str(prompts)+str(self.runtime.progress.turns))
         row,=inbox(self.relay)["items"]
         self.assertEqual(row["origin"],"codex")
+        self.assertEqual(nest.read(self.relay,"shells","")["items"][0]["id"],row["id"])
         self.assertEqual(view(self.relay,row)["text"],NOTE["text"])

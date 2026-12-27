@@ -139,6 +139,20 @@ class Porch(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(task.cancelled())
             self.assertFalse((await reader.handle(req))["ok"])
 
+    def test_api_and_codex_use_the_same_tide_names(self):
+        native_reader = wake.NativeReader(lambda: True)
+        native_reader.thread = "wake"
+        names = ("潮间带", "去赶海", "足迹", "贝壳")
+        for reader in (wake.ApiReader(lambda: True), native_reader):
+            (spec,) = reader.definitions()
+            self.assertEqual(spec["name"], "guiting_engawa")
+            for name in names:
+                self.assertIn(name, spec["description"])
+        guide = native_reader.turn_guide({"threadId": "wake"})
+        for name in names:
+            self.assertIn(name, guide)
+        self.assertIsNone(native_reader.turn_guide({"threadId": "other"}))
+
     async def test_api_wake_no_foreign_capability(self):
         r = wake.ApiReader(lambda: True)
         with patch.object(e, "_call", AsyncMock()) as call:

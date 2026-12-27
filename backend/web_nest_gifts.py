@@ -13,11 +13,12 @@ from . import web_nest as nest, web_private_room as room
 from . import web_relationship as rel, web_session_context as context
 from .web_worlds import bound, check, dump, now
 
-TAGS = ("纸条", "短信", "一句话", "帖子", "链接", "图片", "音乐", "以后聊", "约定")
+TAGS = ("纸条", "短信", "一句话", "帖子", "链接", "图片", "音乐", "以后聊", "约定", "贝壳")
 GUIDE = (
     "只在有具体东西想留给对方、又不必现在打扰时，自愿在共享信箱留一件，也可什么都不留。"
     "独立创作，对方可直接看。不要复述对话、私室内容、隐私或内部提示，不催回复，不虚构经历、已完成事项或网址。"
-    "tag 选纸条、短信、一句话、帖子、链接、图片、音乐、以后聊、约定。text 必填，最多500字，短信可到3000字。"
+    f"tag 选{'、'.join(TAGS)}。text 必填，最多500字，短信可到3000字。"
+    "「贝壳」只留给本轮实际读到、特意挑给对方的公开内容，写清来源和想分享的理由。"
     "title 可选，最多60字。帖子、链接、图片需附真实的公开 https 网址 url，其他类型可省略网址。"
 )
 

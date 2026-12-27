@@ -353,7 +353,7 @@ def _build_model_messages(
         )
     choices = []
     if callable(context.get("_engawa_active")) or context.get("_native_surf") is True:
-        choices.append("去檐廊浏览公开网页")
+        choices.append("去赶海（在潮间带浏览公开网页）")
     if not require_message and callable(context.get("_nest_save")):
         choices.append("给对方的信箱留封信")
     if attention:

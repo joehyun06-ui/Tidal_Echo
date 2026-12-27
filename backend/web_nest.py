@@ -147,8 +147,15 @@ def giving(c):
 
 
 def read(path, tab, cursor):
-    check(tab in FILTERS)
-    where = FILTERS[tab]
+    # A shell is a filtered view of one inbox letter. Reuse the inbox's
+    # read receipt, placement and tombstone, including on older pages.
+    shelf = "note" if tab == "shells" else tab
+    check(shelf in FILTERS)
+    where = FILTERS[shelf]
+    if tab == "shells":
+        where += """ AND json_extract(detail,'$.creator')='ai'
+                     AND json_extract(detail,'$.proactive')=1
+                     AND json_extract(detail,'$.tag')='贝壳'"""
     args = ()
     if cursor:
         check(re.fullmatch(r"[0-9-]{10}:[0-9]{1,15}", cursor))
@@ -158,10 +165,20 @@ def read(path, tab, cursor):
     with connect(path) as c:
         # Apply the shelf's date and visibility before pagination.
         rows = c.execute(LISTING + f"SELECT * FROM listing WHERE {where} ORDER BY day DESC,seq DESC LIMIT ?",
-                         (tab, *args, PAGE + 1)).fetchall()
+                         (shelf, *args, PAGE + 1)).fetchall()
         result = [unpack(r) for r in rows[:PAGE]]
         more = f"{result[-1]['day']}:{result[-1]['seq']}" if len(rows) > PAGE else ""
         out = {"items": result, "next": more}
+        if tab == "shells":
+            # Neither the inbox memo nor the chat fingerprint belongs in this space.
+            fields = ("id", "rev", "kind", "tag", "creator", "proactive", "created", "viewed", "title", "text", "url")
+            out["items"] = [
+                {**{k: item[k] for k in fields},
+                 "source": {k: item["source"][k] for k in ("sessionId", "conversationId")}}
+                for item in result
+            ]
+            out["giving"] = giving(c)
+            return out
         if tab in ("home", "note"):
             out["giving"] = giving(c)
         if tab == "note" and not cursor:

@@ -113,7 +113,8 @@ class Api(unittest.IsolatedAsyncioTestCase):
         guidance = str(self.model.await_args.args)
         self.assertIn("这段时间是你的", guidance)
         self.assertNotIn("gt_wake", guidance)
-        self.assertNotIn("檐廊", guidance)
+        self.assertNotIn("潮间带", guidance)
+        self.assertNotIn("去赶海", guidance)
         self.assertTrue(switch(self.path)["attention"])
         with self.assertRaises(b.Error):
             switch(self.path, False, 0)
