@@ -19,6 +19,7 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import Response
 
+from . import tide_images
 from . import tide_reader as bridge
 from .web_world_routes import body_of, run
 from .web_worlds import check
@@ -56,12 +57,15 @@ def status(folder):
     if _file(folder).is_file():
         try:
             with closing(sqlite3.connect(_file(folder), timeout=0.5)) as db:
-                paired, seen = db.execute("SELECT device!='',seen FROM browser WHERE id=1").fetchone()
+                db.row_factory = sqlite3.Row
+                row = db.execute("SELECT * FROM browser WHERE id=1").fetchone()
+                online = bool(row["device"] and row["seen"] > time.time() - 48)
                 return {
-                    "paired": bool(paired),
-                    "online": bool(paired and seen > time.time() - 48),
+                    "paired": bool(row["device"]),
+                    "online": online,
+                    **({"visual": True} if online and dict(row).get("visual") == 2 else {}),
                 }
-        except (TypeError, sqlite3.Error):
+        except (TypeError, IndexError, sqlite3.Error):
             pass
     return {"paired": False, "online": False}
 
@@ -106,7 +110,13 @@ def _claim(folder, token, data):
         db.execute("DELETE FROM pending WHERE deadline<=?", (now,))
         db.execute("UPDATE browser SET seen=?", (now,))
         if data.get("op") == "wait":
-            check(set(data) == {"op"})
+            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2))
+            version = data.get("visual", 0)
+            old_version = dict(row).get("visual")
+            if old_version is None and version:
+                db.execute("ALTER TABLE browser ADD COLUMN visual INTEGER DEFAULT 0")
+            if version != (old_version or 0):
+                db.execute("UPDATE browser SET visual=? WHERE id=1", (version,))
             return None
         check(data.get("op") == "finish" and set(data) == {"op", "id", "rows"})
         check(isinstance(data["id"], str) and isinstance(data["rows"], list) and len(data["rows"]) <= 4)
@@ -121,6 +131,9 @@ def _claim(folder, token, data):
             item = bridge.project(platform, raw, op == "read")
             if item and (op != "read" or item["url"] == job["choice"]):
                 rows.append(item)
+                if op == "read":
+                    tide_images.stage(job["ticket"], raw.get("images"))
+                    break
         db.execute("UPDATE pending SET result=?", (json.dumps(rows, ensure_ascii=False),))
         return {}
 
@@ -143,6 +156,10 @@ def _take(folder, token):
             }
 
 
+def _seconds(action):
+    return 40 if action in ("x_read", "xhs_read") else 20
+
+
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
         if not row["device"] or row["seen"] <= time.time() - 48:
@@ -151,7 +168,7 @@ def _submit(folder, ticket, action, choice):
         return (
             db.execute(
                 "INSERT OR IGNORE INTO pending(id,ticket,deadline,action,choice) VALUES(1,?,?,?,?)",
-                (ticket, time.time() + 20, action, choice),
+                (ticket, time.time() + _seconds(action), action, choice),
             ).rowcount
             == 1
         )
@@ -165,7 +182,12 @@ def _result(folder, ticket):
         ).fetchone()
         if item is None:
             return []
-        return json.loads(item[0]) if item[0] is not None else None
+    if item[0] is None:
+        return None
+    rows = json.loads(item[0])
+    if rows and (images := tide_images.collect(ticket)):
+        rows[0]["_previews"] = images
+    return rows
 
 
 def _clear(folder, ticket):
@@ -177,20 +199,27 @@ async def browse(folder, action, choice, active):
     if action not in bridge.ACTIONS or not await active():
         return []
     ticket = secrets.token_hex(16)
-    try:
-        if not await asyncio.to_thread(_submit, folder, ticket, action, choice):
-            return []
-        async with asyncio.timeout(20):
-            while True:
-                await asyncio.sleep(0.25)
-                if not await active():
-                    return []
-                rows = await asyncio.to_thread(_result, folder, ticket)
-                if rows is not None:
-                    return rows
-    finally:
-        with suppress(OSError, sqlite3.Error):
-            await asyncio.to_thread(_clear, folder, ticket)
+    with tide_images.slot(ticket, action in ("x_read", "xhs_read")):
+        try:
+            if not await asyncio.to_thread(_submit, folder, ticket, action, choice):
+                return []
+            async with asyncio.timeout(_seconds(action)):
+                while True:
+                    await asyncio.sleep(0.25)
+                    if not await active():
+                        return []
+                    rows = await asyncio.to_thread(_result, folder, ticket)
+                    if rows is not None:
+                        return rows
+        finally:
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(_clear, folder, ticket)
+
+
+def _verify_device(folder, token):
+    with closing(sqlite3.connect(_file(folder), timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        _authorized(db.execute("SELECT device FROM browser WHERE id=1").fetchone(), token)
 
 
 def install(relay):
@@ -232,7 +261,11 @@ def install(relay):
                 401,
             )
             token = _digest(h[7:])
-            data = await body_of(request, 43000)
+            if len(h[7:]) == 43:
+                await asyncio.to_thread(_verify_device, folder, token)
+                data = await body_of(request, tide_images.MAX_REQUEST)
+            else:
+                data = await body_of(request, 512)
             answer = await asyncio.to_thread(_claim, folder, token, data)
             if answer is not None:
                 if data.get("op") == "pair":
@@ -241,9 +274,10 @@ def install(relay):
             # Only an authenticated wait reaches here. Report a connection once
             # per startup/reconnect, without device, content or job metadata.
             now = time.monotonic()
-            if last_poll is None or now - last_poll >= 48:
-                print("engawa_mcp browser=online", flush=True)
-            last_poll = now
+            mode = "photos" if data.get("visual") == 2 else "text"
+            if last_poll is None or now - last_poll[0] >= 48 or mode != last_poll[1]:
+                print(f"engawa_mcp browser=online mode={mode}", flush=True)
+            last_poll = (now, mode)
             limit = now + 17
             while time.monotonic() < limit and not await request.is_disconnected():
                 job = await asyncio.to_thread(_take, folder, token)

@@ -9,7 +9,7 @@ import json
 import time
 
 from . import codex_generation_store as jobs
-from . import engawa, night_ferry, tasogare_tool, web_circle, web_journal, web_watch, web_mcp_chat as mcp
+from . import engawa, tide_images, night_ferry, tasogare_tool, web_circle, web_journal, web_watch, web_mcp_chat as mcp
 from . import web_voice_reply as voice
 from .listening import codex as listening
 from . import web_remark_tool as remarks, web_moment_tool as moment, web_skill_tool as skills
@@ -44,6 +44,17 @@ _REMARK_GUIDE = (
 
 def output(value, success=True):
     return {'contentItems': [{'type': 'inputText', 'text': mcp.packed(value)}], 'success': success}
+
+
+def tide_output(value):
+    photos = value.pop("_tide_images", [])
+    response = output(value, value.get("status") == "success")
+    if photos:
+        response["contentItems"].append({"type":"inputText", "text":tide_images.INSTRUCTIONS})
+        response["contentItems"].extend(
+            {"type":"inputImage", "imageUrl":"data:image/jpeg;base64," + photo} for photo in photos
+        )
+    return response
 
 
 class NativeStore(mcp.Store):
@@ -220,7 +231,7 @@ class Manager:
         wake = self.wake_reader
         if wake and wake.thread and params.get('threadId') == wake.thread:
             value = await wake.handle(params)
-            return output(value, value.get('status') == 'success')
+            return tide_output(value)
         # Exact job/thread/turn correlation is rechecked after turn/start's reply
         # has been durably recorded. A server request can beat that reply.
         task = asyncio.current_task()
@@ -303,6 +314,8 @@ class Manager:
                         or (name == engawa.NAME and self.context.porch)):
                     result = await self.context.invoke(name, arguments, native_job=job)
                     value = json.loads(result)
+                    if name == engawa.NAME:
+                        return tide_output(value)
                     return output(value, value.get('status') == 'success')
                 if name not in self.context.catalog:
                     raise mcp.McpError('tool_not_selected')

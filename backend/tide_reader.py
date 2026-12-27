@@ -8,6 +8,7 @@ Its state and service are independent of the installed X Reader 1.4.19.
 from __future__ import annotations
 
 import asyncio
+import base64
 import getpass
 import importlib.util
 import json
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -68,6 +70,8 @@ def project(platform, raw, detail=False):
     url = public_url(platform, raw.get("url"))
     text = prose(raw.get("text"), 1500 if detail else 300)
     title = prose(raw.get("title"), 120)
+    if not title and not text and (raw.get("images") or raw.get("cover")):
+        title = "图片帖"
     if url and (text or title):
         return {"url": url, "title": title, "text": text}
 
@@ -106,7 +110,10 @@ class Reader:
         if op == "read":
             obj = data.get("tweet" if platform == "x" else "note") or {}
             actual = obj.get("url") or data.get("url") or body["url"]
-            if public_url(platform, actual) != url:
+            canonical = public_url(platform, actual)
+            # X can switch between a handle and i/web for the very same status.
+            same_x = platform == "x" and canonical and canonical.rsplit("/", 1)[-1] == url.rsplit("/", 1)[-1]
+            if canonical != url and not same_x:
                 return []
             item = project(
                 platform,
@@ -114,15 +121,18 @@ class Reader:
                     "url": url,
                     "title": obj.get("title"),
                     "text": obj.get("text") or obj.get("description"),
+                    "images": obj.get("_tide_images"),
                 },
                 True,
             )
+            if item and obj.get("_tide_images"):
+                item["images"] = obj["_tide_images"]
             return [item] if item else []
         rows = []
         for raw in (data.get("tweets" if platform == "x" else "items") or [])[:4]:
             item = project(platform, raw)
             if item:
-                self.links[item["url"]] = (time.monotonic() + 165, raw["url"])
+                self.links[item["url"]] = (time.monotonic() + 300, raw["url"])
                 rows.append(item)
         return rows
 
@@ -134,6 +144,137 @@ class Reader:
                 await self.red.close_list()
             async with self.twitter._browse_lock:
                 await self.twitter._drop_browse_session_locked("guiting_idle")
+
+
+def attach_photos(x, red):
+    """Collect from the already opened, verified detail, before restoring/closing it."""
+    import media_actions as tw
+    import xhs_media as xm
+
+    configure = x._configure_page_resources
+    x_detail = x._extract_tweet_detail
+    red_detail = red.wait_detail
+
+    async def configure_page(page, block_images=True):
+        if not block_images and not hasattr(page, "_tide_images"):
+            page._tide_images = (tw.PageImages(page), xm.Images(page))
+        await configure(page, block_images=block_images)
+
+    def append(images, blob):
+        if 0 < len(blob) <= 600_000 and len(images) < 4:
+            images.append(base64.b64encode(blob).decode("ascii"))
+
+    async def read_loaded(source, info):
+        # A cache hit may not emit a new response. Capture only the exact,
+        # visible and verified element in this case, never a full browser page.
+        try:
+            return await asyncio.wait_for(source.read(info), timeout=1.4)
+        except (TimeoutError, tw.MediaStop) as err:
+            if isinstance(err, tw.MediaStop) and err.code not in ("image_not_loaded", "image_size_limit"):
+                raise
+            raise tw.MediaStop("image_not_loaded", "no local response") from err
+
+    async def photo(page, el, source, observer, info):
+        try:
+            blob, _ = await read_loaded(observer, info)
+        except tw.MediaStop as err:
+            if err.code != "image_not_loaded":
+                raise
+            blob = await xm.capture_image(page, el, source)
+        return blob
+
+    async def x_photos(page, sid, images):
+        root = await tw.find_article(page, sid, timeout=1.0)
+
+        async def check():
+            await x._raise_if_challenge(page)
+            return x._status_id(public_url("x", page.url)) == sid and await root.evaluate(tw.IDENTITY_JS, sid)
+
+        if not await check():
+            return
+        rows = await tw.collect_elements(root, sid, "img")
+        if not rows:
+            await asyncio.sleep(0.35)
+            rows = await tw.collect_elements(root, sid, "img")
+        for el, info in rows[:4]:
+            src = tw.image_url(info.get("source_url"))
+            if not src or not await check():
+                continue
+            try:
+                blob = await photo(page, el, src, page._tide_images[0], info)
+                current = await el.evaluate(tw.MEDIA_JS, sid)
+                if current and current.get("source_url") == src and await check():
+                    append(images, blob)
+            except tw.MediaStop:
+                continue
+
+    async def x_read(page, sid, n):
+        result = await x_detail(page, sid, n)
+        obj = result.get("tweet") or {}
+        if result.get("ok") and x._status_id(obj.get("url")) == sid:
+            images = []
+            with suppress(Exception):
+                async with asyncio.timeout(7):
+                    await x_photos(page, sid, images)
+            obj["_tide_images"] = images
+        return result
+
+    async def red_photos(page, sid, images):
+        root = await red.find_root(page, sid)
+        try:
+            carousel = await xm.Carousel.find(red, page, root, sid)
+            observer = page._tide_images[1]
+            if carousel:
+
+                class Loaded:
+                    async def read(self, source):
+                        return await read_loaded(observer, source)
+
+                try:
+                    await xm.read_carousel_images(
+                        carousel,
+                        Loaded(),
+                        {"image_offset": 0, "max_images": 4},
+                        {},
+                        [],
+                        lambda blob, _: append(images, blob),
+                    )
+                finally:
+                    await carousel.slider.dispose()
+                return
+            for el, info in (await xm.collect(root))[:4]:
+                src = xm.asset_url(info.get("source_url"))
+                if not src:
+                    continue
+                try:
+                    await xm.assert_media_root(red, page, root, sid)
+                    blob = await photo(page, el, src, observer, src)
+                    await xm.assert_media_root(red, page, root, sid)
+                    if await el.evaluate(
+                        "(el,[root,url])=>el.isConnected&&root.contains(el)&&(el.currentSrc||el.src)===url",
+                        [root, src],
+                    ):
+                        append(images, blob)
+                except tw.MediaStop:
+                    continue
+                finally:
+                    await el.dispose()
+        finally:
+            await root.dispose()
+
+    async def read_note(page, root, sid, n, **kwargs):
+        detail, comments = await red_detail(page, root, sid, n, **kwargs)
+        if detail.get("found") and detail.get("note"):
+            images = []
+            with suppress(Exception):
+                async with asyncio.timeout(9):
+                    await red_photos(page, sid, images)
+            detail["note"]["_tide_images"] = images
+        return detail, comments
+
+    x._configure_page_resources = configure_page
+    x._extract_tweet_detail = x_read
+    red.wait_detail = read_note
 
 
 def browser():
@@ -172,6 +313,7 @@ def browser():
     red.source.ACTIONS = {
         k: red.source.ACTIONS[k] for k in ("feed", "search", "read") if k in red.source.ACTIONS
     }
+    attach_photos(x, red)
     return Reader(x, red)
 
 
@@ -225,11 +367,13 @@ async def poll(reader, device):
     while True:
         try:
             await asyncio.wait_for(reader.twitter.get_context(), 8)
-            response = await asyncio.to_thread(send, device, "wait")
+            response = await asyncio.to_thread(send, device, "wait", visual=2)
             job = response.get("job")
             if job:
                 try:
-                    rows = await asyncio.wait_for(reader.execute(job), 17)
+                    rows = await asyncio.wait_for(
+                        reader.execute(job), 30 if job["action"].endswith("_read") else 17
+                    )
                 except Exception:  # noqa: BLE001 - never forward a browser exception
                     rows = []
                 await asyncio.to_thread(send, device, "finish", id=job["id"], rows=rows)
@@ -247,7 +391,7 @@ async def poll(reader, device):
         delay = min(60, delay * 2)
 
 
-def install():
+def install(*, upgrade=False):
     if (
         os.getuid() == 0
         or not re.fullmatch(r"/home/[a-zA-Z0-9_-]+", str(HOME))
@@ -281,6 +425,28 @@ WantedBy=multi-user.target
     def sudo(*args):
         subprocess.run(["sudo", *args], check=True)
 
+    if upgrade:
+        if (
+            not target.is_file()
+            or not KEY.is_file()
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", KEY.read_text().strip())
+        ):
+            sys.exit("未找到已配对的浏览器，请先在归汀配对。")
+        sudo("-v")
+        backup = STATE / "reader.previous"
+        backup.write_bytes(target.read_bytes())
+        staged.replace(target)
+        try:
+            sudo("systemctl", "restart", UNIT)
+            time.sleep(2)
+            sudo("systemctl", "is-active", "--quiet", UNIT)
+        except subprocess.CalledProcessError:
+            backup.replace(target)
+            sudo("systemctl", "restart", UNIT)
+            sys.exit("升级未成功，已恢复旧版。")
+        print("已更新图文阅读，保留原配对。稍后刷新潮间带的订阅页即可。")
+        return
+
     sudo("-v")
     code = getpass.getpass("归汀 → 潮间带 → 订阅 → 连接社交浏览器，输入一次性配对码（输入时隐藏）：").strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{24}", code):
@@ -309,5 +475,7 @@ if __name__ == "__main__":
         asyncio.run(preflight())
     elif sys.argv[1:] == ["install"]:
         install()
+    elif sys.argv[1:] == ["upgrade"]:
+        install(upgrade=True)
     else:
-        sys.exit("Usage: tide_reader.py install")
+        sys.exit("Usage: tide_reader.py install|upgrade")

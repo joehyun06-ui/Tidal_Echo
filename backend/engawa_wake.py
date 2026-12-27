@@ -52,7 +52,7 @@ class NativeReader:
             or set(params)
             - {"threadId", "turnId", "tool", "arguments", "callId", "namespace", "supportedResultFormat"}
             or cid in self.calls
-            or len(self.calls) >= 3
+            or len(self.calls) >= 6
             or self.pending
         ):
             return fail
@@ -91,8 +91,8 @@ class ApiReader:
     async def invoke(self, name, arguments):
         if name != engawa.NAME or not self.remaining:
             return json.dumps(engawa._failure())
-        self.remaining -= 1
         value = await self.reader.invoke(arguments)
+        self.remaining = sum(self.reader.remaining())
         if value.get("status") == "expired":
             raise RuntimeError("wake_expired")
         if not value.get("ok"):

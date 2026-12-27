@@ -1,6 +1,8 @@
 """No real accounts. Exercise the relay, both selected turn adapters and the VPS worker."""
 
 import asyncio
+import base64
+import io
 import json
 import os
 import secrets
@@ -14,20 +16,30 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from backend import (
+    api_mcp_model,
+    codex_mcp_chat,
     engawa,
     engawa_visits,
     engawa_wake,
+    tide_images,
     tide_link,
     tide_reader,
     tide_surf,
     web_engawa,
 )
 from fastapi import FastAPI, HTTPException
+from PIL import Image
 
 X = "https://x.com/exhibit/status/123456"
 RED = "https://www.xiaohongshu.com/explore/" + "a" * 24
 SIGNED = RED + "?xsec_token=PRIVATE"
 NOTE = "我想再看看雨天的庭院。"
+
+
+def fixture_photo(index):
+    stream = io.BytesIO()
+    Image.new("RGB", (210, 120), (index * 34, 34, 12)).save(stream, "JPEG", comment=b"PRIVATE")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
 
 
 def args(action, choice=""):
@@ -155,7 +167,7 @@ class Tide(unittest.IsolatedAsyncioTestCase):
                                 headers={"authorization": "Bearer " + self.device},
                             )
                         self.assertEqual(res.status_code, 200)
-                    printed.assert_called_once_with("engawa_mcp browser=online", flush=True)
+                    printed.assert_called_once_with("engawa_mcp browser=online mode=text", flush=True)
                     printed.reset_mock()
             self.assertFalse(self.file.exists())
 
@@ -173,7 +185,8 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         stamps = [row["_at"] for row in tide_surf.recent(self.folder)]
         self.assertTrue((await call(args("surf_note", NOTE)))["saved"])
         self.assertEqual([row["_at"] for row in tide_surf.recent(self.folder)], stamps)
-        self.assertEqual(api.definitions(), [])
+        # A detail has its own budget. Searching and writing a note used two of the three base calls.
+        self.assertEqual(api.remaining, 1)
         self.assertNotIn("PRIVATE", self.file.read_text())
         self.assertNotIn("https://", self.file.read_text())
         snapshot = web_engawa.overview(self.path)
@@ -184,6 +197,9 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shelf["previous_impressions"], [{"title": "庭院", "note": NOTE}])
         self.assertFalse((await turn.invoke(args("surf_note", "重复。")))["ok"])
         self.assertFalse((await turn.invoke(args("x_read", "post1")))["ok"])
+        with patch.object(engawa, "_call", return_value={"ok": True}):
+            self.assertTrue((await call(args("sky_tonight")))["ok"])
+        self.assertEqual(api.definitions(), [])
 
     async def test_codex_feed_detail_same_turn_only(self):
         await self.pair()
@@ -241,6 +257,125 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.folder / "browser.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 0)
         self.assertFalse(self.file.exists())
+
+    async def test_both_lists_then_both_details_keep_photos_out_of_database(self):
+        await self.pair()
+        turn = engawa.Reader(lambda: True)
+        for index, (action, choice, path) in enumerate(
+            [("x_feed", "", X), ("xhs_feed", "", RED), ("xhs_read", "post2", RED), ("x_read", "post1", X)]
+        ):
+            waiter = asyncio.create_task(self.post(self.device, "wait", visual=2))
+            self.addCleanup(waiter.cancel)
+            for _ in range(120):
+                if tide_link.status(self.folder).get("visual"):
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(tide_link.status(self.folder)["visual"])
+            pending = asyncio.create_task(turn.invoke(args(action, choice)))
+            self.addCleanup(pending.cancel)
+            job = (await asyncio.wait_for(waiter, 3)).json()["job"]
+            self.assertEqual(job["action"], action)
+            received = [fixture_photo(i) for i in range(4)]
+            row = {"url": path, "title": "瀑布", "images": received}
+            self.assertTrue((await self.post(self.device, "finish", id=job["id"], rows=[row])).json()["ok"])
+            result = await pending
+            self.assertTrue(result["ok"])
+            self.assertNotIn("images", result["entries"][0])
+            if index < 2:
+                self.assertNotIn("_tide_images", result)
+                self.assertEqual(result["entries"][0]["post_ref"], "post" + str(index + 1))
+            else:
+                self.assertEqual(result["image_count"], 4)
+                response = codex_mcp_chat.tide_output(result)
+                self.assertLess(len(json.dumps(response).encode()), 1024 * 1024)
+                self.assertEqual(
+                    [i["type"] for i in response["contentItems"]],
+                    ["inputText", "inputText", *(["inputImage"] * 4)],
+                )
+                self.assertNotIn("base64", response["contentItems"][0]["text"])
+                for part in response["contentItems"][2:]:
+                    raw = base64.b64decode(part["imageUrl"].split(",")[1], validate=True)
+                    self.assertNotIn(b"PRIVATE", raw)
+                    self.assertEqual(Image.open(io.BytesIO(raw)).size, (210, 120))
+            self.assertFalse(tide_images._location(job["id"]).exists())
+            for file in (self.file, self.folder / "browser.sqlite3"):
+                self.assertNotIn(received[0].encode(), file.read_bytes())
+        self.assertEqual(turn.remaining(), (1, 0))
+        self.assertTrue((await turn.invoke(args("surf_note", NOTE)))["saved"])
+        self.assertEqual(turn.remaining(), (0, 0))
+        self.assertEqual((await turn.invoke(args("sky_tonight")))["status"], "turn_limit")
+
+    async def test_api_wake_forwards_visual_inputs_not_base64_text(self):
+        reader = engawa_wake.ApiReader(lambda: True)
+        history = []
+        actions = iter(
+            [
+                args("x_feed"),
+                args("xhs_feed"),
+                args("xhs_read", "post2"),
+                args("x_read", "post1"),
+                args("surf_note", NOTE),
+            ]
+        )
+        photo = fixture_photo(1)
+
+        async def round_trip(legacy, route, messages, definitions, sink, **kw):
+            history.append(json.loads(json.dumps(messages)))
+            action = next(actions, None)
+            if not action:
+                self.assertFalse(definitions)
+                return "done", {}, [], []
+            self.assertTrue(definitions)
+            return "", {}, [], [(str(len(history)), engawa.NAME, action)]
+
+        async def receive(folder, action, choice, active):
+            self.assertTrue(await active())
+            return [
+                {
+                    "title": "花园",
+                    "text": "庭院",
+                    "url": RED if action.startswith("xhs") else X,
+                    **({"_previews": [photo]} if action.endswith("_read") else {}),
+                }
+            ]
+
+        with (
+            patch.object(api_mcp_model, "round_trip", round_trip),
+            patch.object(tide_link, "browse", receive),
+            patch.object(tide_link, "status", return_value={"paired": True, "online": True, "visual": True}),
+        ):
+            result = await api_mcp_model.run(
+                SimpleNamespace(_uses_responses_api=lambda r: True, LOOP_ASSISTANT_MAX_CHARS=500),
+                {"model": "test"},
+                [],
+                reader,
+                AsyncMock(),
+                terminal_only=True,
+            )
+        self.assertEqual(result["outcome"], "success")
+        self.assertEqual(len(history), 6)
+        images = [
+            part
+            for row in history[-1]
+            if row.get("role") == "user"
+            for part in row["content"]
+            if part["type"] == "image_url"
+        ]
+        self.assertEqual(len(images), 2)
+        self.assertNotIn("_tide_images", str(history))
+        self.assertNotIn(photo, str([row for row in history[-1] if row.get("role") != "user"]))
+        self.assertNotIn(photo, self.file.read_text())
+
+    async def test_bad_photo_and_revoke_clean_up(self):
+        ticket = secrets.token_hex(16)
+        with tide_images.slot(ticket, True):
+            tide_images.stage(ticket, ["broken", fixture_photo(1), fixture_photo(1), "aGVsbG8="])
+            self.assertEqual(len(tide_images.collect(ticket)), 1)
+        self.assertFalse(tide_images._location(ticket).exists())
+        with tide_images.slot(ticket, True):
+            tide_images.stage(ticket, [fixture_photo(1)] * 5)
+            self.assertFalse(tide_images.collect(ticket))
+        self.assertFalse(tide_images._location(ticket).exists())
 
     async def test_repick_only_once_or_rest_and_opt_out(self):
         for _ in range(2):
