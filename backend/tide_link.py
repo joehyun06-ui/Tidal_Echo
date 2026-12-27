@@ -34,6 +34,7 @@ VERSIONS = {
     6: "reader_v6",
     7: "reader_v7",
     8: "reader_v8",
+    9: "reader_v9",
 }
 
 
@@ -161,8 +162,8 @@ def _claim(folder, token, data):
         target = job["choice"].split("#", 1)[0]
         directory = platform == "xhs" and (op == "users" or (op == "following" and not target))
         version = dict(row).get("visual", 0)
-        directory_pages = directory and version in (7, 8)
-        allow_names = directory_pages and (op == "following" or version == 8)
+        directory_pages = directory and version in bridge.SOCIAL_VERSIONS and version >= 7
+        allow_names = directory_pages and (op == "following" or version >= 8)
         rows = []
         for raw in data["rows"]:
             if (
@@ -257,7 +258,7 @@ def _seconds(action):
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
         if not row["device"] or row["seen"] <= time.time() - (
-            75 if dict(row).get("visual") in (5, 6, 7, 8) else 48
+            75 if (dict(row).get("visual") or 0) >= 5 else 48
         ):
             return False
         db.execute("DELETE FROM pending WHERE deadline<=?", (time.time(),))

@@ -594,6 +594,12 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tide_link.status(self.folder)["reader_v7"])
         self.assertFalse((await exchange("xhs_following", url + "#1", [name], version=8))["ok"])
         self.assertFalse((await exchange("x_users", "garden#1", [name], version=8))["ok"])
+        v9 = await exchange("xhs_users", "garden#1", [row], version=tide_reader.READER_VERSION)
+        self.assertTrue(v9["next_page_possible"])
+        self.assertTrue(tide_link.status(self.folder)["reader_v9"])
+        self.assertTrue(tide_link.status(self.folder)["reader_v8"])
+        own = await exchange("xhs_following", "#1", [name], version=tide_reader.READER_VERSION)
+        self.assertEqual(own["entries"], [{"kind": "visible_name", "title": "B"}])
         self.assertFalse(self.approvals())
 
     async def test_v8_directory_check_continues_display_names_without_disclosing_them(self):

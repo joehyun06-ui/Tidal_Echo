@@ -123,6 +123,64 @@ class DirectoryBrowser(unittest.IsolatedAsyncioTestCase):
     async def own(self, page=1):
         return await self.reader.execute({"action": "xhs_following", "choice": f"#{page}"})
 
+    async def test_cold_channel_ignores_first_click_and_keeps_fifteen_linked_cards(self):
+        self.tabs = """<div class="search-layout__top"><div class="scroll-container channel-scroll-container">
+        <div class="content-container"><div class="channel active" id="notes">全部</div>
+        <div class="channel" id="users">用户</div></div></div></div>"""
+        results = "".join(
+            f'<div class="user-list-item"><div><a href="{url(i)}?xsec_token=PRIVATE">'
+            '<div class="user-item-box"><div class="user-info"><div class="user-name-box">'
+            f'<div class="user-name">Result {i}</div></div></div></div></a></div></div>'
+            for i in range(15)
+        )
+        self.search = (
+            '<div class="search-layout__bottom" id="results">'
+            f'<section class="note-item"><a class="author" href="{url(99)}">小红书</a></section></div>'
+            "<script>users.onclick=()=>{let tab=users.cloneNode(true); users.replaceWith(tab);"
+            'tab.onclick=()=>{notes.classList.remove("active");tab.classList.add("active");results.innerHTML=`'
+            + results
+            + END
+            + "`}};</script>"
+        )
+        first = await self.users()
+        second = await self.users(2)
+        self.assertEqual([len(first), len(second)], [12, 3])
+        self.assertEqual([row["url"] for row in first + second], [url(i) for i in range(15)])
+        self.assertEqual(self.clicks, ["users", "users"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn(url(99), self.reader.links)
+
+    async def test_no_retry_for_active_or_ambiguous_tabs_or_controls(self):
+        page = await self.context.new_page()
+        await page.goto(url(900))
+        opts = {
+            "op": "users",
+            "own": False,
+            "advance": 1,
+            "turn": False,
+            "fallback": True,
+            "retryChannel": True,
+        }
+        for tab in (
+            '<div class="channel active">用户</div>',
+            '<div class="channel">用户</div><div class="channel">用户</div>',
+            '<div class="channel"><a href="/not-a-tab">用户</a></div>',
+            '<div class="channel"><button>用户</button></div>',
+            '<div class="channel" role="button">用户</div>',
+            '<div class="channel" aria-disabled="true">用户</div>',
+        ):
+            await page.set_content(
+                '<div class="search-layout__top"><div class="channel-scroll-container">'
+                + tab
+                + '</div></div><div class="search-layout__bottom">'
+                + f'<section class="note-item"><a class="author" href="{url(99)}">小红书</a></section></div>'
+            )
+            snap = await page.evaluate(bridge.PEOPLE_SNAPSHOT, opts)
+            self.assertTrue(snap["channel"])
+            self.assertFalse(snap.get("retried"))
+            self.assertEqual(snap["rows"], [])
+        self.assertFalse(self.clicks)
+
     async def test_search_channel_mixed_rows_scroll_without_clicking_cards(self):
         self.tabs = """<div class="search-layout__top"><div class="channel-scroll-container">
         <div class="channel">图文</div><div class="channel">视频</div>

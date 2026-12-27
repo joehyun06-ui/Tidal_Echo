@@ -33,8 +33,8 @@ SOURCE = HOME / "x-mcp-private"
 STATE = HOME / ".local/share/guiting-tide"
 KEY = STATE / "device"
 UNIT = "guiting-tide-reader.service"
-READER_VERSION = 8
-SOCIAL_VERSIONS = (4, 5, 6, 7, 8)
+READER_VERSION = 9
+SOCIAL_VERSIONS = (4, 5, 6, 7, 8, 9)
 DIRECTORY = ("x_users", "xhs_users", "x_profile", "xhs_profile", "x_following", "xhs_following")
 DETAILS = ("x_read", "xhs_read", "xhs_more", "x_more")
 INTENTS = ("x_like", "x_reply", "x_follow", "xhs_like", "xhs_comment", "xhs_follow")
@@ -466,7 +466,7 @@ async def account_profile(reader, site, page):
 
 # Read the rendered directory only. Don't inspect app state, replay network
 # requests, click cards, or derive an identity from a nickname.
-PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
+PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn, retryChannel}) => {
   const users = op === 'users';
   const visible = e => e && e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden],[aria-hidden=true],[inert]') && getComputedStyle(e).visibility === 'visible';
@@ -497,6 +497,25 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
     '.xhs-panel-tab:is(.active,.selected,[aria-selected=true],[data-state=active],[class*="-active"],[class*="-selected"]),'+
     '.xhs-panel-tab .xhs-tab-label:is(.active,.selected,[aria-selected=true])';
   const blocked = e => !!e.closest('.note-item,' + ignored);
+  // On a cold load the search tabs can appear before their click handlers.
+  // Recheck the live tab strip, not the handle from the first click. Never
+  // consume the note grid as people while the dedicated channel is present.
+  const channels = users ? all(document,'.search-layout__top .channel-scroll-container .channel')
+    .filter(e=>!blocked(e)) : [];
+  const peopleTabs = channels.filter(e=>/^(?:用户|Users)$/i.test(text(e)));
+  const channel = peopleTabs.length > 0;
+  const selected = '.active,.selected,[aria-selected=true],[data-state=active]';
+  if (channel && !peopleTabs.some(e=>e.matches(selected)) &&
+      (channels.some(e=>e.matches(selected)) ||
+       (all(document,'.search-layout__bottom .note-item').length && !all(document,search).some(e=>!blocked(e))))) {
+    const tab = peopleTabs[0];
+    const unsafe = 'a,button,form,input,[role=button],[aria-disabled=true],[aria-pressed],.follow-button,.follow-btn,'+
+      '.user-card,.user-list-item,.user-item-box,.comment-item,.note-item,[contenteditable=true]';
+    const retried = !!retryChannel && peopleTabs.length===1 && tab.matches('div.channel') &&
+      !tab.closest(unsafe) && !tab.querySelector(unsafe);
+    if (retried) tab.click();
+    return {rows:[], box:false, channel, pending:true, retried, busy:true, paged:false, clicked:false, end:false};
+  }
   const dialogs = users ? [] : all(document,dialog).filter(box =>
     title.test((box.getAttribute('aria-label')||'').replace(/\s+/g,'')) ||
     all(box,'h1,h2,h3,h4,.title,[class*="title" i],.header,[role=heading],'+active).some(isFollowing) ||
@@ -553,7 +572,7 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
   }
   // A slow channel switch can leave the old notes visible while user cards
   // render. Never mix those authors into a page of directory results.
-  if (fallback && !scoped.length) {
+  if (fallback && !channel && !scoped.length) {
     for (const a of all(document,'section.note-item a.author[href*="/user/profile/"],.note-item .author-wrapper a[href*="/user/profile/"]')) {
       if (identify(a)) add(a,identify(a),a);
     }
@@ -626,7 +645,7 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
       scroller.scrollBy({top:bottom && advance%3===2 ? -Math.min(120,distance/2) : distance,behavior:'instant'});
     }
   }
-  return {rows, box:!!scoped.length, end:!!end, busy:!!busy, paged, clicked};
+  return {rows, box:!!scoped.length, channel, end:!!end, busy:!!busy, paged, clicked};
 }"""
 
 
@@ -643,13 +662,13 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
 
     await verify()
     candidates = []
+    channels = []
     if op == "users" and not saved:
         # Match the visible tab label across desktop layouts. Never select
         # arbitrary body text or a card action that happens to have that label.
         tabs = page.get_by_text(re.compile(r"^\s*(?:用户|Users)\s*$", re.IGNORECASE)).filter(visible=True)
         with suppress(PageTimeout):
             await tabs.first.wait_for(timeout=5500)
-        channels = []
         for el in await tabs.element_handles():
             kind = await el.evaluate("""e=>{
                 if (e.closest('a,form,.note-item,.user-item,.user-list-item,.user-item-box,.user-card,.comment-item,aside,.side-bar,.sidebar,.follow-button,.follow-btn,[aria-pressed]')) return '';
@@ -715,6 +734,8 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
     started = changed = time.monotonic()
     attempt = 0
     saw_box = turned = False
+    saw_channel = bool(channels)
+    retried_channel = False
     while True:
         await verify()
         snap = await page.evaluate(
@@ -724,13 +745,22 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
                 "own": own,
                 "fallback": fallback,
                 "advance": attempt,
+                "retryChannel": users
+                and not saved
+                and not retried_channel
+                and not saw_box
+                and time.monotonic() - started >= 2,
                 "turn": page_no > 1 and attempt > 0 and not turned and len(result) <= start,
             },
         )
         await verify()
         if snap.get("error"):
             raise ReadError(snap["error"])
-        if fallback and snap["box"]:
+        if saved and snap.get("pending"):
+            raise ReadError("user_page_not_loaded")
+        saw_channel |= snap["channel"]
+        retried_channel |= snap.get("retried", False)
+        if fallback and (snap["box"] or saw_channel):
             if saved:
                 # An author cursor has no meaning in the real user channel.
                 raise ReadError("user_page_not_loaded")
@@ -765,6 +795,7 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
             and users
             and not fallback
             and not saw_box
+            and not saw_channel
             and now - started >= (8 if candidates else 4)
         ):
             fallback = True
@@ -774,7 +805,10 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
         if not snap["busy"]:
             if len(result) > start and now - changed >= 3:
                 break
-            if now - changed >= (9 if not fallback else 5):
+            idle_limit = 5 if fallback else 9
+            if saw_channel and not result:
+                idle_limit = 16
+            if now - changed >= idle_limit:
                 break
         attempt += 1
         await asyncio.sleep(0.45)
@@ -783,7 +817,7 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
     if not batch:
         if page_no > 1 and not snap["end"]:
             raise ReadError("user_page_not_loaded")
-        if users and not result and not (candidates or saw_box):
+        if users and not result and not saw_box and (saw_channel or not candidates):
             raise ReadError("user_search_unavailable")
         if page_no == 1 and not users:
             raise ReadError("following_links_unavailable" if saw_box else "following_not_visible")
