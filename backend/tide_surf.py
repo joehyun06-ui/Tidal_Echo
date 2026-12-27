@@ -156,6 +156,12 @@ def description(folder, *, wake=False):
                 "图片超时仍有 more_images 时，用同一 post_ref 调 xhs_more 从 next_image_offset 续读，勿重读开头。连续无进展就停下并说明断点。"
                 "只按实际收到的图作答。note_404 表示本次链接打开了错误页，不能据此判断笔记被删除。遇到 note_changed 时只能重新选择同一篇笔记。"
             )
+        if paired.get("reader_v7"):
+            info += (
+                "小红书用户搜索和自己的关注列表即使不足12条，next_page_possible 为真仍可用原关键词加 |2 续看。"
+                "visible_name 只表示列表显示的昵称，无可核实的主页，不可据此操作或猜测身份。"
+                "following_app_required 表示网页提示在 App 查看。user_page_not_loaded 表示未读到新条目。"
+            )
         if paired.get("x_media"):
             info += (
                 "在 X 找图时可优先选 photo_hint 为真的卡片，列表不一定能识别配图。"
@@ -323,11 +329,16 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
     items, previews, image_status = [], [], None
     detail = action in DETAILS
     more = False
+    directory_more = rows[0].get("next_page_possible")
     for row in rows:
         title = visits.clean(row.get("title") or row.get("text"), 120)
         if pages and op == "feed" and repeated(title, pages):
             continue
         item = dict(row)
+        item.pop("next_page_possible", None)
+        if action == "xhs_following" and item.get("kind") == "visible_name":
+            items.append({"kind": "visible_name", "title": title})
+            continue
         photos = item.pop("_previews", [])
         offset = item.pop("next_offset", None)
         if item.get("kind") == "user" and nav:
@@ -416,7 +427,10 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
         **({"more_images": True} if more else {}),
         **({"next_image_offset": nav.offsets[choice]} if more and nav and platform == "xhs" else {}),
         **(
-            {"scope": "visible_only", "next_page_possible": len(items) == 12}
+            {
+                "scope": "visible_only",
+                "next_page_possible": directory_more if type(directory_more) is bool else len(items) == 12,
+            }
             if op in ("following", "users")
             else {}
         ),

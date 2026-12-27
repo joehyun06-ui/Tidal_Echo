@@ -33,6 +33,8 @@ SOURCE = HOME / "x-mcp-private"
 STATE = HOME / ".local/share/guiting-tide"
 KEY = STATE / "device"
 UNIT = "guiting-tide-reader.service"
+READER_VERSION = 7
+SOCIAL_VERSIONS = (4, 5, 6, 7)
 DIRECTORY = ("x_users", "xhs_users", "x_profile", "xhs_profile", "x_following", "xhs_following")
 DETAILS = ("x_read", "xhs_read", "xhs_more", "x_more")
 INTENTS = ("x_like", "x_reply", "x_follow", "xhs_like", "xhs_comment", "xhs_follow")
@@ -166,6 +168,7 @@ READ_ERRORS = frozenset(
         "following_count_unavailable",
         "following_links_unavailable",
         "following_private",
+        "following_app_required",
         "user_page_not_loaded",
         "account_unavailable",
         "page_unavailable",
@@ -461,6 +464,142 @@ async def account_profile(reader, site, page):
     return next(iter(targets.values()))
 
 
+# Read the rendered directory only. Don't inspect app state, replay network
+# requests, click cards, or derive an identity from a nickname.
+PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
+  const users = op === 'users';
+  const visible = e => e && e.isConnected && e.getClientRects().length &&
+    !e.closest('[hidden],[aria-hidden=true],[inert]') && getComputedStyle(e).visibility === 'visible';
+  const text = e => (e?.innerText || '').trim();
+  const ignored = '.side-bar,.sidebar,header,aside,.comment-item,.recommend-list,.suggested-users,.related-users,'+
+    '[class*="recommend" i],[class*="suggest" i],[data-testid*="recommend"],.fans-list,.follower-list,.followers-list';
+  const controls = 'button,form,[role=button],.follow-button,.follow-btn,[aria-pressed]';
+  const all = (root, css) => Array.from(root.querySelectorAll(css)).filter(e => visible(e) && !e.closest(ignored));
+  const card = '.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],'+
+    '[class*="user-card"],[class*="user-item"],.follow-item,.following-item,[class*="follow-list-item"],'+
+    '.follow-user,.user-row,.user,.item,li,[role=listitem],[data-testid="following-item"],[class*="followItem"]';
+  const nickname = '.nickname,.name,.user-name,.username,.nick-name,.user-nickname,[class*="nickname" i],'+
+    '[class*="user-name"],[data-testid="nickname"],[data-testid="user-name"]';
+  const link = 'a[href*="/user/profile/"],[data-href*="/user/profile/"],[data-url*="/user/profile/"],'+
+    '[data-profile-url],[data-user-id],[data-userid]';
+  const search = '.search-user-list,.user-list,.search-user-container,[class*="userList"],'+
+    '[class*="users-container"],.user-result,[data-testid="user-list"],[class*="user-result"],'+
+    '.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],[class*="user-card"]';
+  const list = '.follow-list,.following-list,.user-follow-list,.following-container,.follow-container,'+
+    '.follow-modal,[data-testid="following-list"],[class*="following-list"],[class*="follow-list"],'+
+    '[class*="followingList"],[class*="followList"],[class*="following-modal"],[class*="follow-dialog"]';
+  const dialog = '.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container,.reds-popup,.reds-drawer';
+  const title = /^(?:(?:我的|全部|正在|已)?关注(?:的人|列表|用户)?|Following)(?:[（(]?\d+[)）]?)?$/i;
+  const isFollowing = e => title.test(text(e).replace(/\s+/g,''));
+  const active = '[role=tab][aria-selected=true],.tab.active,.tab-item.active,.active-tab,.selected-tab';
+  const blocked = e => !!e.closest('.note-item,' + ignored);
+  const dialogs = users ? [] : all(document,dialog).filter(box =>
+    title.test((box.getAttribute('aria-label')||'').replace(/\s+/g,'')) ||
+    all(box,'h1,h2,h3,h4,.title,[class*="title" i],.header,[role=heading],'+active).some(isFollowing) ||
+    title.test(text(box).split('\n')[0].replace(/\s+/g,'')));
+  let roots = users ? all(document,search) : [...all(document,list), ...dialogs];
+  if (!users) {
+    const privacy = /(?:关注列表|关注信息|关注的人).{0,16}(?:不可见|仅自己|已隐藏|不公开|设为隐私)|(?:无权|无法)查看.{0,12}关注|following list is private/i;
+    const notices = all(document,dialog+',.toast,[role=alert],.empty,.empty-container,.privacy-tip');
+    if ([...notices,...roots].some(e => privacy.test(text(e)))) return {error:'following_private'};
+    if ([...notices,...roots].some(e => /(?:打开|前往|请在|下载|扫码).{0,16}APP.{0,14}(?:查看|关注|浏览)|(?:仅限|仅支持).{0,12}APP/i.test(text(e))))
+      return {error:'following_app_required'};
+    roots = roots.filter(box => {
+      const scope = box.closest(dialog) || box;
+      const selected = all(scope,active);
+      return !selected.length || selected.some(isFollowing);
+    });
+  }
+  roots = roots.filter(e => !blocked(e));
+  const scoped = roots.filter(e => !roots.some(other => other !== e && other.contains(e)));
+  const rows = [], seen = new Set();
+  let last = null;
+  const rowFor = e => e.closest(card) || e.closest('.user-info,[data-user-id],[data-userid]') || e;
+  const notFollowing = row => !users && all(row,'button,[role=button],.follow-btn,.follow-button')
+    .some(e => /^(?:关注|回关|关注Ta|Follow|Follow back)$/i.test(text(e)));
+  function identify(e) {
+    if (!visible(e) || e.closest(controls)) return '';
+    for (const attr of ['href','data-href','data-url','data-profile-url']) {
+      const value = e.getAttribute(attr);
+      if (value && /^(?:https:\/\/(?:www\.)?xiaohongshu\.com)?\/user\/profile\/[a-f\d]{24}\/?(?:[?#]|$)/i.test(value))
+        return new URL(value, location.origin).href;
+    }
+    if ((!users && !own) || e.matches(dialog+','+list+',.user-list,.search-user-list')) return '';
+    const id = e.dataset.userId || e.dataset.userid || '';
+    return /^[a-f\d]{24}$/i.test(id) ? 'https://www.xiaohongshu.com/user/profile/'+id : '';
+  }
+  function add(row, url, name) {
+    const label = text(name) || name?.getAttribute('title') || '';
+    if (url) {
+      rows.push({url, title:label.slice(0,128), text:text(row).slice(0,350)});
+    } else {
+      if (!own || !label || label.length>96 || /[\r\n]/.test(label) ||
+          /^(?:关注|已关注|互相关注|回关|粉丝|Following|Follow)$/i.test(label)) return;
+      rows.push({title:label});
+    }
+    last = row;
+  }
+  if (fallback) {
+    for (const a of all(document,'section.note-item a.author[href*="/user/profile/"],.note-item .author-wrapper a[href*="/user/profile/"]')) {
+      if (identify(a)) add(a,identify(a),a);
+    }
+  } else for (const root of scoped) {
+    for (const el of [root,...all(root, link)]) {
+      if (blocked(el) || el.closest(controls)) continue;
+      const url = identify(el);
+      if (!url) continue;
+      const row = rowFor(el);
+      if (!root.contains(row) || notFollowing(row)) continue;
+      const name = all(row,nickname).find(n => !n.closest(controls)) || el;
+      add(row,url,name);
+      seen.add(row);
+    }
+    // Some versions show only a nickname and avatar, with navigation
+    // handled by JavaScript. These names are display-only on our own list.
+    if (own) for (const name of all(root,nickname)) {
+      if (blocked(name) || name.closest(controls)) continue;
+      const row = rowFor(name);
+      if (row===name || !root.contains(row) || seen.has(row) || row.matches(link) || all(row,link).length) continue;
+      if (all(row,nickname).filter(n=>!n.closest(controls)).length !== 1) continue;
+      const followed = all(row,'button,[role=button],.follow-btn,.follow-button,span')
+        .some(e => /^(已关注|互相关注|相互关注|Following|Friends)$/i.test(text(e)));
+      if (!followed && !(row.closest(list) && all(row,'img,.avatar,[class*="avatar"]').length)) continue;
+      if (notFollowing(row)) continue;
+      add(row,'',name);
+    }
+  }
+  const scope = last?.closest(users ? '.search-user-list,.user-list,.search-user-container,[data-testid=user-list],.search-result-container' : list+','+dialog);
+  const foot = scope || (users && !fallback && last?.parentElement);
+  const end = foot && all(foot,'.end-container,.no-more,.end,.end-text,.list-end,[data-testid="list-end"],[class*="no-more"]')
+    .some(e=>/没有更多|到底了|已到尽头|全部加载|no more|end of (?:the )?(?:list|results)/i.test(text(e)));
+  const busy = foot && all(foot,'[aria-busy=true],.loading,.loading-container,[role=progressbar]').length>0;
+  // A page button is optional. Advance only on an explicit continuation,
+  // inside the verified results list, never on cards, links or forms.
+  const next = users && !fallback && foot && !end ? all(foot,
+    '.pagination button,.pager button,[data-testid=pagination] button,button.load-more,.load-more button')
+    .filter(e => !e.closest(card+',a,form,.note-item,.follow-button,.follow-btn') &&
+      !e.matches(':disabled,[aria-disabled=true],[aria-pressed]') &&
+      /^(?:下一页|点击加载更多|加载更多(?:用户)?|Next(?: page)?|Load more)$/i.test(text(e)||e.getAttribute('aria-label')||'')) : [];
+  const paged = next.length===1;
+  const clicked = paged && turn && !busy;
+  if (clicked) next[0].click();
+  if (advance && last && !end && !paged && !busy) {
+    last.scrollIntoView({block:'end',behavior:'instant'});
+    let box = last.parentElement;
+    while (box && !(box.scrollHeight>box.clientHeight+2 && /auto|scroll/.test(getComputedStyle(box).overflowY)))
+      box = box.parentElement;
+    const scroller = box || document.scrollingElement;
+    if (scroller && (users || box)) {
+      const distance = Math.max(120,scroller.clientHeight*.8);
+      const bottom = scroller.scrollTop+scroller.clientHeight >= scroller.scrollHeight-2;
+      // Move back into the observer's range after reaching a stalled bottom.
+      scroller.scrollBy({top:bottom && advance%3===2 ? -Math.min(120,distance/2) : distance,behavior:'instant'});
+    }
+  }
+  return {rows, box:!!scoped.length, end:!!end, busy:!!busy, paged, clicked};
+}"""
+
+
 async def visible_people(reader, page, op, query, target, page_no, *, saved=None):
     """Read the site's own user tab or visibly matched authors. Never infer follows."""
     import xhs_search
@@ -474,25 +613,25 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
 
     await verify()
     candidates = []
-    if op == "users":
+    if op == "users" and not saved:
         # Match the visible tab label across desktop layouts. Never select
         # arbitrary body text or a card action that happens to have that label.
         tabs = page.get_by_text(re.compile(r"^\s*(?:用户|Users)\s*$", re.IGNORECASE)).filter(visible=True)
-        if not saved:
-            with suppress(PageTimeout):
-                await tabs.first.wait_for(timeout=5500)
+        with suppress(PageTimeout):
+            await tabs.first.wait_for(timeout=5500)
         for el in await tabs.element_handles():
             if await el.evaluate("""e=>!!e.closest('[role=tab],[role=tablist],.tab-item,.filter-item,.channel,.search-filter,.tabs-list,.channel-list,[class*=tabs],[class*=tab-item]')
                 && !e.closest('a,form,.note-item,.user-item,.user-card,.comment-item,aside,nav.side-bar')"""):
                 candidates.append(el)
-        if not saved and len(candidates) == 1:
+        if len(candidates) == 1:
             await verify()
-            await candidates[0].click(timeout=4000)
+            selected = await candidates[0].evaluate(
+                """e=>!!e.closest('[aria-selected=true],.tab-item.active,.tab.active,.active-tab,.selected-tab')"""
+            )
+            if not selected:
+                await candidates[0].click(timeout=4000)
             await verify()
-        selector = """.search-user-list,.user-list,.user-item,.user-card,.user-list-item,
-            .user-info-item,[data-testid=user-card],.user-result,.search-user-container,
-            [class*=user-result],[class*=user-card],[class*=users-container],[class*=userList]"""
-    else:
+    elif op == "following" and not saved:
         region = ".user-interactions,.user-stats,.profile-stats,[data-testid=profile-stats],.user-info .data-info,[class*=user-interaction]"
         stats = page.locator(region).filter(visible=True)
         try:
@@ -527,102 +666,102 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
             await node.click(timeout=4000)
         finally:
             await label.dispose()
-        selector = """.follow-list,.following-list,.user-follow-list,.following-container,
-            .follow-container,.follow-modal,[data-testid=following-list],[class*=following-list],
-            [class*=follow-list],[class*=followingList],[class*=followList],
-            :is(.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container):has-text("关注"),
-            :is(.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container):has-text("Following")"""
-    await verify()
-    boxes = page.locator(selector).filter(visible=True)
-    if op == "following":
-        boxes = boxes.filter(has_not=page.locator(".recommend-list,.suggested-users,.related-users"))
 
-    links = boxes.locator('a[href*="/user/profile/"]').filter(visible=True)
-    if op == "users":
-        links = links.or_(
-            page.locator(
-                'a.user-item[href*="/user/profile/"],a.user-card[href*="/user/profile/"],a.user-list-item[href*="/user/profile/"]'
-            ).filter(visible=True)
-        )
-    fallback = False
-    try:
-        await links.first.wait_for(timeout=8500 if op == "following" or candidates else 3000)
-    except PageTimeout as exc:
-        await verify()
-        if op == "following":
-            privacy = page.get_by_text(
-                re.compile(
-                    r"(?:关注列表|关注信息).{0,12}(?:不可见|仅自己|已隐藏|不公开)|(?:无权|无法)查看.{0,12}关注"
-                )
-            ).filter(visible=True)
-            if await privacy.count():
-                raise ReadError("following_private") from exc
-            if await boxes.count():
-                raise ReadError("following_links_unavailable") from exc
-            raise ReadError("following_not_visible") from exc
-        links = page.locator(
-            'section.note-item a.author[href*="/user/profile/"]:visible, .note-item .author-wrapper a[href*="/user/profile/"]:visible'
-        )
-        try:
-            await links.first.wait_for(timeout=3500)
-        except PageTimeout as err:
-            raise ReadError("no_visible_matches" if candidates else "user_search_unavailable") from err
-        fallback = True
+    own = op == "following" and not query
+    users = op == "users"
     result = dict(saved["rows"]) if saved else {}
-    previous = None
-    stable = 0
-    deadline = time.monotonic() + 17
-    while len(result) < 12 * page_no:
+    # Page boundaries are positions in the actual stream, not multiples of
+    # 12. Keep the surplus from a large/virtual DOM batch for the next call.
+    start = saved["cursor"] if saved else (page_no - 1) * 12
+    fallback = bool(saved and saved["fallback"])
+    started = changed = time.monotonic()
+    attempt = 0
+    saw_box = turned = False
+    while True:
         await verify()
-        rows = await links.evaluate_all(
-            """(links,fallback)=>links.filter(a=>!a.closest('.side-bar,.sidebar,header,.comment-item,.recommend-list,.suggested-users,.related-users,aside') &&
-           (fallback||!a.closest('.note-item'))).map(a=>{
-             const e=fallback?a:a.closest('.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],.user,.item,li,[class*=user-card]')||a;
-             const name=e.querySelector('.name,.user-name,.nickname,.user-nickname,[class*=nickname]')||a;
-             return {url:a.href,title:name.innerText||a.getAttribute('title')||'',text:e.innerText?.slice(0,350)}
-           })""",
-            fallback,
+        snap = await page.evaluate(
+            PEOPLE_SNAPSHOT,
+            {
+                "op": op,
+                "own": own,
+                "fallback": fallback,
+                "advance": attempt,
+                "turn": page_no > 1 and attempt > 0 and not turned and len(result) <= start,
+            },
         )
         await verify()
-        for entry in rows:
-            if fallback:
-                name = prose(entry.get("title"), 96).casefold()
-                if query.casefold().lstrip("@") not in name:
-                    continue
-            item = save_user(reader, "xhs", entry)
-            if not item:
+        if snap.get("error"):
+            raise ReadError(snap["error"])
+        saw_box |= snap["box"]
+        turned |= snap["clicked"]
+        before = len(result)
+        for raw in snap["rows"]:
+            if own and "url" not in raw:
+                name = prose(raw.get("title"), 96)
+                if name:
+                    result.setdefault(("name", name), {"kind": "visible_name", "title": name})
                 continue
-            if fallback:
-                item["source"] = "visible_author"
-            if item["url"] not in result or len(item["text"]) > len(result[item["url"]]["text"]):
-                result[item["url"]] = item
-        marker = (len(rows), len(result), rows[-1]["url"] if rows else None)
-        stable = stable + 1 if marker == previous else 0
-        if len(result) >= 12 * page_no or stable >= 4 or time.monotonic() >= deadline:
+            if fallback and query.casefold().lstrip("@") not in prose(raw.get("title"), 96).casefold():
+                continue
+            item = save_user(reader, "xhs", raw)
+            if item:
+                if fallback:
+                    item["source"] = "visible_author"
+                url = item["url"]
+                if url not in result or len(item["text"]) > len(result[url]["text"]):
+                    result[url] = item
+        now = time.monotonic()
+        if len(result) > before:
+            changed = now
+        if len(result) >= start + 12 or snap["end"] or (snap["paged"] and len(result) > start):
             break
-        previous = marker
-        # A virtual list can replace the last link while a locator is
-        # waiting. Scroll the current DOM in one operation, including its
-        # own scrollable viewport, and poll for new distinct IDs.
-        await links.evaluate_all("""links=>{
-          const e=links.at(-1);
-          if(!e||!e.isConnected)return;
-          e.scrollIntoView({block:'end',behavior:'instant'});
-          for(let box=e.parentElement;box;box=box.parentElement){
-            if(box.scrollHeight>box.clientHeight+4&&/(auto|scroll)/.test(getComputedStyle(box).overflowY)){
-              box.scrollBy({top:Math.max(180,box.clientHeight*.72),behavior:'instant'});return;
-            }
-          }
-          window.scrollBy({top:Math.max(180,innerHeight*.72),behavior:'instant'});
-        }""")
-        await asyncio.sleep(0.75)
-    batch = list(result.values())[(page_no - 1) * 12 : page_no * 12]
+        if (
+            not result
+            and users
+            and not fallback
+            and not saw_box
+            and now - started >= (8 if candidates else 4)
+        ):
+            fallback = True
+            changed = now
+        if now - started >= 17:
+            break
+        if not snap["busy"]:
+            if len(result) > start and now - changed >= 3:
+                break
+            if now - changed >= (9 if not fallback else 5):
+                break
+        attempt += 1
+        await asyncio.sleep(0.45)
+
+    batch = [dict(item) for item in list(result.values())[start : start + 12]]
     if not batch:
-        if page_no > 1 and op == "users":
+        if page_no > 1 and not snap["end"]:
             raise ReadError("user_page_not_loaded")
-        raise ReadError("no_visible_matches" if op == "users" or page_no > 1 else "following_not_visible")
-    if op == "users" and len(batch) == 12:
-        await reader.red.retain_diagnostic(page, {"kind": "tide_users", "query": query, "rows": result})
+        if users and not result and not (candidates or saw_box):
+            raise ReadError("user_search_unavailable")
+        if page_no == 1 and not users:
+            raise ReadError("following_links_unavailable" if saw_box else "following_not_visible")
+        raise ReadError("no_visible_matches")
+
+    cursor = start + len(batch)
+    if users or own:
+        more = cursor < len(result) or not snap["end"]
+        batch[0]["next_page_possible"] = more
+        if more:
+            await reader.red.retain_diagnostic(
+                page,
+                {
+                    "kind": "tide_people",
+                    "op": op,
+                    "query": query,
+                    "target": target,
+                    "page_no": page_no + 1,
+                    "rows": result,
+                    "cursor": cursor,
+                    "fallback": fallback,
+                },
+            )
     return batch
 
 
@@ -638,11 +777,13 @@ async def red_directory(reader, op, raw, page_no):
         prev = red.diagnostic
         saved = None
         if (
-            op == "users"
+            (op == "users" or not raw)
             and page_no > 1
             and prev
             and prev["expires"] > time.monotonic()
-            and prev["info"].get("kind") == "tide_users"
+            and prev["info"].get("kind") == "tide_people"
+            and prev["info"].get("op") == op
+            and prev["info"].get("page_no") == page_no
             and prev["info"].get("query") == raw
             and not prev["page"].is_closed()
         ):
@@ -657,6 +798,8 @@ async def red_directory(reader, op, raw, page_no):
                 if not saved:
                     await load_page(reader, "xhs", page, xhs_search.search_url(raw))
                 return await visible_people(reader, page, op, raw, None, page_no, saved=saved)
+            if saved:
+                return await visible_people(reader, page, op, raw, saved["target"], page_no, saved=saved)
             target = linked(reader, raw) if raw else await account_profile(reader, "xhs", page)
             await load_page(reader, "xhs", page, target)
             return await visible_people(reader, page, op, raw, profile_url("xhs", target), page_no)
@@ -1032,7 +1175,7 @@ class Reader:
             async with self.red.lock:
                 if platform != "xhs" or op in ("users", "following", "profile"):
                     await self.red.close_list()
-                if platform != "xhs" or op not in ("more", "users"):
+                if platform != "xhs" or op not in ("more", "users", "following"):
                     await self.red.close_diagnostic()
         body = {"n": 4}
         offset = 0
@@ -1793,9 +1936,9 @@ async def check_x(url):
             await reader.twitter._shutdown()
 
 
-async def check_xhs(url):
+async def check_xhs(url=None):
     """Owner-invoked installation check. Never forward profile URLs, names or lists."""
-    if not url or short_profile(url) != url:
+    if url is not None and (not url or short_profile(url) != url):
         sys.exit("请使用小红书主页分享短链。")
     with tempfile.TemporaryDirectory() as folder:
         reader = browser(Path(folder))
@@ -1805,6 +1948,40 @@ async def check_xhs(url):
         finally:
             await reader.red.stop()
             await reader.twitter._shutdown()
+
+
+async def check_directory(reader, report):
+    """Use one public search and the paired account itself. Report counts only."""
+
+    async def read(step, action, choice, previous=None):
+        try:
+            batch = await asyncio.wait_for(reader.execute({"action": action, "choice": choice}), 56)
+        except Exception as exc:  # noqa: BLE001 - never forward browser or account details
+            await report(step, reason(exc))
+            return []
+        names = sum(row.get("kind") == "visible_name" for row in batch)
+        urls = [row["url"] for row in batch if row.get("kind") == "user" and row.get("url")]
+        if not batch:
+            state = "no_visible_matches"
+        elif names:
+            state = "mixed" if urls else "names_only"
+        elif any(row.get("source") == "visible_author" for row in batch):
+            state = "author_only"
+        elif not urls or len(urls) != len(batch):
+            state = "unavailable"
+        elif len(set(urls)) != len(urls) or set(urls).intersection(previous or ()):
+            state = "duplicate"
+        else:
+            state = "ready"
+        await report(step, state, total=len(batch), offset=len(previous or ()))
+        return urls if state == "ready" else []
+
+    first = await read("users", "xhs_users", "小红书#1")
+    if first:
+        await read("users_next", "xhs_users", "小红书#2", first)
+    else:
+        await report("users_next", "skipped")
+    await read("own_list", "xhs_following", "#1")
 
 
 async def verify_xhs(reader, url, device):
@@ -1827,7 +2004,7 @@ async def verify_xhs(reader, url, device):
                 flush=True,
             )
         else:
-            print(f"小红书 · {step} · {status}", flush=True)
+            print(f"小红书 · {step} · {status} · {total} 条", flush=True)
         return receipt["count"]
 
     async def lookup(step, action, choice):
@@ -1843,6 +2020,9 @@ async def verify_xhs(reader, url, device):
         await report(step, "ready" if valid else "no_visible_matches")
         return rows
 
+    if url is None:
+        await check_directory(reader, report)
+        return
     profile_rows = await lookup("profile", "xhs_profile", url)
     post = next((r["url"] for r in profile_rows if r.get("kind") != "user"), None)
     target = next((r["url"] for r in profile_rows if r.get("kind") == "user"), None)
@@ -1875,10 +2055,7 @@ async def verify_xhs(reader, url, device):
             break
         retried = not images
         cursor += len(images)
-    first = await lookup("users", "xhs_users", "小红书#1")
-    if len(first) == 12:
-        await lookup("users_next", "xhs_users", "小红书#2")
-    await lookup("own_list", "xhs_following", "#1")
+    await check_directory(reader, report)
     if target:
         await lookup("profile_list", "xhs_following", target + "#1")
 
@@ -1904,7 +2081,7 @@ async def poll(reader, device):
     while True:
         try:
             await asyncio.wait_for(reader.twitter.get_context(), 8)
-            response = await asyncio.to_thread(send, device, "wait", visual=6)
+            response = await asyncio.to_thread(send, device, "wait", visual=READER_VERSION)
             job = response.get("job")
             if job and job.get("action") == "interaction":
                 await interact(reader, device, job["id"])
@@ -1986,18 +2163,22 @@ WantedBy=multi-user.target
             backup.replace(target)
             sudo("systemctl", "restart", UNIT)
             sys.exit("升级未成功，已恢复旧版。")
-        print("已更新潮间带断点续读和用户翻页，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。")
+        print(
+            "已更新潮间带用户搜索翻页和自己的关注列表，保留原配对。稍后刷新「订阅」页。互动只在归汀逐条确认后执行。"
+        )
         if verify_url:
+            directory_only = verify_url == "check-directory"
             xhs = bool(short_profile(verify_url))
+            args = ["check-directory"] if directory_only else ["check-xhs" if xhs else "check-x", verify_url]
             try:
                 subprocess.run(
-                    [str(python), "-I", str(target), "check-xhs" if xhs else "check-x", verify_url],
+                    [str(python), "-I", str(target), *args],
                     check=True,
-                    timeout=260 if xhs else 85,
+                    timeout=215 if directory_only else 320 if xhs else 85,
                     stderr=subprocess.DEVNULL,
                 )
             except subprocess.SubprocessError:
-                print("读取器已升级。这次图片验证未完成。")
+                print("读取器已升级。这次验证未完成。")
         return
 
     sudo("-v")
@@ -2028,6 +2209,10 @@ if __name__ == "__main__":
         asyncio.run(preflight())
     elif sys.argv[1:] == ["install"]:
         install()
+    elif sys.argv[1:] == ["check-directory"]:
+        asyncio.run(check_xhs())
+    elif sys.argv[1:] == ["upgrade", "check-directory"]:
+        install(upgrade=True, verify_url="check-directory")
     elif sys.argv[1:] == ["upgrade"]:
         install(upgrade=True)
     elif (
@@ -2043,5 +2228,5 @@ if __name__ == "__main__":
         asyncio.run(check_x(sys.argv[2]))
     else:
         sys.exit(
-            "Usage: tide_reader.py install|upgrade [public X post or XHS profile share URL]|check-x URL|check-xhs URL"
+            "Usage: tide_reader.py install|upgrade [check-directory or public X post or XHS profile share URL]|check-directory|check-x URL|check-xhs URL"
         )

@@ -24,6 +24,17 @@ from . import tide_reader as bridge
 from .web_world_routes import body_of, run
 from .web_worlds import check
 
+# Keep previous readers paired across a rolling relay upgrade.
+VERSIONS = {
+    0: "text",
+    2: "photos",
+    3: "x_media",
+    4: "social_v4",
+    5: "reader_v5",
+    6: "reader_v6",
+    7: "reader_v7",
+}
+
 
 def _digest(key):
     return hashlib.sha256(key.encode("ascii")).hexdigest()
@@ -59,19 +70,18 @@ def status(folder):
             with closing(sqlite3.connect(_file(folder), timeout=0.5)) as db:
                 db.row_factory = sqlite3.Row
                 row = db.execute("SELECT * FROM browser WHERE id=1").fetchone()
-                online = bool(
-                    row["device"]
-                    and row["seen"] > time.time() - (75 if dict(row).get("visual") in (5, 6) else 48)
-                )
-                return {
-                    "paired": bool(row["device"]),
-                    "online": online,
-                    **({"visual": True} if online and dict(row).get("visual") in (2, 3, 4, 5, 6) else {}),
-                    **({"x_media": True} if online and dict(row).get("visual") in (3, 4, 5, 6) else {}),
-                    **({"reader_v6": True} if online and dict(row).get("visual") == 6 else {}),
-                    **({"reader_v5": True} if online and dict(row).get("visual") in (5, 6) else {}),
-                    **({"social_v4": True} if online and dict(row).get("visual") in (4, 5, 6) else {}),
-                }
+                version = dict(row).get("visual") or 0
+                online = bool(row["device"] and row["seen"] > time.time() - (75 if version >= 5 else 48))
+                result = {"paired": bool(row["device"]), "online": online}
+                if online and version in VERSIONS:
+                    result.update(
+                        {
+                            "visual" if v == 2 else mode: True
+                            for v, mode in VERSIONS.items()
+                            if 2 <= v <= version
+                        }
+                    )
+                return result
         except (TypeError, IndexError, sqlite3.Error):
             pass
     return {"paired": False, "online": False}
@@ -121,9 +131,13 @@ def _claim(folder, token, data):
         db.execute("DELETE FROM pending WHERE deadline<=?", (now,))
         db.execute("UPDATE browser SET seen=?", (now,))
         if data.get("op") == "wait":
-            check(set(data) <= {"op", "visual"} and data.get("visual", 0) in (0, 2, 3, 4, 5, 6))
+            check(
+                set(data) <= {"op", "visual"}
+                and type(data.get("visual", 0)) is int
+                and data.get("visual", 0) in VERSIONS
+            )
             version = data.get("visual", 0)
-            if version in (4, 5, 6):
+            if version in bridge.SOCIAL_VERSIONS:
                 tide_interactions.setup(db)
             old_version = dict(row).get("visual")
             if old_version is None and version:
@@ -132,7 +146,7 @@ def _claim(folder, token, data):
                 db.execute("UPDATE browser SET visual=? WHERE id=1", (version,))
             return None
         if data.get("op") in ("begin", "receipt"):
-            check(dict(row).get("visual") in (4, 5, 6), "offline", 409)
+            check(dict(row).get("visual") in bridge.SOCIAL_VERSIONS, "offline", 409)
             return tide_interactions.exchange(db, data, now)
         check(data.get("op") == "finish" and set(data) == {"op", "id", "rows"})
         check(isinstance(data["id"], str) and isinstance(data["rows"], list) and len(data["rows"]) <= 24)
@@ -144,6 +158,8 @@ def _claim(folder, token, data):
         platform, op = job["action"].split("_", 1)
         detail = job["action"] in bridge.DETAILS
         target = job["choice"].split("#", 1)[0]
+        directory = platform == "xhs" and (op == "users" or (op == "following" and not target))
+        v7 = directory and dict(row).get("visual") == 7
         rows = []
         for raw in data["rows"]:
             if (
@@ -154,6 +170,11 @@ def _claim(folder, token, data):
             ):
                 rows.append({"read_status": raw["read_status"]})
                 break
+            if v7 and op == "following" and isinstance(raw, dict) and raw.get("kind") == "visible_name":
+                # A display name cannot authorize opening a profile or proposing a follow.
+                if name := bridge.prose(raw.get("title"), 96):
+                    rows.append({"kind": "visible_name", "title": name})
+                continue
             if (
                 op in ("users", "following", "profile")
                 and isinstance(raw, dict)
@@ -182,6 +203,10 @@ def _claim(folder, token, data):
                     else:
                         item.setdefault("image_status", "unreported")
                     break
+        if v7 and rows and not rows[0].get("read_status"):
+            first = data["rows"][0]
+            if isinstance(first, dict) and type(first.get("next_page_possible")) is bool:
+                rows[0]["next_page_possible"] = first["next_page_possible"]
         db.execute("UPDATE pending SET result=?", (json.dumps(rows, ensure_ascii=False),))
         return {}
 
@@ -192,7 +217,7 @@ def _take(folder, token):
         row = db.execute("SELECT * FROM browser").fetchone()
         check(row and secrets.compare_digest(row["device"], token), "offline", 401)
         can_act = (
-            dict(row).get("visual") in (4, 5, 6)
+            dict(row).get("visual") in bridge.SOCIAL_VERSIONS
             and db.execute(
                 "SELECT 1 FROM social_approvals WHERE state='approved' AND deadline>?", (time.time(),)
             ).fetchone()
@@ -206,7 +231,7 @@ def _take(folder, token):
             return None
     with _db(folder) as (db, row):
         _authorized(row, token)
-        if dict(row).get("visual") in (4, 5, 6):
+        if dict(row).get("visual") in bridge.SOCIAL_VERSIONS:
             reserved = tide_interactions.reserve(db, time.time())
             if reserved:
                 return reserved
@@ -229,7 +254,7 @@ def _seconds(action):
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
         if not row["device"] or row["seen"] <= time.time() - (
-            75 if dict(row).get("visual") in (5, 6) else 48
+            75 if dict(row).get("visual") in (5, 6, 7) else 48
         ):
             return False
         db.execute("DELETE FROM pending WHERE deadline<=?", (time.time(),))
@@ -308,7 +333,11 @@ def _check_xhs(folder, token, data):
     step, state, images = data["step"], data["state"], data["images"]
     check(step in ("users", "users_next", "own_list", "profile_list", "profile", "images"))
     check(
-        isinstance(state, str) and state in bridge.READ_ERRORS | bridge.IMAGE_STATES | {"ready", "duplicate"}
+        isinstance(state, str)
+        and state
+        in bridge.READ_ERRORS
+        | bridge.IMAGE_STATES
+        | {"ready", "duplicate", "names_only", "mixed", "author_only", "skipped"}
     )
     check(isinstance(images, list) and len(images) <= 4 and (step == "images" or not images))
     check(all(type(data[k]) is int and 0 <= data[k] <= 10000 for k in ("offset", "total")))
@@ -409,9 +438,7 @@ def install(relay):
             # Only an authenticated wait reaches here. Report a connection once
             # per startup/reconnect, without device, content or job metadata.
             now = time.monotonic()
-            mode = {2: "photos", 3: "x_media", 4: "social_v4", 5: "reader_v5", 6: "reader_v6"}.get(
-                data.get("visual"), "text"
-            )
+            mode = VERSIONS[data.get("visual", 0)]
             if last_poll is None or now - last_poll[0] >= 48 or mode != last_poll[1]:
                 print(f"engawa_mcp browser=online mode={mode}", flush=True)
             last_poll = (now, mode)

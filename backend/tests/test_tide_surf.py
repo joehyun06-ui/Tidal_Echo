@@ -544,6 +544,84 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(web_engawa.overview(self.path)["history"])
         self.assertNotIn(payload["images"][0].encode(), (self.folder / "browser.sqlite3").read_bytes())
 
+    async def test_v7_short_pages_and_display_only_names_are_scoped(self):
+        await self.pair()
+        token = tide_link._digest(self.device)
+        nav = tide_surf.Navigation()
+        refs = {}
+
+        async def exchange(action, choice, batch, version=7):
+            tide_link._claim(self.folder, token, {"op": "wait", "visual": version})
+            ticket = secrets.token_hex(16)
+            self.assertTrue(tide_link._submit(self.folder, ticket, action, choice))
+            self.assertEqual(tide_link._take(self.folder, token)["choice"], choice)
+            self.assertTrue((await self.post(self.device, "finish", id=ticket, rows=batch)).json()["ok"])
+            result = tide_link._result(self.folder, ticket)
+            tide_link._clear(self.folder, ticket)
+            return tide_surf.result(action, result, refs, [], nav=nav, expanded=True)
+
+        url = "https://www.xiaohongshu.com/user/profile/" + "b" * 24
+        row = {"kind": "user", "url": url, "title": "A", "next_page_possible": True}
+        first = await exchange("xhs_users", "garden#1", [row])
+        self.assertTrue(first["next_page_possible"])
+        self.assertNotIn("next_page_possible", first["entries"][0])
+        self.assertEqual(first["entries"][0]["user_ref"], "user1")
+        state = tide_link.status(self.folder)
+        for feature in ("online", "visual", "x_media", "social_v4", "reader_v5", "reader_v6", "reader_v7"):
+            self.assertTrue(state[feature])
+        self.assertEqual(tide_surf.query(self.folder, "xhs_users", "garden|2", nav, True), "garden#2")
+        name = {"kind": "visible_name", "title": "B", "url": url, "user_ref": "user1", "text": "PRIVATE"}
+        own = await exchange("xhs_following", "#1", [name])
+        self.assertEqual(own["entries"], [{"kind": "visible_name", "title": "B"}])
+        self.assertEqual(len(nav.people), 1)
+        self.assertFalse(refs)
+        self.assertIsNone(nav.proposal("xhs_follow", "B"))
+        self.assertFalse((await exchange("xhs_following", url + "#1", [name]))["ok"])
+        self.assertFalse((await exchange("xhs_users", "garden#1", [name]))["ok"])
+        self.assertFalse((await exchange("xhs_following", "#1", [name], version=6))["ok"])
+        self.assertNotIn("reader_v7", tide_link.status(self.folder))
+        self.assertTrue(tide_link.status(self.folder)["reader_v6"])
+        self.assertFalse((await exchange("xhs_users", "garden#1", [row], version=6))["next_page_possible"])
+        self.assertFalse(self.approvals())
+
+    async def test_v7_check_directory_short_page_checks_overlaps_and_never_visits_another_profile(self):
+        await self.pair()
+        reports = []
+
+        async def report(step, status, *, total=0, offset=0):
+            payload = {"step": step, "state": status, "total": total, "offset": offset, "images": []}
+            self.assertTrue((await self.post(self.device, "check_xhs", **payload)).json()["ok"])
+            reports.append((step, status, total, offset))
+
+        def user(i):
+            return {"kind": "user", "url": f"https://www.xiaohongshu.com/user/profile/{i:024x}"}
+
+        first = [user(i) for i in range(6)]
+        own = [{"kind": "visible_name", "title": "PRIVATE"}]
+        for batch, status in (([user(6)], "ready"), ([user(5)], "duplicate"), ([], "no_visible_matches")):
+            reports.clear()
+            reader = SimpleNamespace(execute=AsyncMock(side_effect=[first, batch, own]))
+            await tide_reader.check_directory(reader, report)
+            self.assertEqual(
+                [call.args[0] for call in reader.execute.await_args_list],
+                [args("xhs_users", "小红书#1"), args("xhs_users", "小红书#2"), args("xhs_following", "#1")],
+            )
+            self.assertEqual(
+                reports,
+                [
+                    ("users", "ready", 6, 0),
+                    ("users_next", status, len(batch), 6),
+                    ("own_list", "names_only", 1, 0),
+                ],
+            )
+        reports.clear()
+        reader = SimpleNamespace(
+            execute=AsyncMock(side_effect=[TimeoutError(), tide_reader.ReadError("following_private")])
+        )
+        await tide_reader.check_directory(reader, report)
+        self.assertEqual([row[1] for row in reports], ["timeout", "skipped", "following_private"])
+        self.assertFalse(web_engawa.overview(self.path)["history"])
+
     async def test_install_and_revoke(self):
         script = await self.http.get("reader.py")
         self.assertEqual(script.content, Path(tide_reader.__file__).read_bytes())

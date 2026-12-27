@@ -43,7 +43,11 @@ def propose(folder, action, url, label, comment):
         return None
     now = int(time.time())
     with _db(folder) as (db, row):
-        if not row["device"] or dict(row).get("visual") not in (4, 5, 6) or row["seen"] < now - 48:
+        if (
+            not row["device"]
+            or dict(row).get("visual") not in bridge.SOCIAL_VERSIONS
+            or row["seen"] < now - 48
+        ):
             return None
         setup(db)
         _expire(db, now)
@@ -68,7 +72,7 @@ def list_items(folder):
         return []
     try:
         with _db(folder) as (db, row):
-            if not row["device"] or dict(row).get("visual") not in (4, 5, 6):
+            if not row["device"] or dict(row).get("visual") not in bridge.SOCIAL_VERSIONS:
                 return []
             setup(db)
             _expire(db, int(time.time()))
@@ -93,7 +97,7 @@ def decide(folder, data):
     )
     now = int(time.time())
     with _db(folder) as (db, row):
-        check(row["device"] and dict(row).get("visual") in (4, 5, 6), "offline", 409)
+        check(row["device"] and dict(row).get("visual") in bridge.SOCIAL_VERSIONS, "offline", 409)
         setup(db)
         _expire(db, now)
         proposal = db.execute("SELECT * FROM social_approvals WHERE id=?", (data["id"],)).fetchone()
