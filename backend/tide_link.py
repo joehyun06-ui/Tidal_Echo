@@ -33,6 +33,7 @@ VERSIONS = {
     5: "reader_v5",
     6: "reader_v6",
     7: "reader_v7",
+    8: "reader_v8",
 }
 
 
@@ -159,7 +160,9 @@ def _claim(folder, token, data):
         detail = job["action"] in bridge.DETAILS
         target = job["choice"].split("#", 1)[0]
         directory = platform == "xhs" and (op == "users" or (op == "following" and not target))
-        v7 = directory and dict(row).get("visual") == 7
+        version = dict(row).get("visual", 0)
+        directory_pages = directory and version in (7, 8)
+        allow_names = directory_pages and (op == "following" or version == 8)
         rows = []
         for raw in data["rows"]:
             if (
@@ -170,7 +173,7 @@ def _claim(folder, token, data):
             ):
                 rows.append({"read_status": raw["read_status"]})
                 break
-            if v7 and op == "following" and isinstance(raw, dict) and raw.get("kind") == "visible_name":
+            if allow_names and isinstance(raw, dict) and raw.get("kind") == "visible_name":
                 # A display name cannot authorize opening a profile or proposing a follow.
                 if name := bridge.prose(raw.get("title"), 96):
                     rows.append({"kind": "visible_name", "title": name})
@@ -203,7 +206,7 @@ def _claim(folder, token, data):
                     else:
                         item.setdefault("image_status", "unreported")
                     break
-        if v7 and rows and not rows[0].get("read_status"):
+        if directory_pages and rows and not rows[0].get("read_status"):
             first = data["rows"][0]
             if isinstance(first, dict) and type(first.get("next_page_possible")) is bool:
                 rows[0]["next_page_possible"] = first["next_page_possible"]
@@ -254,7 +257,7 @@ def _seconds(action):
 def _submit(folder, ticket, action, choice):
     with _db(folder) as (db, row):
         if not row["device"] or row["seen"] <= time.time() - (
-            75 if dict(row).get("visual") in (5, 6, 7) else 48
+            75 if dict(row).get("visual") in (5, 6, 7, 8) else 48
         ):
             return False
         db.execute("DELETE FROM pending WHERE deadline<=?", (time.time(),))

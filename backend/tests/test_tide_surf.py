@@ -582,7 +582,49 @@ class Tide(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reader_v7", tide_link.status(self.folder))
         self.assertTrue(tide_link.status(self.folder)["reader_v6"])
         self.assertFalse((await exchange("xhs_users", "garden#1", [row], version=6))["next_page_possible"])
+        prior = len(nav.people)
+        v8 = await exchange("xhs_users", "garden#1", [dict(name, next_page_possible=True), row], version=8)
+        self.assertTrue(v8["next_page_possible"])
+        self.assertEqual(v8["entries"][0], {"kind": "visible_name", "title": "B"})
+        self.assertEqual(nav.people[v8["entries"][1]["user_ref"]], ("xhs", url))
+        self.assertEqual(len(nav.people), prior + 1)
+        self.assertFalse(refs)
+        self.assertIsNone(nav.proposal("xhs_follow", "B"))
+        self.assertTrue(tide_link.status(self.folder)["reader_v8"])
+        self.assertTrue(tide_link.status(self.folder)["reader_v7"])
+        self.assertFalse((await exchange("xhs_following", url + "#1", [name], version=8))["ok"])
+        self.assertFalse((await exchange("x_users", "garden#1", [name], version=8))["ok"])
         self.assertFalse(self.approvals())
+
+    async def test_v8_directory_check_continues_display_names_without_disclosing_them(self):
+        name = {"kind": "visible_name", "title": "PRIVATE", "next_page_possible": True}
+        other = dict(name, title="SECOND")
+        profile = {"kind": "user", "url": "https://www.xiaohongshu.com/user/profile/" + "b" * 24}
+        reports = []
+
+        async def report(step, state, **counts):
+            reports.append((step, state, counts))
+
+        for first, second, expected in (
+            ([name], [other], ("names_only", "names_only")),
+            ([name], [name], ("names_only", "duplicate")),
+            ([profile, name], [other], ("mixed", "names_only")),
+            ([profile, name], [profile], ("mixed", "duplicate")),
+            ([dict(profile, source="visible_author")], [], ("author_only", "skipped")),
+            ([dict(name, next_page_possible=False)], [], ("names_only", "skipped")),
+        ):
+            reports.clear()
+            batches = [first, second, [name]] if second else [first, [name]]
+            reader = SimpleNamespace(execute=AsyncMock(side_effect=batches))
+            await tide_reader.check_directory(reader, report)
+            self.assertEqual([r[1] for r in reports], [*expected, "names_only"])
+            self.assertEqual([r[0] for r in reports], ["users", "users_next", "own_list"])
+            if second:
+                self.assertEqual(reports[1][2]["offset"], len(first))
+                self.assertEqual(reader.execute.await_args_list[1].args[0], args("xhs_users", "小红书#2"))
+            self.assertEqual(reader.execute.await_args_list[-1].args[0], args("xhs_following", "#1"))
+            for value in ("PRIVATE", "SECOND", "https://"):
+                self.assertNotIn(value, repr(reports))
 
     async def test_v7_check_directory_short_page_checks_overlaps_and_never_visits_another_profile(self):
         await self.pair()

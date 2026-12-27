@@ -162,6 +162,8 @@ def description(folder, *, wake=False):
                 "visible_name 只表示列表显示的昵称，无可核实的主页，不可据此操作或猜测身份。"
                 "following_app_required 表示网页提示在 App 查看。user_page_not_loaded 表示未读到新条目。"
             )
+        if paired.get("reader_v8"):
+            info += "小红书用户搜索也可能只显示昵称。仅有 visible_name 时可继续翻页，不能当作 user_ref 或认定为同一账号。"
         if paired.get("x_media"):
             info += (
                 "在 X 找图时可优先选 photo_hint 为真的卡片，列表不一定能识别配图。"
@@ -336,7 +338,7 @@ def result(action, rows, refs, pages, *, nav=None, choice="", expanded=False):
             continue
         item = dict(row)
         item.pop("next_page_possible", None)
-        if action == "xhs_following" and item.get("kind") == "visible_name":
+        if action in ("xhs_following", "xhs_users") and item.get("kind") == "visible_name":
             items.append({"kind": "visible_name", "title": title})
             continue
         photos = item.pop("_previews", [])

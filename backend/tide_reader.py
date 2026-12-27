@@ -33,8 +33,8 @@ SOURCE = HOME / "x-mcp-private"
 STATE = HOME / ".local/share/guiting-tide"
 KEY = STATE / "device"
 UNIT = "guiting-tide-reader.service"
-READER_VERSION = 7
-SOCIAL_VERSIONS = (4, 5, 6, 7)
+READER_VERSION = 8
+SOCIAL_VERSIONS = (4, 5, 6, 7, 8)
 DIRECTORY = ("x_users", "xhs_users", "x_profile", "xhs_profile", "x_following", "xhs_following")
 DETAILS = ("x_read", "xhs_read", "xhs_more", "x_more")
 INTENTS = ("x_like", "x_reply", "x_follow", "xhs_like", "xhs_comment", "xhs_follow")
@@ -473,25 +473,29 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
   const text = e => (e?.innerText || '').trim();
   const ignored = '.side-bar,.sidebar,header,aside,.comment-item,.recommend-list,.suggested-users,.related-users,'+
     '[class*="recommend" i],[class*="suggest" i],[data-testid*="recommend"],.fans-list,.follower-list,.followers-list';
-  const controls = 'button,form,[role=button],.follow-button,.follow-btn,[aria-pressed]';
+  const controls = 'button,form,[role=button],.follow-button,.follow-btn,[aria-pressed],.xhs-follow-action,.xhs-follow-action-btn';
   const all = (root, css) => Array.from(root.querySelectorAll(css)).filter(e => visible(e) && !e.closest(ignored));
   const card = '.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],'+
     '[class*="user-card"],[class*="user-item"],.follow-item,.following-item,[class*="follow-list-item"],'+
-    '.follow-user,.user-row,.user,.item,li,[role=listitem],[data-testid="following-item"],[class*="followItem"]';
+    '.follow-user,.user-row,.user,.item,li,[role=listitem],[data-testid="following-item"],[class*="followItem"],.xhs-relation-item';
   const nickname = '.nickname,.name,.user-name,.username,.nick-name,.user-nickname,[class*="nickname" i],'+
-    '[class*="user-name"],[data-testid="nickname"],[data-testid="user-name"]';
+    '[class*="user-name"]:not(.user-name-box),[data-testid="nickname"],[data-testid="user-name"],.xhs-relation-name';
   const link = 'a[href*="/user/profile/"],[data-href*="/user/profile/"],[data-url*="/user/profile/"],'+
     '[data-profile-url],[data-user-id],[data-userid]';
   const search = '.search-user-list,.user-list,.search-user-container,[class*="userList"],'+
     '[class*="users-container"],.user-result,[data-testid="user-list"],[class*="user-result"],'+
-    '.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],[class*="user-card"]';
+    '.user-item,.user-card,.user-list-item,.user-info-item,[data-testid=user-card],[class*="user-card"],'+
+    '.search-layout__bottom .user-item-box';
   const list = '.follow-list,.following-list,.user-follow-list,.following-container,.follow-container,'+
     '.follow-modal,[data-testid="following-list"],[class*="following-list"],[class*="follow-list"],'+
-    '[class*="followingList"],[class*="followList"],[class*="following-modal"],[class*="follow-dialog"]';
+    '[class*="followingList"],[class*="followList"],[class*="following-modal"],[class*="follow-dialog"],'+
+    '.xhs-following-list,.xhs-following-scroll';
   const dialog = '.reds-dialog,.reds-modal,.modal-content,[role=dialog],.dialog-container,.reds-popup,.reds-drawer';
   const title = /^(?:(?:我的|全部|正在|已)?关注(?:的人|列表|用户)?|Following)(?:[（(]?\d+[)）]?)?$/i;
   const isFollowing = e => title.test(text(e).replace(/\s+/g,''));
-  const active = '[role=tab][aria-selected=true],.tab.active,.tab-item.active,.active-tab,.selected-tab';
+  const active = '[role=tab][aria-selected=true],.tab.active,.tab-item.active,.active-tab,.selected-tab,'+
+    '.xhs-panel-tab:is(.active,.selected,[aria-selected=true],[data-state=active],[class*="-active"],[class*="-selected"]),'+
+    '.xhs-panel-tab .xhs-tab-label:is(.active,.selected,[aria-selected=true])';
   const blocked = e => !!e.closest('.note-item,' + ignored);
   const dialogs = users ? [] : all(document,dialog).filter(box =>
     title.test((box.getAttribute('aria-label')||'').replace(/\s+/g,'')) ||
@@ -507,16 +511,24 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
     roots = roots.filter(box => {
       const scope = box.closest(dialog) || box;
       const selected = all(scope,active);
-      return !selected.length || selected.some(isFollowing);
+      return !selected.length || selected.every(isFollowing);
     });
   }
   roots = roots.filter(e => !blocked(e));
   const scoped = roots.filter(e => !roots.some(other => other !== e && other.contains(e)));
-  const rows = [], seen = new Set();
+  const rows = [];
   let last = null;
-  const rowFor = e => e.closest(card) || e.closest('.user-info,[data-user-id],[data-userid]') || e;
-  const notFollowing = row => !users && all(row,'button,[role=button],.follow-btn,.follow-button')
-    .some(e => /^(?:关注|回关|关注Ta|Follow|Follow back)$/i.test(text(e)));
+  const rowFor = e => {
+    const item = e.closest(users ? '.user-list-item' : '.xhs-relation-item');
+    // Keep an outer link with its card. If one wrapper contains several
+    // result boxes, never join a name in one box to a link in another.
+    if (users && item && item.querySelectorAll('.user-item-box').length > 1)
+      return e.closest('.user-item-box') || item;
+    return item || e.closest(card) || e.closest('.user-info,[data-user-id],[data-userid]') || e;
+  };
+  const actions = 'button,[role=button],.follow-btn,.follow-button,.xhs-follow-action,.xhs-follow-action-btn';
+  const notFollowing = row => !users && all(row,actions)
+    .some(e => /^(?:\+?关注|回关|关注Ta|Follow|Followback)$/i.test(text(e).replace(/\s+/g,'')));
   function identify(e) {
     if (!visible(e) || e.closest(controls)) return '';
     for (const attr of ['href','data-href','data-url','data-profile-url']) {
@@ -533,42 +545,60 @@ PEOPLE_SNAPSHOT = r"""({op, own, fallback, advance, turn}) => {
     if (url) {
       rows.push({url, title:label.slice(0,128), text:text(row).slice(0,350)});
     } else {
-      if (!own || !label || label.length>96 || /[\r\n]/.test(label) ||
+      if (!label || label.length>96 || /[\r\n]/.test(label) ||
           /^(?:关注|已关注|互相关注|回关|粉丝|Following|Follow)$/i.test(label)) return;
       rows.push({title:label});
     }
     last = row;
   }
-  if (fallback) {
+  // A slow channel switch can leave the old notes visible while user cards
+  // render. Never mix those authors into a page of directory results.
+  if (fallback && !scoped.length) {
     for (const a of all(document,'section.note-item a.author[href*="/user/profile/"],.note-item .author-wrapper a[href*="/user/profile/"]')) {
       if (identify(a)) add(a,identify(a),a);
     }
   } else for (const root of scoped) {
-    for (const el of [root,...all(root, link)]) {
+    // Preserve rendered order even when linked and unlinked cards alternate.
+    // Never infer a profile from a displayed label, avatar or red ID.
+    const candidates = new Map();
+    for (const el of [root,...all(root,link+','+nickname)]) {
       if (blocked(el) || el.closest(controls)) continue;
-      const url = identify(el);
-      if (!url) continue;
       const row = rowFor(el);
-      if (!root.contains(row) || notFollowing(row)) continue;
-      const name = all(row,nickname).find(n => !n.closest(controls)) || el;
-      add(row,url,name);
-      seen.add(row);
+      if (!root.contains(row)) continue;
+      if (!candidates.has(row)) candidates.set(row, {urls:new Map(), names:[]});
+      const entry = candidates.get(row);
+      if (el.matches(link)) {
+        const url = identify(el);
+        if (url) {
+          const key = new URL(url).pathname.replace(/\/$/,'').toLowerCase();
+          if (!entry.urls.has(key) || new URL(url).searchParams.has('xsec_token')) entry.urls.set(key,{url,el});
+        }
+      }
+      if (el.matches(nickname) && text(el)) entry.names.push(el);
     }
-    // Some versions show only a nickname and avatar, with navigation
-    // handled by JavaScript. These names are display-only on our own list.
-    if (own) for (const name of all(root,nickname)) {
-      if (blocked(name) || name.closest(controls)) continue;
-      const row = rowFor(name);
-      if (row===name || !root.contains(row) || seen.has(row) || row.matches(link) || all(row,link).length) continue;
-      if (all(row,nickname).filter(n=>!n.closest(controls)).length !== 1) continue;
-      const followed = all(row,'button,[role=button],.follow-btn,.follow-button,span')
-        .some(e => /^(已关注|互相关注|相互关注|Following|Friends)$/i.test(text(e)));
-      if (!followed && !(row.closest(list) && all(row,'img,.avatar,[class*="avatar"]').length)) continue;
-      if (notFollowing(row)) continue;
-      add(row,'',name);
+    for (const [row,{urls,names}] of candidates) {
+      if (notFollowing(row) || urls.size > 1) continue;
+      const exact = names.filter(n => n.matches(users ? '.user-name' : '.xhs-relation-name'));
+      const labels = exact.length ? exact : names;
+      if (urls.size) {
+        const {url,el} = urls.values().next().value;
+        add(row,url,labels[0] || el);
+        continue;
+      }
+      if (labels.length !== 1 || row===labels[0] || row.matches(link) || all(row,link).length) continue;
+      if (users) {
+        if (!row.matches('.user-list-item,.user-list-item .user-item-box,.search-layout__bottom .user-item-box') ||
+            !exact.length || !all(row,'.user-item-box,.user-info,.avatar-container').length) continue;
+      } else {
+        if (!own) continue;
+        const followed = all(row,actions+',span')
+          .some(e => /^(已关注|互相关注|相互关注|Following|Friends)$/i.test(text(e)));
+        if (!followed && !(row.closest(list) && all(row,'img,.avatar,[class*="avatar"]').length)) continue;
+      }
+      add(row,'',labels[0]);
     }
   }
-  const scope = last?.closest(users ? '.search-user-list,.user-list,.search-user-container,[data-testid=user-list],.search-result-container' : list+','+dialog);
+  const scope = last?.closest(users ? '.search-user-list,.user-list,.search-user-container,[data-testid=user-list],.search-result-container,.search-layout__bottom' : list+','+dialog);
   const foot = scope || (users && !fallback && last?.parentElement);
   const end = foot && all(foot,'.end-container,.no-more,.end,.end-text,.list-end,[data-testid="list-end"],[class*="no-more"]')
     .some(e=>/没有更多|到底了|已到尽头|全部加载|no more|end of (?:the )?(?:list|results)/i.test(text(e)));
@@ -619,14 +649,22 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
         tabs = page.get_by_text(re.compile(r"^\s*(?:用户|Users)\s*$", re.IGNORECASE)).filter(visible=True)
         with suppress(PageTimeout):
             await tabs.first.wait_for(timeout=5500)
+        channels = []
         for el in await tabs.element_handles():
-            if await el.evaluate("""e=>!!e.closest('[role=tab],[role=tablist],.tab-item,.filter-item,.channel,.search-filter,.tabs-list,.channel-list,[class*=tabs],[class*=tab-item]')
-                && !e.closest('a,form,.note-item,.user-item,.user-card,.comment-item,aside,nav.side-bar')"""):
+            kind = await el.evaluate("""e=>{
+                if (e.closest('a,form,.note-item,.user-item,.user-list-item,.user-item-box,.user-card,.comment-item,aside,.side-bar,.sidebar,.follow-button,.follow-btn,[aria-pressed]')) return '';
+                if (e.closest('.channel-scroll-container .channel,.search-layout__top .channel')) return 'channel';
+                return e.closest('[role=tab],[role=tablist],.tab-item,.filter-item,.channel,.search-filter,.tabs-list,.channel-list,[class*=tabs],[class*=tab-item]') ? 'tab' : '';
+            }""")
+            if kind == "channel":
+                channels.append(el)
+            elif kind:
                 candidates.append(el)
+        candidates = channels or candidates
         if len(candidates) == 1:
             await verify()
             selected = await candidates[0].evaluate(
-                """e=>!!e.closest('[aria-selected=true],.tab-item.active,.tab.active,.active-tab,.selected-tab')"""
+                """e=>!!e.closest('[aria-selected=true],.tab-item.active,.tab.active,.active-tab,.selected-tab,.channel.active,.channel.selected')"""
             )
             if not selected:
                 await candidates[0].click(timeout=4000)
@@ -692,11 +730,18 @@ async def visible_people(reader, page, op, query, target, page_no, *, saved=None
         await verify()
         if snap.get("error"):
             raise ReadError(snap["error"])
+        if fallback and snap["box"]:
+            if saved:
+                # An author cursor has no meaning in the real user channel.
+                raise ReadError("user_page_not_loaded")
+            result.clear()
+            fallback = False
+            changed = time.monotonic()
         saw_box |= snap["box"]
         turned |= snap["clicked"]
         before = len(result)
         for raw in snap["rows"]:
-            if own and "url" not in raw:
+            if (own or (users and not fallback)) and "url" not in raw:
                 name = prose(raw.get("title"), 96)
                 if name:
                     result.setdefault(("name", name), {"kind": "visible_name", "title": name})
@@ -1959,22 +2004,30 @@ async def check_directory(reader, report):
         except Exception as exc:  # noqa: BLE001 - never forward browser or account details
             await report(step, reason(exc))
             return []
-        names = sum(row.get("kind") == "visible_name" for row in batch)
-        urls = [row["url"] for row in batch if row.get("kind") == "user" and row.get("url")]
+        # Compare only within this check. Report neither names nor links.
+        names = [
+            ("name", row["title"]) for row in batch if row.get("kind") == "visible_name" and row.get("title")
+        ]
+        urls = [("url", row["url"]) for row in batch if row.get("kind") == "user" and row.get("url")]
+        keys = names + urls
         if not batch:
             state = "no_visible_matches"
-        elif names:
-            state = "mixed" if urls else "names_only"
         elif any(row.get("source") == "visible_author" for row in batch):
             state = "author_only"
-        elif not urls or len(urls) != len(batch):
+        elif len(keys) != len(batch):
             state = "unavailable"
-        elif len(set(urls)) != len(urls) or set(urls).intersection(previous or ()):
+        elif len(set(keys)) != len(keys) or set(keys).intersection(previous or ()):
             state = "duplicate"
+        elif names:
+            state = "mixed" if urls else "names_only"
         else:
             state = "ready"
         await report(step, state, total=len(batch), offset=len(previous or ()))
-        return urls if state == "ready" else []
+        return (
+            keys
+            if state in ("ready", "mixed", "names_only") and batch[0].get("next_page_possible") is not False
+            else []
+        )
 
     first = await read("users", "xhs_users", "小红书#1")
     if first:
