@@ -215,6 +215,22 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with self.store.db() as conn:
             self.assertTrue(conn.execute("SELECT 1 FROM web_mcp_codex_threads WHERE thread_id='new-fork'").fetchone())
 
+    async def test_verified_public_read_bridge_and_off(self):
+        from backend import public_web as web
+        from unittest.mock import AsyncMock
+        url = "https://site.example/one"
+        self.manager.web = web.Turn("chat",42,"auto",url)
+        self.manager.web.thread = "thread"
+        params = self.params(arguments={"name":web.NAME, "arguments":{"page":1, "url":url}})
+        with patch.object(web, "fetch", AsyncMock(return_value=dict(title="Title",url=url,text="article",links=[]))) as fetch:
+            result = await self.manager.handle(self.params(tool="guiting_plugin_list",arguments={},callId="list-web"))
+            self.assertIn(web.NAME, str(result))
+            self.assertTrue((await self.manager.handle(params))["success"])
+            self.manager.web = None
+            self.assertFalse((await self.manager.handle({**params,"callId":"off-web"}))["success"])
+            self.assertEqual(fetch.await_count,1)
+        self.assertEqual(self.calls,[])
+
     async def test_native_routes_auth_capability_revision_and_no_store(self):
         app = FastAPI()
         def auth(request):

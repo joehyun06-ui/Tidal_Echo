@@ -103,6 +103,7 @@ def complete_codex_web_generation(
     finish_reason: str = "completed",
     timeout_seconds: float = 30.0,
     turn_timing: dict | None = None,
+    web_sources: list | None = None,
 ) -> dict:
     callback_identity = _safe_id(callback_identity, "codex_web_callback_identity_invalid")
     generation_id = _safe_id(generation_id, "codex_web_generation_id_invalid")
@@ -190,6 +191,11 @@ def complete_codex_web_generation(
                 text = chat_choices.rhythm.format_reply(conn, api_session, source_meta, meta, text)
                 mark(conn, source_meta, meta, text)
             route_receipt = receipt(source_meta)
+            if finish_reason == "completed" and not quiet and isinstance(web_sources, list):
+                from .public_web import validated_sources
+                verified = validated_sources(web_sources)
+                if verified:
+                    meta["web_sources"] = verified
             if route_receipt:
                 meta["model_route"] = route_receipt
             facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing)

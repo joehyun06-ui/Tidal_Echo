@@ -127,7 +127,7 @@ def _authority(host: str, port: int | None) -> str:
 
 
 async def guarded_get(url: str, timeout: float = 15.0, headers: dict | None = None,
-                      max_bytes: int | None = None, transport=None):
+                      max_bytes: int | None = None, transport=None, *, permit=None):
     """GET a caller-supplied URL, validating every redirect hop before it is
     followed **and pinning the vetted address for the actual connection**.
 
@@ -156,13 +156,17 @@ async def guarded_get(url: str, timeout: float = 15.0, headers: dict | None = No
     cur = url
     req_headers = _merge_headers(UA, headers or {})
     for _hop in range(_MAX_HOPS + 1):
+        # A restricted reader must never inherit the feed reader's LAN opt-in.
+        # Apply its policy to every destination before DNS or any I/O.
+        if permit is not None and not permit(cur):
+            return None, "destination not permitted"
         err, _scheme, host = _split_scheme_host(cur)
         if err:
             return None, (err if cur == url else f"after a redirect, {err}")
         if cur in seen:
             return None, "redirect loop"
         seen.add(cur)
-        if config.ALLOW_PRIVATE_URLS:
+        if permit is None and config.ALLOW_PRIVATE_URLS:
             orig = httpx.URL(cur)
             targets, hop_headers, extensions = [orig], req_headers, {}
         else:
@@ -203,6 +207,8 @@ async def guarded_get(url: str, timeout: float = 15.0, headers: dict | None = No
                                       f"(HTTP {resp.status_code})")
                     cur = str(httpx.URL(cur).join(loc))
                     continue
+                if permit is not None and resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    return None, "encoded body not permitted"
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.aiter_bytes():

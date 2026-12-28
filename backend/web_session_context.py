@@ -228,6 +228,8 @@ def delete(conn, sid):
     from .web_worlds import remove_room
     from . import web_life_time
     web_life_time.delete(conn, sid)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='gt_public_web'").fetchone():
+        conn.execute("DELETE FROM gt_public_web WHERE sid=?", (sid,))
     remove_room(conn, sid)
     delete_observation(conn, sid)
     delete_routing(conn, sid)

@@ -134,6 +134,28 @@ class CodexGenerationHardeningTransport:
         if len(mcp_names) > _MAX_MCP_SERVERS:
             raise CodexTransportError("codex_app_server_protocol_error")
         hardened = dict(OFFICIAL_0160_DENY_CONFIG)
+        # 0.177.4 may ignore resume overrides on a subscribed thread. The
+        # worker owns an idle session under the generation gate. Drop a stale
+        # subscription (e.g. after interruption) before rejoining that session.
+        manager = self.chat_mcp
+        job = getattr(manager, "active", None)
+        web = getattr(manager, "web", None)
+        resume = (job and method == "thread/resume" and params.get("threadId")
+                  and params["threadId"] == getattr(manager, "parent", None))
+        if resume:
+            detached = await self._transport.request("thread/unsubscribe", {"threadId": params["threadId"]})
+            if not isinstance(detached, dict) or detached.get("status") not in ("notLoaded", "notSubscribed", "unsubscribed"):
+                raise CodexTransportError("codex_app_server_protocol_error")
+        scoped = False
+        if job and web and not manager.stopping and job.get("api_session") == web.sid and job.get("canonical_message_id") == web.mid:
+            suffix = Path(cwd).parts[-3:]
+            child = (method in ("thread/start", "thread/fork") and rewritten.get("ephemeral") is True
+                     and suffix == ("sessions", web.sid, "joint"))
+            fresh = (method == "thread/start" and rewritten.get("ephemeral") is False and
+                     suffix == ("sessions", web.sid, f"attempt-{job['id']}-{job['attempt_count']}"))
+            scoped = bool(child or fresh or resume)
+            if scoped and web.native:
+                hardened["web_search"] = "live"
         if isinstance(supplied_config, dict) and "model_reasoning_effort" in supplied_config:
             effort = supplied_config["model_reasoning_effort"]
             if not isinstance(effort, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,31}", effort) is None:
@@ -160,6 +182,13 @@ class CodexGenerationHardeningTransport:
                 or result["sandbox"].get("type") != "readOnly"
                 or result.get("approvalPolicy") != "never"):
             raise CodexTransportError("codex_app_server_protocol_error")
+        if scoped:
+            thread = result.get("thread")
+            if (not isinstance(thread, dict) or not thread.get("id") or
+                    (not resume and thread.get("ephemeral") is not child) or
+                    (resume and thread["id"] != params["threadId"])):
+                raise CodexTransportError("codex_app_server_protocol_error")
+            web.thread = thread["id"]
         if self.chat_mcp:
             self.chat_mcp.record_thread(method, params, result)
         return result
