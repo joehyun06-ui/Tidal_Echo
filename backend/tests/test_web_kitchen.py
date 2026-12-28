@@ -90,6 +90,53 @@ class Kitchen(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
+    async def test_dismissal_is_per_job_and_does_not_eat_or_change_inventory_revision(self):
+        self.write("buy", items=["strawberry", "yogurt"] * 2)
+        self.write("cook", dish="草莓酸奶杯", sid="a")
+        self.time += timedelta(seconds=25)
+        before = self.read()
+        key = before["meals"][0]["id"]
+        url = "/app/kitchen"
+        data = dict(op="dismiss_chat", sid="a", id=key)
+        read = lambda: k.chat(self.path, "a")["jobs"]
+        self.assertTrue(read()[0]["latest"])
+        for patch, code in [({"sid":"b"}, 409), ({"id":"unknown"}, 409), ({"sid":""}, 400), ({"rev":5}, 400)]:
+            self.assertEqual((await self.client.post(url, json={**data, **patch})).status_code, code)
+        self.assertEqual((await self.client.post(url, json=data, headers={"Authorization":""})).status_code, 401)
+        self.assertEqual(read()[0]["id"], key)
+        for _ in range(2):
+            response = await self.client.post(url, json=data)
+            self.assertEqual(response.json()["dismissed"], key)
+            self.assertIn("no-store",response.headers["cache-control"])
+        self.assertEqual(read(), [])
+        self.assertEqual(self.read(), before)
+        self.assertNotIn("dismiss_chat", k.ACTIONS)
+        # The kitchen opened before acknowledgement can still use its original revision.
+        k.owner(self.path, dict(op="eat", rev=before["rev"], request=secrets.token_hex(16), id=key))
+        self.write("cook", dish="草莓酸奶杯", sid="a")
+        self.assertNotEqual(read()[0]["id"], key)
+        self.assertTrue(read()[0]["latest"])
+        self.assertEqual((await self.client.post(url, json=data)).status_code, 200)
+        self.assertEqual(len(read()), 1)
+
+    async def test_eaten_dishes_disappear_even_without_receipt_and_old_jobs_do_not_resurface(self):
+        self.write("buy", items=["strawberry", "yogurt"] * 3)
+        for n in range(2):
+            self.write("cook", dish="草莓酸奶杯", sid="a")
+            self.time += timedelta(seconds=25)
+        newest, first = k.chat(self.path, "a")["jobs"]
+        self.write("eat", id=newest["id"])
+        remaining = k.chat(self.path, "a")["jobs"]
+        self.assertEqual(remaining, [first])
+        self.assertFalse(remaining[0]["latest"])
+        self.write("eat", id=first["id"])
+        self.assertFalse(k.chat(self.path, "a")["jobs"])
+        job = self.write("cook", dish="草莓酸奶杯", sid="a")["history"][0]
+        k.owner(self.path, dict(op="dismiss_chat", sid="a", id=job["id"]))
+        self.time += timedelta(seconds=25)
+        self.assertFalse(k.chat(self.path, "a")["jobs"])
+        self.assertEqual(self.read()["meals"][0]["id"], job["id"])
+
     async def test_lock_nonce_and_inventory(self):
         req = {
             "op": "buy",

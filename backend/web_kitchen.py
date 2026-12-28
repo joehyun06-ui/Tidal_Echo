@@ -386,7 +386,7 @@ def change(db, scope, s, t, d, by, key, sid="", mid=0, image=None):
 
 
 def public_job(job):
-    return {k: v for k, v in job.items() if k not in ("sid", "risk")}
+    return {k: v for k, v in job.items() if k not in ("sid", "risk", "chat_seen")}
 
 
 def snapshot(s, t):
@@ -468,10 +468,15 @@ def chat(path, sid):
             return blank
         s = json.loads(row[0])
     settle(s, t)
-    return {
-        "now": stamp(t),
-        "jobs": [public_job(j) for j in s["history"] if j["sid"] == sid],
-    }
+    meals = {m["id"] for m in s["meals"]}
+    history = [j for j in s["history"] if j["sid"] == sid]
+    # Removing the newest notice must never promote an older one to the composer.
+    jobs = [
+        dict(public_job(j), latest=i == 0)
+        for i, j in enumerate(history)
+        if not j.get("chat_seen") and (j["state"] != "ready" or j["id"] in meals)
+    ]
+    return {"now": stamp(t), "jobs": jobs}
 
 
 def owner(path, d):
@@ -485,6 +490,20 @@ def owner(path, d):
     with journal.session(path) as (db, scope):
         t = journal.now()
         s = load(db, scope)
+        if op == "dismiss_chat":
+            # An idempotent UI receipt, scoped to this relationship and exact chat.
+            # The journal's write lock serializes it with cooking and eating. Keep
+            # the inventory revision unchanged so opening a card cannot stale a meal.
+            check(sid and set(d) == {"op", "sid", "id"})
+            job = find(s["history"], d)
+            check(job["sid"] == sid, "changed", 409)
+            if not job.get("chat_seen"):
+                job["chat_seen"] = True
+                db.execute(
+                    "UPDATE book.kitchen SET state=? WHERE scope=?",
+                    (json.dumps(s, ensure_ascii=False, separators=(",", ":")), scope),
+                )
+            return {"dismissed": job["id"]}
         settle(s, t)
         if op == "pic":
             row = db.execute(
