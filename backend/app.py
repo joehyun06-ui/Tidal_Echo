@@ -47,6 +47,7 @@ try:
         deployment_config,
         kelivo_service,
         push_privacy,
+        lockscreen,
         memory_candidate_decision_composition,
         memory_candidate_decision_ledger,
         memory_candidate_review,
@@ -65,6 +66,7 @@ except ImportError:  # support `python backend/app.py`
     import deployment_config
     import kelivo_service
     import push_privacy
+    import lockscreen
     import memory_candidate_decision_composition
     import memory_candidate_decision_ledger
     import memory_candidate_review
@@ -656,6 +658,10 @@ def rows_to_messages(rows) -> list:
 # web push — subscription storage + send
 # ---------------------------------------------------------------------------
 
+PUSH_KEY = lockscreen.signer(VAPID_PRIVATE_PEM, VAPID_PUBLIC_KEY, VAPID_SUBJECT) if webpush else None
+push_delivery = lockscreen.Delivery()
+
+
 def save_subscription(endpoint: str, p256dh: str, auth: str, ua: str = "", *, preview=None) -> None:
     with db() as conn:
         conn.execute(
@@ -671,6 +677,7 @@ def save_subscription(endpoint: str, p256dh: str, auth: str, ua: str = "", *, pr
 
 
 def delete_subscription(endpoint: str) -> None:
+    push_delivery.cancel_test(lockscreen.device_id(endpoint))
     with db() as conn:
         push_privacy.forget(conn, endpoint)
         conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
@@ -689,47 +696,76 @@ def mark_subscription_ok(endpoint: str) -> None:
         conn.commit()
 
 
-def _send_one_push(sub: dict, data: str):
-    """Blocking single send (run in a thread). Returns (endpoint, status): 0=ok, 404/410=dead, else=transient."""
-    if webpush is None:
+def _send_one_push(sub: dict, data: str, ttl: int = 300):
+    """Return 0 only on a successful provider response. Never log provider payloads."""
+    if PUSH_KEY is None or not lockscreen.valid_subscription(sub):
         return sub["endpoint"], -1
     try:
-        webpush(
+        result = webpush(
             subscription_info=sub,
             data=data,
-            vapid_private_key=VAPID_PRIVATE_PEM,
+            vapid_private_key=PUSH_KEY,
             vapid_claims={"sub": VAPID_SUBJECT},
-            timeout=10,
+            timeout=8, ttl=ttl, headers={"Urgency": "high"},
+            requests_session=lockscreen.DirectPost(),
         )
-        return sub["endpoint"], 0
+        return sub["endpoint"], 0 if result.status_code in (200, 201, 202) else -1
     except WebPushException as exc:
-        code = getattr(getattr(exc, "response", None), "status_code", 0) or 0
-        return sub["endpoint"], code
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        return sub["endpoint"], code or -1
     except Exception:
         return sub["endpoint"], -1
 
 
-async def push_to_all(payload: dict, *, message=None) -> dict:
-    """Best-effort fan-out to all subscriptions; never raises. 404/410 prunes dead subs."""
-    if webpush is None or not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_PEM:
-        return {"sent": 0, "dead": 0, "skipped": "not_configured"}
+def push_targets():
     with db() as conn:
-        subs = list(push_privacy.subscriptions(conn))
-    if not subs:
+        return {lockscreen.device_id(s["endpoint"]): (s, mode)
+                for s, mode in push_privacy.subscriptions(conn)}
+
+
+async def send_subscription(sub, data, ttl=300):
+    endpoint, status = await asyncio.to_thread(_send_one_push, sub, data, ttl)
+    if status == 0:
+        mark_subscription_ok(endpoint)
+        return "accepted"
+    if status in (404, 410):
+        delete_subscription(endpoint)
+        return "expired"
+    return "failed"
+
+
+async def deliver_test(device, data):
+    current = push_targets().get(device)
+    if not current:
+        return "expired"
+    return await send_subscription(current[0], data, lockscreen.TEST_TTL)
+
+
+async def push_to_all(payload: dict, *, message=None) -> dict:
+    """A desktop stream is not evidence that the phone received the reply."""
+    if PUSH_KEY is None:
+        return {"sent": 0, "dead": 0, "skipped": "not_configured"}
+    initial = push_targets()
+    if not initial:
         return {"sent": 0, "dead": 0}
-    variants = {mode: push_privacy.payload(payload, mode, message) for mode in {m for _, m in subs}}
-    results = await asyncio.gather(*[
-        asyncio.to_thread(_send_one_push, sub, variants[mode]) for sub, mode in subs
-    ])
-    sent = dead = 0
-    for endpoint, status in results:
-        if status == 0:
-            sent += 1
-            mark_subscription_ok(endpoint)
-        elif status in (404, 410):
-            delete_subscription(endpoint)
-            dead += 1
-    return {"sent": sent, "dead": dead}
+
+    async def deliver(devices):
+        # Re-check opt-in and preview settings after the foreground receipt window.
+        current = push_targets()
+        targets = [current[d] for d in devices if d in current and current[d][0] == initial[d][0]]
+        results = await asyncio.gather(*[
+            send_subscription(sub, push_privacy.payload(payload, mode, message))
+            for sub, mode in targets
+        ], return_exceptions=True)
+        return {"sent": results.count("accepted"), "dead": results.count("expired")}
+
+    if message is not None:
+        mid = message.get("id")
+        if type(mid) is not int or mid <= 0 or message.get("kind") != "reply":
+            return {"sent": 0, "dead": 0}
+        push_delivery.queue(mid, initial, bool(app_subs), deliver)
+        return {"queued": len(initial)}
+    return await deliver(initial)
 
 
 _PUSH_TAG_RE = re.compile(r"<[^>]+>")
@@ -1017,7 +1053,7 @@ async def handle_stream_delta(kind: str, body: dict) -> dict:
     if base_kind == "reply":
         await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
-    if base_kind == "reply" and not app_subs:
+    if base_kind == "reply":
         try:
             await push_to_all(notification_from_message(msg), message=msg)
         except Exception:
@@ -1887,6 +1923,7 @@ def _telegram_worker_done(task: asyncio.Task) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    print("[web-push] " + ("signer ready" if PUSH_KEY else "disabled"), flush=True)
     worker_task = None
     app.state.shutting_down = False
     app.state.worker_restart_requested = False
@@ -1902,6 +1939,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         app.state.shutting_down = True
+        await push_delivery.close()
         shadow_task = getattr(app.state, "memory_formation_shadow_task", None)
         if shadow_task is not None:
             shadow_task.cancel()
@@ -2716,9 +2754,8 @@ async def channel_out(request: Request):
     if kind != "thinking":
         await broadcast(app_subs, {"type": "typing", "active": False})
     await broadcast(app_subs, app_payload(msg))
-    # Unread push: only when no PWA tab is holding the stream (app_subs empty);
-    # only push real replies, not 'thinking' chatter.
-    if kind == "reply" and not app_subs:
+    # Only the final reply is eligible, never progress or reasoning.
+    if kind == "reply":
         try:
             await push_to_all(notification_from_message(msg), message=msg)
         except Exception:
@@ -3082,26 +3119,26 @@ async def app_stream(request: Request):
 async def app_vapid_public(request: Request):
     """Public key the PWA needs to subscribe (not a secret — safe to expose)."""
     check_auth(request)
-    return {"key": VAPID_PUBLIC_KEY}
+    return JSONResponse({"key": VAPID_PUBLIC_KEY if PUSH_KEY else ""}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/app/subscribe")
 async def app_subscribe(request: Request):
     """PWA turns on lock-screen notifications: store the subscription."""
     check_auth(request)
+    if PUSH_KEY is None:
+        raise HTTPException(status_code=503, detail="push_unavailable")
     body = await request.json()
-    endpoint = (body.get("endpoint") or "").strip()
-    keys = body.get("keys") or {}
-    p256dh = (keys.get("p256dh") or "").strip()
-    auth = (keys.get("auth") or "").strip()
-    if not endpoint or not p256dh or not auth:
-        raise HTTPException(status_code=400, detail="endpoint + keys.p256dh + keys.auth required")
+    if not lockscreen.valid_subscription(body):
+        raise HTTPException(status_code=400, detail="invalid_subscription")
+    endpoint = body["endpoint"]
+    p256dh, auth = body["keys"]["p256dh"], body["keys"]["auth"]
     ua = request.headers.get("user-agent", "")[:200]
     preview = body.get("preview")
     if preview is not None and preview not in push_privacy.MODES:
         raise HTTPException(status_code=400, detail="invalid_preview_mode")
     save_subscription(endpoint, p256dh, auth, ua, preview=preview)
-    result = {"ok": True, "count": len(list_subscriptions())}
+    result = {"ok": True, "count": len(list_subscriptions()), "device": lockscreen.device_id(endpoint)}
     if preview is not None:
         result["preview"] = preview
     return result
@@ -3116,6 +3153,34 @@ async def app_unsubscribe(request: Request):
     if endpoint:
         delete_subscription(endpoint)
     return {"ok": True}
+
+
+@app.post("/app/push_receipt")
+async def push_receipt(request: Request):
+    """A visible device received a specific completed reply via SSE."""
+    check_auth(request)
+    body = await request.json()
+    if not isinstance(body, dict) or type(body.get("id")) is not int or not isinstance(body.get("device"), str):
+        raise HTTPException(status_code=400, detail="invalid_receipt")
+    push_delivery.acknowledge(body["id"], body["device"])
+    return {"ok": True}
+
+
+@app.post("/app/push_device_test")
+async def push_device_test(request: Request):
+    """Authenticated, one device only. A status check never schedules a send."""
+    check_auth(request)
+    if PUSH_KEY is None:
+        raise HTTPException(status_code=503, detail="push_unavailable")
+    body = await request.json()
+    if (not isinstance(body, dict) or set(body) != {"device", "action"}
+            or not isinstance(body["device"], str) or body["action"] not in ("check", "send")):
+        raise HTTPException(status_code=400, detail="invalid_device_test")
+    device = body["device"]
+    if device not in push_targets():
+        return {"ok": False, "state": "expired"}
+    state = push_delivery.test(device, body["action"] == "check", deliver_test)
+    return {"ok": True, "state": state, "delay": lockscreen.TEST_DELAY}
 
 
 @app.post("/app/push_test")

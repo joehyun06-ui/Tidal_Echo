@@ -329,11 +329,10 @@ def install_relay(relay):
             return JSONResponse({"ok": False}, status_code=409)
         if msg:
             await relay.broadcast(relay.app_subs, relay.app_payload(msg))
-            if not relay.app_subs:
-                try:
-                    await relay.push_to_all(relay.notification_from_message(msg), message=msg)
-                except Exception:  # noqa: BLE001 - delivery is durable even when push is down
-                    logging.getLogger(__name__).warning("codex_wake_push_failed")
+            try:
+                await relay.push_to_all(relay.notification_from_message(msg), message=msg)
+            except Exception:  # noqa: BLE001 - delivery is durable even when push is down
+                logging.getLogger(__name__).warning("codex_wake_push_failed")
         return {"ok": True, "status": "delivered", "id": mid, "duplicate": msg is None}
 
 

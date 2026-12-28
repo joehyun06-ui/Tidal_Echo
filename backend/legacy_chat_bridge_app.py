@@ -167,11 +167,10 @@ async def autonomous_wake_out(request: Request):
 
     await relay_app.broadcast(relay_app.app_subs, {"type": "typing", "active": False})
     await relay_app.broadcast(relay_app.app_subs, relay_app.app_payload(msg))
-    if not relay_app.app_subs:
-        try:
-            await relay_app.push_to_all(relay_app.notification_from_message(msg))
-        except Exception:
-            pass
+    try:
+        await relay_app.push_to_all(relay_app.notification_from_message(msg), message=msg)
+    except Exception:
+        pass
     return {"ok": True, "status": "delivered", "id": msg["id"], "duplicate": False}
 
 
