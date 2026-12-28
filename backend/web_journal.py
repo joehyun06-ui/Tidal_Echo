@@ -35,6 +35,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS book.pieces(
  id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT,author TEXT,day TEXT,kind TEXT,text TEXT,link INTEGER,
  x INTEGER,y INTEGER,angle INTEGER,scale INTEGER,photo BLOB,time TEXT,hearts INTEGER DEFAULT 0,rev INTEGER DEFAULT 1)""",
+    """CREATE TABLE IF NOT EXISTS book.travel_looks(scope TEXT,piece_id INTEGER,snapshot TEXT NOT NULL,PRIMARY KEY(scope,piece_id))""",
     """CREATE TABLE IF NOT EXISTS book.writes(scope TEXT,key TEXT,digest TEXT,id INTEGER,PRIMARY KEY(scope,key))""",
     """CREATE INDEX IF NOT EXISTS book.event_day ON events(scope,day,end)""",
     """CREATE INDEX IF NOT EXISTS book.piece_day ON pieces(scope,day)""",
@@ -154,11 +155,19 @@ def events(db, scope, first, last):
 def pieces(db, scope, day):
     rows = db.execute(
         """SELECT p.id,p.author,p.day,p.kind,p.text,p.link,p.x,p.y,p.angle,p.scale,p.photo,p.time,
-       p.hearts,p.rev,e.title AS link_title FROM book.pieces p LEFT JOIN book.events e
+       p.hearts,p.rev,e.title AS link_title, l.snapshot FROM book.pieces p LEFT JOIN book.travel_looks l
+       ON p.id=l.piece_id AND p.scope=l.scope LEFT JOIN book.events e
        ON p.link=e.id AND p.scope=e.scope WHERE p.scope=? AND p.day=? ORDER BY p.id""",
         (scope, str(day)),
     )
-    return [dict(r) for r in rows]
+    layers = []
+    for r in rows:
+        layer = dict(r)
+        snapshot = layer.pop("snapshot")
+        if snapshot:
+            layer["outfits"] = json.loads(snapshot)
+        layers.append(layer)
+    return layers
 
 
 def single(db, scope, what, i, rev):
@@ -299,6 +308,7 @@ def write(db, scope, author, data, nonce, photo=None):
                 db.execute("DELETE FROM book.events WHERE scope=? AND id=?", (scope, i))
                 db.execute("UPDATE book.pieces SET link=0,rev=rev+1 WHERE scope=? AND link=?", (scope, i))
             else:
+                db.execute("DELETE FROM book.travel_looks WHERE scope=? AND piece_id=?", (scope, i))
                 db.execute("DELETE FROM book.pieces WHERE scope=? AND id=?", (scope, i))
         elif op == "heart":
             keys(data, "op", "id", "rev", "liked")

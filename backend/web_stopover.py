@@ -318,6 +318,8 @@ def remember(db, scope, s, trip, d):
         title += "\n" + snap["me"]["label"] + " × " + snap["partner"]["label"]
     entry = {"day": day, "kind": "photo", "text": "", "link": 0, "x": 0, "y": 720}
     photo_id = journal.place(db, scope, "user", entry, image(db, scope, p))
+    if snap:
+        db.execute("INSERT INTO book.travel_looks VALUES(?,?,?)", (scope, photo_id, json.dumps(snap)))
     note_id = journal.place(
         db, scope, "user", dict(entry, kind="note", text=title), None
     )

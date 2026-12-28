@@ -127,6 +127,8 @@ def install_relay(relay):
         web_kitchen.install(relay)
         from . import web_stopover
         web_stopover.install(relay)
+        from . import web_wardrobe
+        web_wardrobe.install(relay)
         from . import web_tasogare
         web_tasogare.install_relay(relay)
         from . import night_ferry

@@ -9,7 +9,7 @@ import json
 import time
 
 from . import codex_generation_store as jobs
-from . import engawa, tide_images, night_ferry, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_watch, web_mcp_chat as mcp
+from . import engawa, tide_images, night_ferry, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_chat as mcp
 from . import web_voice_reply as voice
 from .listening import codex as listening
 from . import web_remark_tool as remarks, web_moment_tool as moment, web_skill_tool as skills
@@ -144,6 +144,8 @@ class Manager:
         if self.context and getattr(self.context, 'ferry', None):
             guide += ('【夜航船】按要求先用 guiting_plugin_list 查看 night_ferry，再用 guiting_plugin_call 读取、'
                       '交稿或回复航海日志。交稿后同一通道自动配图和复核，无需重复提交。')
+        if self.context and getattr(self.context, 'wardrobe', None):
+            guide += '【衣帽间】用 guiting_plugin_list 查看 guiting_wardrobe，先 look，用户明确让你换装才 dress。me 是用户，partner 是你。\n'
         if self.context and getattr(self.context, 'stopover', None):
             guide += ('【经停】应用户要求用 guiting_plugin_list 查看 guiting_stopover，再用 guiting_plugin_call。'
                       '先 look，read 读城市，view 只看递来的照片或随记。按要求点蓝星、推荐、留言或带菜回小厨房。'
@@ -312,7 +314,7 @@ class Manager:
                     return output(value, value.get('status')=='success')
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
-                if name in (web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
+                if name in (web_wardrobe.NAME, web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
                     value = json.loads(await self.context.invoke(name, arguments, native_job=job))
                     return output(value, value.get("status") == "success")
                 if name in (web_circle.NAME, web_journal.NAME, web_stopover.NAME):

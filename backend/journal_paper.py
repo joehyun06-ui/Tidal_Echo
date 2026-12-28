@@ -2,13 +2,14 @@
 
 import base64
 import io
+import json
 import math
 import random
 import threading
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from .web_worlds import check
 
@@ -159,6 +160,39 @@ def pressed_flower(row):
     return im
 
 
+@lru_cache(maxsize=1)
+def wardrobe_layers():
+    """Small original paper doll overlays, independent of the current wardrobe."""
+    base = Path(__file__).with_name("wardrobe-v1")
+    entries = json.loads(base.with_suffix(".json").read_bytes())
+    tiles = {}
+    with Image.open(base.with_suffix(".png")) as sheet:
+        for i, (slot, key) in enumerate(entries):
+            x, y = i % 6 * 96, i // 6 * 124
+            tiles[slot, key] = sheet.crop((x, y, x + 96, y + 124)).convert("RGBA")
+    return tiles
+
+
+def travel_sticker(pair):
+    if not pair or pair.get("version") != 1:
+        return None
+    tiles = wardrobe_layers()
+    art = Image.new("RGBA", (192, 136))
+    for who, x in (("me", 6), ("partner", 90)):
+        p = pair[who]
+        values = [p["avatar"], *p["items"]]
+        if len(values) != 4:
+            return None
+        for slot, key in zip(("avatar", "wear", "hat", "scarf"), values):
+            if (slot, key) not in tiles:
+                return None  # Earlier text-only passes keep their original captions.
+            art.alpha_composite(tiles[slot, key], (x, 6))
+    sticker = Image.new("RGBA", art.size, "#fffef6")
+    sticker.putalpha(art.getchannel("A").filter(ImageFilter.MaxFilter(9)))
+    sticker.alpha_composite(art)
+    return sticker.resize((155, 110), Image.Resampling.LANCZOS)
+
+
 def sprite(row):
     if row["kind"] == "flower":
         return pressed_flower(row)
@@ -172,7 +206,11 @@ def sprite(row):
         with Image.open(io.BytesIO(row["photo"])) as original:
             photo = ImageOps.fit(original, (274, 266), method=Image.Resampling.LANCZOS)
             im.paste(photo, (15, 31))
-        d.text((148, 316), row["day"].replace("-", "."), anchor="mm", font=font(25, 2), fill="#856d64")
+        sticker = travel_sticker(row.get("outfits"))
+        if sticker:
+            im.alpha_composite(sticker, (149, 227))
+        d.text((80 if sticker else 148, 316), row["day"].replace("-", "."), anchor="mm",
+               font=font(20 if sticker else 25, 2), fill="#856d64")
         tape(im, 106, 1, 98, "#e6a3a1")
         return im
     im = decal(row["text"]).copy()
