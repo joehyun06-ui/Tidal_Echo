@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from jsonschema import Draft202012Validator
 from referencing import Registry
 from . import engawa, web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
-from . import night_ferry_tool, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
+from . import homecall_tool, night_ferry_tool, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
 from . import web_mcp_permissions as permissions
 from .web_mcp_transports import registered
@@ -266,6 +266,7 @@ def prepare(path, sid, mid, *, store=None):
     result.watch = web_watch.bind(internal)
     result.journal = web_journal.bind(internal)
     result.kitchen = web_kitchen.Tool(internal) if result.journal else None
+    result.homecall = homecall_tool.Tool(internal) if result.journal else None
     result.wardrobe = web_wardrobe.Tool(internal) if result.journal else None
     result.stopover = web_stopover.Tool(internal) if result.journal else None
     result.dusk = tasogare_tool.bind(internal) if result.journal else None
@@ -320,7 +321,7 @@ def _plugins(path, sid, mid, store):
 
 class Context:
     def __init__(self, store, sid, mid, catalog):
-        self.remarks = self.moment = self.skills = self.porch = self.circle = self.watch = self.kitchen = self.stopover = self.wardrobe = self.journal = self.ferry = self.dusk = None
+        self.remarks = self.moment = self.skills = self.porch = self.circle = self.watch = self.kitchen = self.stopover = self.wardrobe = self.homecall = self.journal = self.ferry = self.dusk = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
 
     def definitions(self):
@@ -332,6 +333,7 @@ class Context:
                      [web_watch.definition()] if self.watch else []) + (
                      [tasogare_tool.definition()] if self.dusk else []) + (
                      [night_ferry_tool.definition()] if self.ferry else []) + (
+                     [homecall_tool.definition()] if self.homecall else []) + (
                      [web_wardrobe.definition()] if self.wardrobe else []) + (
                      [web_stopover.definition()] if self.stopover else []) + (
                      [web_kitchen.definition()] if self.kitchen else []) + (
@@ -349,6 +351,10 @@ class Context:
             if not self.ferry:
                 raise McpError('tool_not_selected')
             return packed(await asyncio.to_thread(self.ferry.invoke, arguments, native_job))
+        if name == homecall_tool.NAME:
+            if not self.homecall:
+                raise McpError('tool_not_selected')
+            return packed(await asyncio.to_thread(self.homecall.invoke, arguments, native_job))
         if name == web_wardrobe.NAME:
             if not self.wardrobe:
                 raise McpError('tool_not_selected')

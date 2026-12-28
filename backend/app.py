@@ -48,6 +48,7 @@ try:
         kelivo_service,
         push_privacy,
         lockscreen,
+        homecoming,
         memory_candidate_decision_composition,
         memory_candidate_decision_ledger,
         memory_candidate_review,
@@ -67,6 +68,7 @@ except ImportError:  # support `python backend/app.py`
     import kelivo_service
     import push_privacy
     import lockscreen
+    import homecoming
     import memory_candidate_decision_composition
     import memory_candidate_decision_ledger
     import memory_candidate_review
@@ -680,6 +682,7 @@ def delete_subscription(endpoint: str) -> None:
     push_delivery.cancel_test(lockscreen.device_id(endpoint))
     with db() as conn:
         push_privacy.forget(conn, endpoint)
+        homecoming.forget(conn, lockscreen.device_id(endpoint))
         conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         conn.commit()
 
@@ -749,21 +752,42 @@ async def push_to_all(payload: dict, *, message=None) -> dict:
     if not initial:
         return {"sent": 0, "dead": 0}
 
-    async def deliver(devices):
+    async def deliver(devices, explicit=False):
+        if explicit:
+            await asyncio.sleep(homecoming.DELAY)
         # Re-check opt-in and preview settings after the foreground receipt window.
         current = push_targets()
-        targets = [current[d] for d in devices if d in current and current[d][0] == initial[d][0]]
-        results = await asyncio.gather(*[
-            send_subscription(sub, push_privacy.payload(payload, mode, message))
-            for sub, mode in targets
-        ], return_exceptions=True)
+        targets = []
+        with db() as conn:
+            for device in devices:
+                if device not in current or current[device][0] != initial[device][0]:
+                    continue
+                sub, mode = current[device]
+                data = push_privacy.payload(payload, mode, message)
+                if message and mode:
+                    data = homecoming.envelope(conn, device, data, message, explicit)
+                if data is not None:
+                    targets.append((sub, data))
+        results = await asyncio.gather(*[send_subscription(*pair) for pair in targets], return_exceptions=True)
         return {"sent": results.count("accepted"), "dead": results.count("expired")}
 
     if message is not None:
         mid = message.get("id")
         if type(mid) is not int or mid <= 0 or message.get("kind") != "reply":
             return {"sent": 0, "dead": 0}
-        push_delivery.queue(mid, initial, bool(app_subs), deliver)
+        with db() as conn:
+            invited = homecoming.requested(conn, message).intersection(initial)
+        if invited:
+            # A requested call is deliberately delayed even if the app was open.
+            async def call():
+                try:
+                    await deliver(invited, True)
+                except (sqlite3.Error, OSError, ValueError):
+                    print("[homecoming] delivery unavailable", flush=True)
+            push_delivery.spawn(call())
+        remaining = set(initial) - invited
+        if remaining:
+            push_delivery.queue(mid, remaining, bool(app_subs), deliver)
         return {"queued": len(initial)}
     return await deliver(initial)
 
@@ -3153,6 +3177,12 @@ async def app_unsubscribe(request: Request):
     if endpoint:
         delete_subscription(endpoint)
     return {"ok": True}
+
+
+@app.post("/app/homecoming")
+async def app_homecoming(request: Request):
+    result = await homecoming.route(sys.modules[__name__], request)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @app.post("/app/push_receipt")
