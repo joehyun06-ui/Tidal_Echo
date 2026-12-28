@@ -564,6 +564,8 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             web_records.accept(conn, DB_PATH, meta.get("api_session"), cur.lastrowid, song)
         if direction == "out" and meta.get("source") == "autonomous_wake":
             chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
+            from backend import web_kitchen
+            web_kitchen.on_wake(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"), cur.lastrowid)
         if ticket is not None:
             from backend import web_handoff
             try:

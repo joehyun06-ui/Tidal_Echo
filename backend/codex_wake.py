@@ -282,6 +282,8 @@ def deliver(path, body):
         ).lastrowid
         from . import chat_choices
         chat_choices.on_delivery(db, path, sid, t["run_id"])
+        from . import web_kitchen
+        web_kitchen.on_wake(db, path, sid, t["run_id"], mid)
         db.execute("UPDATE web_codex_wake_runs SET message_id=? WHERE run=?", (mid, t["run_id"]))
         return mid, {
             "id": mid,

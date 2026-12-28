@@ -91,7 +91,7 @@ def slip(row):
                 buf = ""
             buf += ch
         lines.append(buf)
-    if len(lines) > 7:
+    if len(lines) > 7 and row["kind"] != "flower":
         lines = lines[:6] + [line("".join(lines[6:]), 10)]
     author = row["author"]
     h = 95 + 34 * len(lines) + (36 if row.get("link_title") else 0)
@@ -120,7 +120,48 @@ def slip(row):
     return im
 
 
+def pressed_flower(row):
+    # A preserved inscription is not an editable note. Use the original date even on later visits.
+    note = slip(dict(row, time=row["day"].replace("-", ".")))
+    im = Image.new("RGBA", (342, note.height + 153))
+    im.alpha_composite(note, (0, 153))
+    d = ImageDraw.Draw(im)
+    name = row["time"]
+    d.line([(157, 175), (173, 107), (164, 58)], fill="#78804b", width=5)
+    d.polygon([(169, 128), (133, 117), (116, 88), (151, 100)], fill="#8b965c")
+    d.polygon([(171, 115), (190, 94), (217, 89), (199, 108)], fill="#758052")
+    if name == "郁金香":
+        d.polygon([(127, 24), (147, 37), (163, 10), (183, 34), (202, 19), (196, 68),
+                   (168, 91), (138, 77)], fill="#cc6d7e", outline="#8f434f", width=2)
+        d.polygon([(127, 24), (162, 47), (178, 82), (159, 90), (133, 67)], fill="#e9a6a4")
+        d.polygon([(202, 19), (170, 46), (153, 86), (172, 90), (195, 69)], fill="#d88690")
+    elif name == "红玫瑰":
+        for layer, radius in enumerate((44, 32, 20, 10)):
+            for n in range(5):
+                a = n * math.tau / 5 + layer * .65
+                points = [(164 + round(math.cos(a + j) * radius * r), 54 + round(math.sin(a + j) * radius * r))
+                          for j, r in [(0, .17), (-.85, .89), (-.44, 1.05), (.2, 1.1), (.86, .86), (1, .5)]]
+                d.polygon(points, fill=("#b0545a", "#a73c49", "#9b3043", "#772738")[layer],
+                          outline="#d79283", width=2)
+    else:
+        for n in range(16):
+            a = n * math.pi / 8
+            points = [(164 + round(math.cos(a + j)*r), 54 + round(math.sin(a + j)*r))
+                      for j, r in [(0, 3), (-.22, 30), (0, 49), (.23, 31)]]
+            d.polygon(points, fill="#e9ad33", outline="#b8765d")
+            d.line([points[0], points[2]], fill="#cc8231", width=1)
+        d.ellipse((142, 32, 186, 76), fill="#75452d", outline="#814421", width=2)
+        for n in range(25):
+            x, y = 164 + math.sqrt(n)*3.8*math.cos(n*2.4), 54 + math.sqrt(n)*3.8*math.sin(n*2.4)
+            d.ellipse((x-1, y-1, x+1, y+1), fill="#c99464")
+    d.text((220, 126), name, font=font(21), fill="#764a38")
+    tape(im, 118, 139, 88, "#e6a3a1")
+    return im
+
+
 def sprite(row):
+    if row["kind"] == "flower":
+        return pressed_flower(row)
     if row["kind"] == "note":
         return slip(row)
     if row["kind"] == "photo":

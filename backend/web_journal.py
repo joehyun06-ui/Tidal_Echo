@@ -515,7 +515,7 @@ def read_notes(db, scope, first, last):
         dict(r)
         for r in db.execute(
             """SELECT id,day,author,text,link,hearts,rev FROM book.pieces
-            WHERE scope=? AND kind='note' AND day BETWEEN ? AND ? ORDER BY day,id""",
+            WHERE scope=? AND kind IN ('note','flower') AND day BETWEEN ? AND ? ORDER BY day,id""",
             (scope, str(first), str(last)),
         )
     ]
