@@ -92,13 +92,27 @@ class CompanionTests(IsolatedAsyncioTestCase):
                 self.assertIn("第一人称",r.hint)
                 self.assertNotIn(r.thought[0], r.hint)
                 if msg in ("嗯","在吗"):
-                    self.assertIn("80字", r.hint)
+                    self.assertIn("约80～150字", r.hint)
+                    self.assertIn("至多200字", r.hint)
                 if msg=="要是你也在就好了。":
                     self.assertTrue(r.hint)
         self.select("natural",1)
         restored=await self.run_turn("在吗", "new")
         restored.writer.assert_not_awaited()
         self.assertEqual(restored.row["writing"],"skip")
+
+    async def test_quiet_paragraph_and_limit_preserve_reply(self):
+        self.select()
+        for provider in ("api", "codex"):
+            for length in (150, 200, 201):
+                with self.subTest(provider=provider, length=length):
+                    text = "好像还有一点舍不得。".ljust(length, "啊")
+                    turn = await self.run_turn("嗯", f"{provider}{length}", provider, voice(text))
+                    self.assertEqual(turn.row["level"], "quiet")
+                    if length <= 200:
+                        self.assertEqual(turn.thought[0], text)
+                    else:
+                        self.assertIsNone(turn.thought)
 
     async def test_soft_signals_and_no_synthetic_positive(self):
         self.select()
@@ -344,7 +358,9 @@ class CompanionTests(IsolatedAsyncioTestCase):
     async def test_summary_only_projection_and_legacy_fallback(self):
         self.select()
         synopsis = "我想把这一刻留久一点。"
-        original = "路灯亮了，我想把这一刻多留一会。"
+        original = ("路灯亮了，我想把这一刻留久一点。刚才还有点惦记着要赶在天黑以前回去，"
+                    "现在反倒盼着这条路再长一些。\n路边的店也许还开着，光是想到能绕过去"
+                    "看看橱窗里有什么，心里就生出一点无缘无故的快活。")
         for i, supplied in enumerate((synopsis, "<think>不要展示</think>", None)):
             turn = await self.run_turn("嗯", sid=f"s{i}", output=voice(original, summary=supplied))
             turn.writer.assert_not_awaited()
@@ -376,7 +392,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
                 self.assertEqual(r.status_code,200)
                 self.assertIn("no-store",r.headers["cache-control"])
                 self.assertNotIn("content",r.json())
-                self.assertEqual(r.json()["summary"],synopsis if i==0 else original)
+                self.assertEqual(r.json()["summary"],synopsis if i==0 else original[:32]+"…")
                 self.assertEqual((await c.get(url)).json()["content"],original)
                 with thought_store.connect(self.path) as db:
                     db.execute("DELETE FROM messages WHERE id=?",(rid,))

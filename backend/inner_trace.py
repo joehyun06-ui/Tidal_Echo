@@ -34,7 +34,7 @@ class Residual:
     unresolved_conflict: bool = False
 
 
-LIMIT = {"quiet": 80, "active": 300, "deep": 1000}
+LIMIT = {"quiet": 200, "active": 300, "deep": 1000}
 
 
 def classify(text: str) -> Event:

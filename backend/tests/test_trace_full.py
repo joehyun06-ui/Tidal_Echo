@@ -189,7 +189,7 @@ class Mathematics(unittest.TestCase):
 
     def test_display_only(self):
         p = run('我想吃草莓冰淇淋')[1][-1]
-        for text in ('<thinking>秘密', '[[思考：错]]', '根据人设回答', '语' * 81, '# 分析'):
+        for text in ('<thinking>秘密', '[[思考：错]]', '根据人设回答', '语' * (inner_trace.LIMIT[p.level] + 1), '# 分析'):
             with self.assertRaises(ValueError):
                 engine.validated(piece(text), p)
         self.assertEqual(engine.validated(piece('English'), p), ('', None))
@@ -420,6 +420,7 @@ class Paths(unittest.IsolatedAsyncioTestCase):
         for provider in ['api', 'codex']:
             one, two = engine.prompt(rows, a, '我的角色', provider)
             self.assertEqual((one + two).count(engine.QUALITY), 1)
+            self.assertIn("约80～150字", one)
             self.assertNotIn('0.', two)
 
     async def test_attachment_keeps_headroom(self):

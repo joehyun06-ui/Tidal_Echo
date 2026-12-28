@@ -137,7 +137,7 @@ class Inline:
         return (
             '【本轮心迹】仅在最终回复开头写一行<gt-heart>{"voice":"心声","summary":"概括"}</gt-heart>，'
             '换行后照常用原语言回复，正文必写。心迹可公开展示，段落换行在 JSON 内写成 \\n。\n'
-            + REACTION + f'只设上限，至多{limit}字。\n' + SYNOPSIS + notes
+            + REACTION + f'本轮 voice 至多{limit}字。\n' + SYNOPSIS + notes
             + ('\n仅供正式回复参考。' + self.direction if self.direction else '')
         )
 
