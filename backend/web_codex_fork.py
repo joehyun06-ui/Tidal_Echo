@@ -546,6 +546,9 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                                             "version_key": rewritten["version_key"], "version_usage": None}
                             copied = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",
                                 (row["ts"], row["direction"], row["kind"], text, json.dumps(meta, ensure_ascii=False)))
+                            if source_meta.get("interactive_cards"):
+                                from .inline_cards import copy_cards
+                                copy_cards(conn, row["id"], copied.lastrowid, source_meta, meta, rows[-1]["id"])
                             conn.execute("INSERT INTO web_codex_fork_turns VALUES (?,?)", (copied.lastrowid, binding))
                         conn.execute("UPDATE web_codex_forks SET phase='copied' WHERE target=?", (target,))
                 authority.publish_row(new, activate=False)

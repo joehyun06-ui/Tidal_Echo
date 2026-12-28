@@ -9,6 +9,7 @@ from contextlib import contextmanager
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
+from . import inline_cards
 from . import engawa, web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
 from . import homecall_tool, night_ferry_tool, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
@@ -267,6 +268,7 @@ def prepare(path, sid, mid, *, store=None):
     result.journal = web_journal.bind(internal)
     result.kitchen = web_kitchen.Tool(internal) if result.journal else None
     result.homecall = homecall_tool.Tool(internal) if result.journal else None
+    result.cards = inline_cards.Tool(internal) if result.journal else None
     result.wardrobe = web_wardrobe.Tool(internal) if result.journal else None
     result.stopover = web_stopover.Tool(internal) if result.journal else None
     result.dusk = tasogare_tool.bind(internal) if result.journal else None
@@ -323,6 +325,7 @@ class Context:
     def __init__(self, store, sid, mid, catalog):
         self.remarks = self.moment = self.skills = self.porch = self.circle = self.watch = self.kitchen = self.stopover = self.wardrobe = self.homecall = self.journal = self.ferry = self.dusk = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
+        self.cards = None
 
     def definitions(self):
         return [{'name': name, 'description': value['plugin']['name'] + ': ' + value['tool']['description'],
@@ -334,6 +337,7 @@ class Context:
                      [tasogare_tool.definition()] if self.dusk else []) + (
                      [night_ferry_tool.definition()] if self.ferry else []) + (
                      [homecall_tool.definition()] if self.homecall else []) + (
+                     [inline_cards.definition()] if self.cards else []) + (
                      [web_wardrobe.definition()] if self.wardrobe else []) + (
                      [web_stopover.definition()] if self.stopover else []) + (
                      [web_kitchen.definition()] if self.kitchen else []) + (
@@ -343,6 +347,10 @@ class Context:
 
     async def invoke(self, name, arguments, *, native_job=None):
         from .web_remark_tool import NAME
+        if name == inline_cards.NAME:
+            if not self.cards:
+                raise McpError('tool_not_selected')
+            return packed(await asyncio.to_thread(self.cards.invoke, arguments, native_job))
         if name == tasogare_tool.NAME:
             if not self.dusk:
                 raise McpError('tool_not_selected')

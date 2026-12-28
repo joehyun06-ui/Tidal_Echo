@@ -327,6 +327,8 @@ class Store:
                     if unknown:
                         facts["upstream_unknown"] = True
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
+                from .inline_cards import publish
+                publish(conn, reply_id, meta, quiet)
                 from .thought_store import seal
                 seal(conn, reply_id, meta)
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))

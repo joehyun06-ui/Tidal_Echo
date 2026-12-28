@@ -200,6 +200,8 @@ def complete_codex_web_generation(
                 "INSERT INTO messages (ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
                 (ts, "out", "reply", text, encoded),
             )
+            from .inline_cards import publish
+            publish(conn, cur.lastrowid, meta, quiet)
             from .thought_store import seal
             seal(conn, cur.lastrowid, meta)
             row = conn.execute(

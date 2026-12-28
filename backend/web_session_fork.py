@@ -149,8 +149,11 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
                             "version_key": rewritten_reply["version_key"], "version_usage": None}
                 if isinstance(original.get("attachments"), list):
                     meta["attachments"] = original["attachments"]
-                conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",
+                copied = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",
                     (ts, row["direction"], row["kind"], text, json.dumps(meta, ensure_ascii=False)))
+                if original.get("interactive_cards"):
+                    from .inline_cards import copy_cards
+                    copy_cards(conn, row["id"], copied.lastrowid, original, meta, rows[-1]["id"])
         try:
             authority.publish_row(new, activate=False)
         except Exception:
