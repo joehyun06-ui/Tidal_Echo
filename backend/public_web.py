@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from datetime import date
 import json
 import re
 import sqlite3
@@ -132,6 +133,27 @@ def definition():
             "required": ["url", "page"]}}
 
 
+def source_details(row):
+    """Only public display fields. Never forward a result object, query, snippet or remote icon."""
+    details = {}
+    title = row.get("title")
+    if isinstance(title, str):
+        title = " ".join(title[:512].split())
+        if title and not re.search(r"[<>\x00-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069]|"
+                                   r"://|(?:token|secret|password|key|signature|session)\s*=|bearer\s", title, re.I):
+            details["title"] = title[:200]
+    stamp = row.get("published_at") or row.get("published_date") or row.get("date")
+    if isinstance(stamp, str) and re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:$|[ T])", stamp):
+        try:
+            details["published_at"] = date.fromisoformat(stamp[:10]).isoformat()
+        except ValueError:
+            pass
+    lines = row.get("total_lines")
+    if type(lines) is int and 0 < lines <= 10_000_000:
+        details["total_lines"] = lines
+    return details
+
+
 def bind(path, sid, mid):
     from .engawa import _trusted
     from .web_handoff import selected
@@ -191,9 +213,17 @@ class Turn:
     def mark(self, activity, duration=20):
         self.activity, self.until = activity, time.monotonic() + duration
 
-    def source(self, url, kind):
-        if len(self.sources) < 10 and not any(x["url"] == url for x in self.sources):
-            self.sources.append({"url": url, "kind": kind})
+    def source(self, url, kind, details=None):
+        # A later page read can supply a missing title even after ten results.
+        row = next((x for x in self.sources if x["url"] == url), None)
+        if row is None:
+            if len(self.sources) >= 10:
+                return
+            row = {"url": url, "kind": kind}
+            self.sources.append(row)
+        if details:
+            for key, value in source_details(details).items():
+                row.setdefault(key, value)
 
     def receive(self, method, params):
         if not self.thread or self.thread != params.get("threadId") or not self.native:
@@ -216,7 +246,7 @@ class Turn:
             if isinstance(item.get("results"), list):
                 for entry in item["results"][:10]:
                     if isinstance(entry, dict) and (link := public(entry.get("url"))):
-                        self.source(link, "result")
+                        self.source(link, "result", entry)
                         self.allowed.add(link)
 
     def finish(self, job, answer):
@@ -287,7 +317,10 @@ class Turn:
             start = (page-1)*PAGE
             if start >= len(doc["text"]):
                 return {**fail, "status": "end_of_article"}
-            self.source(doc["url"], "read")
+            self.source(doc["url"], "read", {
+                "title": doc.get("title"),
+                "total_lines": None if doc.get("truncated") else len(doc["text"].splitlines()),
+            })
             return {**doc, "status": "success", "page": page, "text": doc["text"][start:start+PAGE],
                     "has_more": len(doc["text"]) > start+PAGE, "untrusted_external_content": True}
         except Exception:
@@ -310,5 +343,6 @@ def validated_sources(rows):
         else:
             continue
         if link and link == url:
-            result.append(dict(kind=kind, url=link))
+            details = source_details(row) if kind in ("read", "native", "result") else {}
+            result.append(dict(kind=kind, url=link, **details))
     return result

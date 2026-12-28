@@ -75,7 +75,33 @@ class PublicReader(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get.await_count,1)
             self.assertEqual((await self.read(True))["status"], "unavailable")
             self.assertEqual((await self.read(3))["status"], "end_of_article")
-            self.assertEqual(self.reader.finish(self.job, ""),[dict(url=self.url,kind="read")])
+            self.assertEqual(self.reader.finish(self.job, ""),[
+                dict(url=self.url,kind="read",title="安全标题",total_lines=len((first["text"]+second["text"]).splitlines()))])
+
+    def test_public_result_allowlist_and_enrichment_at_limit(self):
+        entries = [dict(url=self.url, title="  番茄\n 做法 ", published_date="2026-12-18T09:01:00Z",
+                        query="private", snippet="private", favicon="https://pixel.example/")]
+        entries.extend(dict(url=f"https://news.example/{n}") for n in range(10))
+        self.reader.receive("item/completed", dict(threadId="test",turnId="t",item=dict(
+            type="webSearch",action=dict(type="search"),results=entries)))
+        self.reader.source(self.url,"read",dict(title="duplicate",total_lines=42))
+        rows = self.reader.finish(self.job,"")
+        self.assertEqual(len(rows),10)
+        self.assertEqual(rows[0],dict(url=self.url,kind="result",title="番茄 做法",
+                                      published_at="2026-12-18",total_lines=42))
+        self.assertEqual(web.validated_sources(rows),rows)
+        self.assertNotIn("private",str(rows))
+
+    def test_invalid_or_private_details_leave_plain_links(self):
+        plain = dict(url=self.url,kind="result")
+        for bad in ["<script>", "hello\u202eevil", "https://test.example", "token=private", {}, None]:
+            row = dict(plain,title=bad,query="private",published_at="2026-02-31",total_lines=True)
+            self.assertEqual(web.validated_sources([row]),[plain])
+        for n in [-1,0,1.5,"12",10_000_001]:
+            self.assertEqual(web.source_details({"total_lines":n}),{})
+        self.assertEqual(len(web.source_details({"title":"文"*800})["title"]),200)
+        self.assertEqual(web.validated_sources([dict(plain,kind="citation",title="model text")]),
+                         [dict(plain,kind="citation")])
 
     def test_input_safety_and_github(self):
         for url in ("file:///a","http://example.org","https://example.org:80","https://localhost","https://user:p@example.com",
