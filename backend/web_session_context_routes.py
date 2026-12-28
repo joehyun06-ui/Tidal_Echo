@@ -127,6 +127,8 @@ def install_relay(relay):
         web_memo.install(relay)
         from . import web_kitchen
         web_kitchen.install(relay)
+        from . import web_dossier
+        web_dossier.install(relay)
         from . import web_stopover
         web_stopover.install(relay)
         from . import web_wardrobe

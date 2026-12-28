@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 from . import inline_cards
 from . import engawa, web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
-from . import homecall_tool, night_ferry_tool, tasogare_tool, web_circle, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
+from . import homecall_tool, night_ferry_tool, tasogare_tool, web_circle, web_dossier, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
 from . import web_mcp_permissions as permissions
 from .web_mcp_transports import registered
@@ -266,6 +266,7 @@ def prepare(path, sid, mid, *, store=None):
     result.circle = web_circle.bind(internal)
     result.watch = web_watch.bind(internal)
     result.journal = web_journal.bind(internal)
+    result.dossier = web_dossier.Tool(internal) if result.journal else None
     result.kitchen = web_kitchen.Tool(internal) if result.journal else None
     result.homecall = homecall_tool.Tool(internal) if result.journal else None
     result.cards = inline_cards.Tool(internal) if result.journal else None
@@ -325,6 +326,7 @@ class Context:
     def __init__(self, store, sid, mid, catalog):
         self.remarks = self.moment = self.skills = self.porch = self.circle = self.watch = self.kitchen = self.stopover = self.wardrobe = self.homecall = self.journal = self.ferry = self.dusk = None
         self.store, self.sid, self.mid, self.catalog = store, sid, mid, catalog
+        self.dossier = None
         self.cards = None
 
     def definitions(self):
@@ -340,6 +342,7 @@ class Context:
                      [inline_cards.definition()] if self.cards else []) + (
                      [web_wardrobe.definition()] if self.wardrobe else []) + (
                      [web_stopover.definition()] if self.stopover else []) + (
+                     [web_dossier.definition()] if self.dossier else []) + (
                      [web_kitchen.definition()] if self.kitchen else []) + (
                      [web_journal.definition()] if self.journal else []) + (
                      [self.skills.definition()] if self.skills else []) + (
@@ -371,6 +374,10 @@ class Context:
             if not self.stopover:
                 raise McpError('tool_not_selected')
             return packed(await asyncio.to_thread(self.stopover.invoke, arguments, native_job))
+        if name == web_dossier.NAME:
+            if not self.dossier:
+                raise McpError('tool_not_selected')
+            return packed(await asyncio.to_thread(self.dossier.invoke, arguments, native_job))
         if name == web_kitchen.NAME:
             if not self.kitchen:
                 raise McpError('tool_not_selected')

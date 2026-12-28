@@ -149,6 +149,8 @@ def save(path, row, **changes):
         if "token" in changes:
             changes["chat_enabled"] = 0
             replies.clear(db)
+            from . import web_dossier
+            web_dossier.disconnect(db)
             from .web_calls import disconnect
             disconnect(db)
         db.execute(
