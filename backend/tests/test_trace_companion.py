@@ -149,6 +149,26 @@ class CompanionTests(IsolatedAsyncioTestCase):
             trace_outcomes(db,"a",[row])
             self.assertNotIn("trace_info",facts)
 
+    async def test_search_can_share_one_reply_without_scoring_the_query(self):
+        query = "帮我搜索我很难过这首诗"
+        natural = await self.run_turn(query)
+        self.assertFalse(natural.hint)
+        natural.writer.assert_not_awaited()
+        self.select()
+        for i, msg in enumerate((query, "查一下新闻", "查询车次", "请查一下天气怎么样")):
+            result = await self.run_turn(msg, sid="lookup" + str(i))
+            self.assertIn("<gt-heart>", result.hint)
+            self.assertIsNotNone(result.thought)
+            self.assertEqual(result.row["level"], "quiet")
+            self.assertEqual(json.loads(result.row["extra"]), [])
+            result.writer.assert_not_awaited()
+            result.scorer.assert_not_awaited()
+        for msg in ("查一下新闻，别写心迹", "搜索新书。先不聊了", "查询车次，晚安", "搜索新闻，别再提了"):
+            result = await self.run_turn(msg)
+            self.assertNotIn("<gt-heart>", result.hint)
+            self.assertIsNone(result.thought)
+        self.assertIsNone((await self.run_turn("查一下新闻", private=True)).row)
+
     async def test_stops_and_no_crossing_privacy_or_sessions(self):
         self.select()
         for msg in ("这次别写心迹","别写心声了","先不聊了","帮我翻译这句话","今天几号","晚安","我不想说了","换个话题","这件事翻篇了","别再提了"):
@@ -220,6 +240,22 @@ class CompanionTests(IsolatedAsyncioTestCase):
         self.assertEqual(split("x < y"), ("x < y", None))
         self.assertEqual(split("<gt-heart>中断",live=True), ("",None))
 
+    def test_unsolicited_tags_are_hidden_without_treating_json_as_a_card(self):
+        from backend.trace_inline import public_reply
+        for raw, expected in (
+            ('<gt-heart>{"voice":"隐藏"}</gt-heart>\n正文', "正文"),
+            ('开头<GT-HEART >隐藏</GT-HEART\n>结尾', "开头结尾"),
+            ('开头<gt-heart>隐藏', "开头"),
+            ('<gt-heart>{"voice":"隐藏"}\n正文', "正文"),
+            ('<gt-heart>隐藏</gt-heart><gt-heart>隐藏</gt-heart>正文', "正文"),
+            ('{"voice":"sample","gain":1}', '{"voice":"sample","gain":1}'),
+            ('x < y，<article>正文</article>', 'x < y，<article>正文</article>'),
+        ):
+            with self.subTest(raw=raw):
+                for end in range(len(raw)+1):
+                    self.assertTrue(expected.startswith(public_reply(raw[:end], live=True)))
+                self.assertEqual(public_reply(raw), expected)
+
     async def test_invalid_framing_drops_card_never_reissues(self):
         self.select()
         data = '{"voice":"我的心迹"}'
@@ -271,7 +307,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
 
     async def test_tool_round_history_does_not_resend_card(self):
         from backend.api_mcp_model import run
-        for responses in (True, False):
+        for responses, inline in ((True, True), (False, True), (True, False), (False, False)):
             calls = []
             async def trip(legacy, route, history, defs, emit, *, responses):
                 calls.append(str(history))
@@ -287,7 +323,7 @@ class CompanionTests(IsolatedAsyncioTestCase):
             with patch("backend.api_mcp_model.round_trip", new=trip):
                 result = await run(SimpleNamespace(_uses_responses_api=lambda _: responses, LOOP_ASSISTANT_MAX_CHARS=4096),
                     {"model":"fixture"}, [], SimpleNamespace(definitions=lambda: [], invoke=AsyncMock(return_value="ok")),
-                    AsyncMock(), inline=True)
+                    AsyncMock(), inline=inline)
             self.assertEqual(result["outcome"], "success")
             self.assertEqual(len(calls), 2)
             self.assertNotIn("不回传", calls[-1])

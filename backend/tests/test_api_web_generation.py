@@ -43,6 +43,25 @@ class ApiWebGenerationTest(unittest.IsolatedAsyncioTestCase):
     async def drain(self):
         if self.runtime.tasks: await asyncio.gather(*list(self.runtime.tasks.values()))
 
+    async def test_plain_stream_drops_unrequested_heart_before_sse_and_storage(self):
+        async def provider(messages, **options):
+            self.assertNotIn("<gt-heart>", str(messages))
+            raw = '<gt-heart>{"voice":"不能进正文"}</gt-heart>\n答案'
+            for character in raw:
+                await options["progress_sink"](character)
+            return {"outcome": "success", "text": raw, "model": "fixture"}
+        self.legacy.run_model = AsyncMock(side_effect=provider)
+        row = self.accept(text="今天几号")
+        await self.ingest(row)
+        await self.drain()
+        self.legacy.run_model.assert_awaited_once()
+        deltas = [c.args[0] for c in self.legacy.relay_out.await_args_list if c.args[0]["type"] == "reply_delta"]
+        self.assertEqual([d["text"] for d in deltas], ["答", "答案"])
+        self.assertEqual("".join(d["delta"] for d in deltas), "答案")
+        msg = self.runtime.store.notification("a", row["id"])["message"]
+        self.assertEqual(msg["text"], "答案")
+        self.assertNotIn("thought_id", msg["meta"])
+
     async def test_scoped_history_keeps_pure_images_and_branch_captions_in_order(self):
         image = b"\x89PNG\r\n\x1a\n" + bytes(32)
         path = self.path.parent / "att-abcdefghijklmn.png"

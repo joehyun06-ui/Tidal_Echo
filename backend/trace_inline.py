@@ -19,12 +19,19 @@ from .trace_state import AXES
 
 OPEN = '<gt-heart>'
 CLOSE = '</gt-heart>'
-TAGS = re.compile(r'</?gt-heart[ \t]{0,8}>', re.I)
+TAGS = re.compile(r'</?gt-heart\s*>', re.I)
 BARE = re.compile(r'^\s*(?:```(?:json)?\s*)?\{\s*"voice"\s*:', re.I)
 MAX_HEADER = 4096
 
 
-def split(raw: str, *, live=False):
+def public_reply(raw: str, *, live=False) -> str:
+    """Discard unsolicited reserved frames. Ordinary voice JSON is user content."""
+    if '<' not in raw and not (live and raw.lstrip().startswith('`')):
+        return raw
+    return split(raw, live=live, tagged_only=True)[0]
+
+
+def split(raw: str, *, live=False, tagged_only=False):
     """Return visible body and at most one candidate. Retain split delimiters.
 
     Untagged answers are ordinary answers. A missing close never authorizes
@@ -40,7 +47,7 @@ def split(raw: str, *, live=False):
             if any(starter.startswith(compact) for starter in
                    ('{"voice":', '```{"voice":', '```json{"voice":', '```json<gt-heart>', '```<gt-heart>')):
                 return "", None
-        if BARE.match(raw):
+        if not tagged_only and BARE.match(raw):
             head = head[head.index("{"):]
             try:
                 _, end = json.JSONDecoder().raw_decode(head[:MAX_HEADER])
@@ -73,9 +80,9 @@ def split(raw: str, *, live=False):
             count += 2
     if not depth:
         tail = raw[cursor:]
-        pos = tail.rfind('<', max(0, len(tail) - len(CLOSE) - 8))
+        pos = tail.rfind('<')
         if pos >= 0 and (live or tail[pos:].lower().startswith(('<gt-', '</gt-'))):
-            fragment = tail[pos:].lower().rstrip(' \t')
+            fragment = tail[pos:].rstrip().lower()
             if OPEN.startswith(fragment) or CLOSE.startswith(fragment):
                 tail = tail[:pos]
         pieces.append(tail)

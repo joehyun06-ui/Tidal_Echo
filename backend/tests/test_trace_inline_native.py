@@ -129,6 +129,44 @@ class NativeCompanionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered["assistant_message_id"], job["assistant_message_id"])
         self.assertEqual(len(observed), 1)
 
+    async def test_native_lookup_and_unsolicited_header_after_opt_out(self):
+        sid, requests = "lookup", []
+        def respond(request, n, reply):
+            requests.append(request)
+            reply["phase"] = "final_answer"
+            reply["content"][0]["text"] = '<gt-heart>{"voice":"我想起窗台的灯。"}</gt-heart>\n正文' + str(n)
+            return reply
+
+        _, observed, send = await self.start_companion(sid, respond)
+        trace_preferences.preference(self.relay, dict(mode="companion", revision=0))
+        for n, question in enumerate(("查一下今年的新闻", "搜索新书，别写心迹"), 1):
+            mid = await send(question)
+            with closing(store.connect(self.db)) as jobs:
+                job = jobs.execute("SELECT * FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,)).fetchone()
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["thread_attempt_id"].startswith("joint:"), n == 1)
+            self.assertEqual([t.get("external_web_access") for t in requests[-1]["tools"]
+                              if t["type"] == "web_search"], [True])
+            with closing(sqlite3.connect(self.relay)) as db:
+                text, raw = db.execute("SELECT text,meta FROM messages WHERE id=?",
+                                       (job["assistant_message_id"],)).fetchone()
+            self.assertEqual(text, "正文" + str(n))
+            self.assertEqual("thought_id" in json.loads(raw), n == 1)
+        self.assertEqual(len(observed), 2)
+
+    def test_plain_progress_filters_partial_tags(self):
+        progress = ReplyProgress()
+        job = dict(thread_id="parent", turn_id="turn", thread_attempt_id="attempt-1",
+                   api_session="session", generation_id="gen", canonical_message_id=1, created_at="now")
+        base = dict(threadId="parent", turnId="turn")
+        progress.receive("item/started", dict(**base, item=dict(id="id", type="agentMessage", text="")))
+        for c in '<gt-heart>{"voice":"不能进正文"}</gt-heart>\n正文':
+            progress.receive("item/agentMessage/delta", dict(**base, itemId="id", delta=c))
+            visible = progress.snapshot(job)
+            if visible:
+                self.assertIn(visible["text"], ("正", "正文"))
+        self.assertEqual(progress.snapshot(job)["text"], "正文")
+
     def test_progress_splits_partial_tags_before_any_snapshot(self):
         progress = ReplyProgress()
         job = dict(thread_id="child", turn_id="turn", thread_attempt_id="joint:parent",

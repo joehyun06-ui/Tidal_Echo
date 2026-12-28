@@ -123,11 +123,19 @@ def quiet_signals(text):
     return tuple(key for key, pattern in SOFT if pattern.search(text))[:2]
 
 
-def companion_plan(plan, text):
+SEARCH_REQUEST = re.compile(r'^(?:请|麻烦|帮我|你帮我|能不能帮我|可以帮我)?(?:查询|查一下|搜索)')
+
+
+def companion_plan(plan, text, raw):
+    # clean() intentionally excludes task wording from emotion scoring.
+    # Restore the opportunity to write, never the query as evidence of a feeling.
+    search = SEARCH_REQUEST.match(raw.strip())
+    if BOUNDARY.search(text) or (search and (BOUNDARY.search(raw) or STOP.search(raw) or DONE.search(raw))):
+        return replace(plan, call=False, reason='stop', action='respect', phase=0, tier=0, allowed=('respect',))
+    if search and not text and plan.reason == 'excluded' and not plan.action:
+        return replace(plan, call=True, reason='companion', phase=0)
     if plan.reason in ('stop', 'closed', 'excluded', 'rest'):
         return plan
-    if BOUNDARY.search(text):
-        return replace(plan, call=False, reason='stop', action='respect', phase=0, tier=0, allowed=('respect',))
     # Silence in the old frequency policy is not a veto on an ordinary chat.
     if not plan.call:
         return replace(plan, call=True, reason='companion')
@@ -156,7 +164,7 @@ async def prepare(path, sid, mid, provider, persona, write, scorer, *, single_pa
     state, plans, _ = await asyncio.to_thread(journal.replay, events, extra, thresholds)
     plan = plans[-1]
     if companion:
-        plan = companion_plan(plan, text)
+        plan = companion_plan(plan, text, events[-1].text)
         if not plan.call:
             status = 'excluded'
     elif plan.source == mid and plan.active in why and plan.active in plan.hits:

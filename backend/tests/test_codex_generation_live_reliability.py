@@ -105,6 +105,16 @@ class ReliableGenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
             turn_timeout_seconds=1,
         )
 
+    async def test_heart_only_result_does_not_leave_callback_pending(self):
+        await self.inbox.on_event(RichGenerationNotification(
+            method="turn/completed", thread_id="thr-1", turn_id="turn-1", terminal=True,
+            turn_status="completed", final_answer='<gt-heart>{"voice":"不入库"}</gt-heart>', usage=None))
+        await self.worker().run_once()
+        job = store.get_job(self.store_path, self.job["id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["error_category"], "codex_generation_empty_response")
+        self.assertFalse(self.callbacks)
+
     async def test_completed_notification_delivers_without_history_round_trip(self):
         await self.inbox.on_event(RichGenerationNotification(
             method="turn/completed",

@@ -472,7 +472,7 @@ class ApiWebRuntime:
 
     async def _run(self, sid, mid, text):
         gid = f"api-gen-{mid}"
-        from .trace_inline import Inline, split
+        from .trace_inline import Inline, public_reply, split
         from .private_inline import Joint, project, prepare
         inline = diary = None
         raw_stream = ''
@@ -489,14 +489,15 @@ class ApiWebRuntime:
 
         async def sink(chunk):
             nonlocal partial, raw_stream
-            if inline:
-                raw_stream = (raw_stream + chunk)[:MAX_TEXT]
-                safe = diary.public(project(raw_stream, live=True)[0], live=True) if diary else raw_stream
-                visible = split(safe, live=True)[0]
-                if not visible.startswith(partial) or len(visible) == len(partial):
-                    return
-                chunk = visible[len(partial):]
-            partial = (partial + chunk)[:MAX_TEXT]
+            raw_stream = (raw_stream + chunk)[:MAX_TEXT]
+            safe = diary.public(project(raw_stream, live=True)[0], live=True) if diary else raw_stream
+            visible = split(safe, live=True)[0] if inline else public_reply(safe, live=True)
+            if not partial and not visible.strip():
+                return
+            if not visible.startswith(partial) or len(visible) == len(partial):
+                return
+            chunk = visible[len(partial):]
+            partial = visible
             await publish(chunk)
 
         def on_tool_route(route):
@@ -599,8 +600,8 @@ class ApiWebRuntime:
                     if out.get("cache_complete") is False:
                         api["cache_complete"] = False
                     answer = (out.get("text") or '') if success else partial
-                    if inline and success:
-                        answer = await asyncio.to_thread(inline.finish, answer)
+                    if success:
+                        answer = await asyncio.to_thread(inline.finish, answer) if inline else public_reply(answer)
                         if not answer.strip():
                             success = False
                             answer = partial

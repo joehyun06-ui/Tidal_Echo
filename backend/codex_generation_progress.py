@@ -98,6 +98,11 @@ class ReplyProgress:
             text = split(text, live=True)[0]
             if not text:
                 return None
+        elif text:
+            from .trace_inline import public_reply
+            text = public_reply(text, live=True)
+            if not text:
+                return None
         return {
             "type": "reply_snapshot", "provider": "codex",
             "api_session": job["api_session"], "generation_id": job["generation_id"],

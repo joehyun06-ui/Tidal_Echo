@@ -61,6 +61,15 @@ class CodexWebCompletionTest(unittest.TestCase):
         self.assertEqual(msg["meta"]["codex_callback_identity"], "codex-callback-1")
         self.assertEqual(msg["meta"]["reply_to"], "41")
 
+    def test_plain_callback_does_not_save_or_bind_a_stray_heart(self):
+        header = '<gt-heart>{"voice":"不入库"}</gt-heart>'
+        with self.assertRaises(codex_web_completion.CodexWebCompletionError):
+            self.complete(text=header)
+        reply = self.complete(text=header + "\n答案")["message"]
+        self.assertEqual(reply["text"], "答案")
+        self.assertNotIn("thought_id", reply["meta"])
+        self.assertTrue(self.complete(text="答案")["duplicate"])
+
     def test_web_sources_are_bounded_and_frozen_on_first_completion(self):
         expected = {"kind":"read","url":"https://docs.example/read"}
         result = self.complete(web_sources=[{**expected,"query":"private"},

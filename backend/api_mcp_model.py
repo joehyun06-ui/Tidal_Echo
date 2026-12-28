@@ -200,6 +200,11 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
 async def run(legacy, route, messages, context, sink, *, before_call=None, inline=False, terminal_only=False):
     from .web_context_budget import usage_fields
     from .private_inline import Joint, private_arguments, project
+    from .trace_inline import public_reply, split
+
+    def visible(value):
+        return split(value)[0] if inline else public_reply(value)
+
     diary = isinstance(inline, Joint)
     responses = legacy._uses_responses_api(route)
     history, all_text, usage, seen, reports, requests = list(messages), '', {}, set(), 0, 0
@@ -257,17 +262,17 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
                     raise McpError('invalid_model_tools')
             if before_call:
                 before_call()
-            if inline:
-                # Keep the original tool calls. Never feed a premature card back
-                # as assistant prose when the model asks to use a tool.
-                from .trace_inline import split
-                if responses:
-                    for item in output:
-                        if item.get("type") == "message" and item.get("role") == "assistant":
-                            body = split("".join(p.get("text", "") for p in item["content"]))[0]
+            # Keep tool calls intact, but never re-send a premature heart
+            # as assistant prose, even if this turn didn't request one.
+            if responses:
+                for item in output:
+                    if item.get("type") == "message" and item.get("role") == "assistant":
+                        original = "".join(p.get("text", "") for p in item.get("content", []))
+                        body = visible(original)
+                        if inline or body != original:
                             item["content"] = [{"type": "output_text", "text": body}]
-                elif output.get("content"):
-                    output["content"] = split(output["content"])[0] or None
+            elif output.get("content"):
+                output["content"] = visible(output["content"]) or None
             history.extend(output if responses else [output])
             tool_images = []
             for cid, name, arguments in calls:

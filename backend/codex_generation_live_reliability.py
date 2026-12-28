@@ -115,6 +115,14 @@ class ReliableCodexGenerationWorker(CodexGenerationWorker):
         usage: Mapping[str, int] | None,
         session: Mapping[str, object],
     ) -> None:
+        # Both a direct terminal notification and recovery from a durable
+        # turn come here. Strip unexpected frames before collecting citations.
+        from .trace_inline import public_reply
+        answer = public_reply(answer)
+        if not answer.strip():
+            store.mark_failed(self.store_path, job_id=int(job["id"]), category="codex_generation_empty_response")
+            await self._unsubscribe(session)
+            return
         try:
             assistant_message_id = await _maybe_await(
                 self.completion_callback({**job, "model": session.get("model")}, answer, usage)

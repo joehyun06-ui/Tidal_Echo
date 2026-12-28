@@ -114,6 +114,10 @@ def complete_codex_web_generation(
         raise CodexWebCompletionError("codex_web_completion_status_invalid")
     if not isinstance(text, str) or not text or len(text) > MAX_TEXT_CHARS:
         raise CodexWebCompletionError("codex_web_completion_text_invalid")
+    from .trace_inline import public_reply
+    text = public_reply(text)
+    if not text.strip():
+        raise CodexWebCompletionError("codex_web_completion_text_invalid")
     if not isinstance(ts, str) or not ts or len(ts) > 64:
         raise CodexWebCompletionError("codex_web_completion_timestamp_invalid")
     if usage is not None:
