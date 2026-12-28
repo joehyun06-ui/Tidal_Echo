@@ -82,6 +82,8 @@ def build_completion_callback(legacy):
             "codex_callback_identity": str(job["callback_identity"]),
         }
         payload["turn_timing"] = {k: job.get(k) for k in ("model", "created_at", "updated_at")}
+        if job.get("web_sources"):
+            payload["web_sources"] = job["web_sources"]
         if usage:
             payload["usage"] = dict(usage)
         ok, body, uncertain = await legacy.relay_out(payload)

@@ -127,4 +127,9 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tts.await_count, 1)
         self.assertNotIn(KEY, str(requests))
         self.assertNotIn(CFG["voice_id"], str(requests))
-        self.assertEqual([len(q["tools"]) for q in requests], [3] * len(requests))
+        for request in requests:
+            tools = request["tools"]
+            self.assertEqual(len(tools), 4)
+            self.assertEqual({t["name"] for t in tools if t["type"] == "function"},
+                             {"guiting_plugin_list", "guiting_plugin_call", "relationship_set_user_remark"})
+            self.assertEqual([t.get("external_web_access") for t in tools if t["type"] == "web_search"], [True])

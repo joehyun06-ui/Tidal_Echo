@@ -11,7 +11,7 @@ from pathlib import Path
 import unicodedata
 
 from fastapi import Request
-from . import chat_rhythm as rhythm, web_life_time as clocks
+from . import chat_rhythm as rhythm, web_life_time as clocks, public_web
 from . import web_handoff as windows, web_private_room as room, pending_thoughts, daybook
 from .web_world_routes import body_of, run
 from .web_worlds import SID, check, keys, number
@@ -98,7 +98,9 @@ def settings(path, q):
         v = state(db, sid)
         if op == "input":
             return rhythm.signal(db, sid, q)
-        if op in rhythm.OPTIONS:
+        if op == "web_search":
+            public_web.change(db, sid, q)
+        elif op in rhythm.OPTIONS:
             rhythm.change(db, sid, q)
         elif op in clocks.OPTIONS:
             clocks.change(db, sid, q)
@@ -117,6 +119,7 @@ def settings(path, q):
                 rhythm.cancel(db, sid)
         v["rhythm"] = rhythm.state(db, sid)
         v["time_sense"] = clocks.panel(db, sid)
+        v["web_search"] = public_web.setting(db, sid)
         anchor = v.pop("anchor")
         return dict(**v, pending=newest(db,sid,anchor))
 

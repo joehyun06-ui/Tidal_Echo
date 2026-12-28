@@ -61,6 +61,14 @@ class CodexWebCompletionTest(unittest.TestCase):
         self.assertEqual(msg["meta"]["codex_callback_identity"], "codex-callback-1")
         self.assertEqual(msg["meta"]["reply_to"], "41")
 
+    def test_web_sources_are_bounded_and_frozen_on_first_completion(self):
+        expected = {"kind":"read","url":"https://docs.example/read"}
+        result = self.complete(web_sources=[{**expected,"query":"private"},
+            {"kind":"read","url":"https://docs.example/?token=x"}, {"kind":"read","url":"javascript:alert(1)"}])
+        self.assertEqual(result["message"]["meta"]["web_sources"], [expected])
+        duplicate = self.complete(web_sources=[{"kind":"read","url":"https://other.example/"}])
+        self.assertEqual(duplicate["message"]["meta"]["web_sources"],[expected])
+
     def test_process_is_frozen_on_first_completion(self):
         with sqlite3.connect(self.path) as conn:
             conn.execute("CREATE TABLE web_context_observations(session_id,payload)")

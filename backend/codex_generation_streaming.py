@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import hashlib
 import uuid
 from collections import OrderedDict
@@ -76,6 +77,11 @@ class GenerationControls:
                     model = override["model"]
             except Exception:
                 model = None
+        web = getattr(getattr(self, "chat_mcp", None), "web", None)
+        if (status == "running" and web and web.sid == api_session and web.mid == job["canonical_message_id"]
+                and web.thread and web.thread == job.get("thread_id") and web.turn in (None, job.get("turn_id"))
+                and web.activity and time.monotonic() < web.until):
+            generation["web_activity"] = web.activity
         generation.update(timing(model, job["created_at"], job["updated_at"] if terminal else None))
         return {
             "ok": True, "contract_version": 1, "api_session": api_session,
@@ -202,6 +208,9 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
 
     def _on_progress(self, method, params):
         self.progress.receive(method, params)
+        web = getattr(getattr(self, "chat_mcp", None), "web", None)
+        if web and not self.chat_mcp.stopping and method in ("item/started", "item/completed") and isinstance(params, dict):
+            web.receive(method, params)
 
     def _on_ledger_usage(self, method, params):
         try:

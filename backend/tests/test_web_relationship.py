@@ -592,7 +592,11 @@ class NativeRemarkWireTests(unittest.IsolatedAsyncioTestCase):
             sent = requests[start]
             if legacy:
                 self.assertIn("原窗的第一条消息", str(sent["input"]))
-            names = {x.get("name") for x in sent["tools"]}
+            search = [x for x in sent["tools"] if x["type"] == "web_search"]
+            self.assertEqual(len(search), 1)
+            self.assertIs(search[0]["external_web_access"], True)
+            self.assertEqual(len(sent["tools"]), 3 if bridge else 4)
+            names = {x.get("name") for x in sent["tools"] if x["type"] == "function"}
             self.assertEqual(names, {"guiting_plugin_list", "guiting_plugin_call"} | (set() if bridge else {tool.NAME}))
             self.assertNotIn(rid, str(sent["tools"]))
             guide = [m for m in sent["input"] if m.get("role") == "developer" and "guiting_remarks" in str(m)]
