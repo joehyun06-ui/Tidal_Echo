@@ -117,6 +117,94 @@ class Keepsakes(unittest.TestCase):
                                                   act(core, "edit", fields={"text":"走远了"})]))
         self.assertCountEqual(results, [core["id"], "changed"])
 
+    def test_quote_current_revision_and_unavailable_sources(self):
+        import hashlib
+        from backend import web_workspace as desk
+        with desk.transaction(self.path) as (db, scope):
+            db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY,text,meta)")
+            db.execute("INSERT INTO messages VALUES(7,?,?)", ("🌙 estuary", dump(dict(api_session="branch"))))
+            db.execute("CREATE TABLE web_message_versions(version_id,root_id)")
+            db.execute("INSERT INTO web_message_versions VALUES('branch','root')")
+        digest = hashlib.sha256("🌙 estuary".encode()).hexdigest()
+        key = dump(["branch",7,digest,3,10])
+        source = dict(sessionId="branch", conversationId="root", messageId=7, textHash=digest,
+                      range=dict(start=3,end=10))
+        ref = dict(title="词表", savedAt=DATE, version=1, role="human", text="estuary", messageAt="",
+                   source=source, id=key, hasAttachments=False)
+        item = dict(entry(), text="", source_id="source-7", source_ids=["source-7"],
+                    source=dict(kind="favorite",id=key,reference=ref))
+        self.save(create(item))
+        req = dict(id=item["id"], revision=item["revision"], sid="target", mode="quote")
+        self.assertEqual(k.resolve(self.path, req)["text"], "estuary")
+        with desk.transaction(self.path) as (db, _):
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_deleted',1)")
+        with self.assertRaises(Error): k.resolve(self.path, req)
+        for level in ("core", "sealed","protected"):
+            manual = entry(level)
+            self.save(create(manual))
+            body = dict(req,id=manual["id"],revision=manual["revision"])
+            if level == "core":
+                self.assertEqual(k.resolve(self.path,body)["text"],manual["text"])
+                self.save(act(manual,"level",level="protected"))
+            with self.assertRaises(Error): k.resolve(self.path,body)
+
+    def test_project_file_version_and_chat_grant(self):
+        import hashlib
+        from backend import web_workspace as desk
+        text = "estuary,河口"
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        pid, fid = desk.new_id(), desk.new_id()
+        with desk.transaction(self.path) as (db, scope):
+            db.execute("INSERT INTO desk_projects VALUES(?,?,?,?,?,?)", (scope,pid,"甲","",1,1))
+            db.execute("INSERT INTO desk_files VALUES(?,?,?,?,?,?,?)",
+                       (pid,fid,"test.csv","test.csv","owner",text.encode(),1))
+            desk.grant(db,scope,pid,"target","",True)
+            token = desk.access(db,scope,"target")["token"]
+            db.execute("INSERT INTO desk_chat_scope VALUES(?,?)",(token,dump(dict(files=[fid],tree=[],photos=[]))))
+        key = dump([pid,fid,1,digest])
+        item = dict(entry(), text=text, source_id=key, source_ids=[key],
+                    source=dict(kind="project",id=key,file=fid,project=pid,updated=1,hash=digest,name="test.csv"))
+        self.save(create(item))
+        req = dict(id=item["id"],revision=item["revision"],sid="target",mode="quote")
+        self.assertEqual(k.resolve(self.path,req)["text"],text)
+        with self.assertRaises(Error): k.resolve(self.path,dict(req,sid="other"))
+        with desk.transaction(self.path) as (db, scope):
+            desk.grant(db,scope,pid,"target",token,False)
+        with self.assertRaises(Error): k.resolve(self.path,req)
+        with desk.transaction(self.path) as (db, _):
+            db.execute("UPDATE desk_files SET updated=2")
+        with self.assertRaises(Error): k.resolve(self.path,dict(req,mode="source"))
+
+    def test_quote_check_inside_message_transaction(self):
+        from backend import web_workspace as desk, web_model_routing as route, web_turn_sources
+        item = entry("core")
+        item["note"] = "do not send this private note"
+        self.save(create(item))
+        handle = dict(id=item["id"], revision=item["revision"], space="chapel")
+        meta = dict(_keepsake=handle, channel="web", source="relay", api_session="target",
+                    client_request_id=uid(), web_context_v1={"version":2})
+        text = "问题\n\n【引用 · 礼拜堂 · 归途】\n> 沿着河走"
+        for provider in ("api", "codex"):
+            with desk.transaction(self.path) as (db, _):
+                good = route.attach(db,"target",text,meta,provider)
+                self.assertNotIn("_keepsake",good)
+                self.assertNotIn(item["note"],str(good))
+                self.assertEqual(good["keepsake_reference"]["id"],item["id"])
+                if provider == "api":
+                    proof=web_turn_sources.receipt(db,provider,"target",1,good,{"assembled":True})
+                    self.assertIn({"kind":"citation","state":"read"},proof)
+                for bad, first in [(text+"x", meta), (text, dict(meta, group_chat=True)),
+                                   (text, dict(meta, pending_eligible=False)),
+                                   (text, dict(meta, _keepsake=dict(handle,space="deep")))]:
+                    with self.assertRaises(HTTPException) as caught:
+                        route.attach(db,"target",bad,first,provider)
+                    self.assertEqual(caught.exception.status_code,409)
+        self.save(act(item,"level",level="protected"))
+        with desk.transaction(self.path) as (db, _):
+            for provider in ("api","codex"):
+                with self.assertRaises(HTTPException):
+                    route.attach(db,"target",text,meta,provider)
+
     def test_source_references_read_only_and_private(self):
         ids = ["m1", "m2"]
         mem = dict(kind="memory", sessionId="s", conversationId="s", asOf="2026-12-01",

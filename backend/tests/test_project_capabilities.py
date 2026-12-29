@@ -35,10 +35,22 @@ class Projects(unittest.IsolatedAsyncioTestCase):
         alias, = ctx.catalog
         value = dict(ctx.catalog[alias], arguments={"text": "abc"})
         with ctx.store.db() as db:
-            other, _ = caps.chat(db, "b", 1)
+            from backend import web_turn_sources as sources
+            meta = json.loads(db.execute("SELECT meta FROM messages WHERE id=1").fetchone()[0])
+            proof = sources.receipt(db, "api", "a", 1, meta, {"assembled":True})
+            self.assertEqual(next(x for x in proof if x["kind"]=="project_tools")["count"], 1)
+            self.assertIsNone(sources.receipt(db, "api", "b", 1, meta, {"assembled":True}))
+            self.assertEqual(caps.chat(db, "b", 1), ({}, False))
+            db.execute("""INSERT INTO messages SELECT 2,direction,kind,text,ts,json_set(meta,'$.api_session','b')
+                        FROM messages WHERE id=1""")
+            other, _ = caps.chat(db, "b", 2)
             self.assertNotIn(alias, other)
             self.assertEqual(other[next(iter(other))]["tool"]["name"], "text_stats")
-            self.assertIsNone(caps.chat(db, "unrelated", 1))
+            self.assertIsNone(caps.link(db, "unrelated"))
+            for flag in ("whisper","private","ephemeral","group_chat","branch_origin","version_copy","private_room"):
+                db.execute("UPDATE messages SET meta=json_set(meta,?,1) WHERE id=2", ("$."+flag,))
+                self.assertEqual(caps.chat(db,"b",2), ({},False))
+                db.execute("UPDATE messages SET meta=json_remove(meta,?) WHERE id=2", ("$."+flag,))
             self.assertEqual(caps.link(db, "a")[4], a)
         with self.assertRaises(mcp.McpError):
             ctx.store.propose("a", 1, dict(next(iter(other.values())), arguments={"text": "abc"}))
@@ -121,7 +133,8 @@ class Projects(unittest.IsolatedAsyncioTestCase):
             self.assertIn(alias, [x["name"] for x in ctx.external()])
             with self.assertRaises(mcp.McpError):
                 await ctx.invoke(alias, {"command":"test"})
-            with self.assertRaises(mcp.McpError):
-                await ctx.invoke(mcp.LOADER, {"name":"shell_exec"})
+            fallback = json.loads(await ctx.invoke(mcp.LOADER, {"name":"shell_exec"}))
+            self.assertEqual(fallback["status"], "catalog_restored")
+            self.assertFalse(fallback["executed"] or fallback["retry"])
             self.assertNotIn(mcp.LOADER, [x["name"] for x in ctx.external()])
             propose.assert_not_called()

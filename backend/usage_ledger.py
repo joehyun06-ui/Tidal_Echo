@@ -145,6 +145,23 @@ def number(value):
     except InvalidOperation: return None
 
 
+def charge(raw):
+    """Accept only an explicit per-charge receipt, never infer currency from the model."""
+    if not isinstance(raw, dict):
+        return None
+    bill = raw.get("billing")
+    if not isinstance(bill, dict):
+        bill = raw
+    key = bill.get("charge_id") or bill.get("transaction_id")
+    amount = number(str(bill.get("amount", bill.get("cost"))))
+    cc = bill.get("currency")
+    if (not isinstance(key, str) or not key.strip() or len(key) > 240 or amount is None or
+            not isinstance(cc, str) or not re.fullmatch("[A-Z]{3}", cc) or bill.get("estimated")):
+        return None
+    import hashlib
+    return dict(key=hashlib.sha256(key.encode()).hexdigest(), currency=cc, amount=format(abs(amount), "f"))
+
+
 def estimate(normalized, price):
     """Explicit per-request price snapshot; never guess a model's current price."""
     unavailable = {'amount': None, 'savings': None, 'currency': None, 'basis': 'unavailable', 'scope': 'token_only'}
@@ -347,6 +364,8 @@ class Ledger:
         money = estimate(normalized, value.get('price'))
         if not value['usage_complete'] or normalized['issues']: money.update(amount=None,savings=None,basis='unavailable')
         payload = {**value, 'at': timestamp(value.get('at')), 'normalized': normalized, 'cost': money}
+        if mode == 'api' and (bill := charge(value.get('raw_usage'))):
+            payload['bill'] = bill
         # Raw usage is retained once, separately from the normalized projection.
         payload['normalized'] = {k: v for k, v in normalized.items() if k != 'raw'}
         encoded = raw_json(payload)
@@ -358,6 +377,9 @@ class Ledger:
                 if previous[0] != encoded:
                     import hashlib
                     old=json.loads(previous[0])
+                    if 'bill' in payload and 'bill' not in old and previous[0] == raw_json(
+                            {k:v for k,v in payload.items() if k != 'bill'}):
+                        return False
                     if old.get('_retention',{}).get('original_digest')!=hashlib.sha256(encoded.encode()).hexdigest():raise LedgerError('ledger_duplicate_conflict')
                 return False
             retention=conn.execute('SELECT raw_before FROM usage_ledger_storage WHERE mode=?',(mode,)).fetchone()

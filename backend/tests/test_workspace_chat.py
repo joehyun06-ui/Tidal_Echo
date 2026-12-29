@@ -220,6 +220,40 @@ class Chat(unittest.IsolatedAsyncioTestCase):
             run.assert_not_awaited()
         self.assertEqual((await self.post("read"))["current"]["jobs"][0]["state"], "cancelled")
 
+    async def test_private_job_excluded_from_hall_after_revocation(self):
+        from backend import workspace_agent as agent, workspace_rooms as rooms
+        await self.setup_chat()
+        await self.post("hall_settings", title="中庭", profile="窗口专属", preferred="a", extended=True)
+        await self.post("rules", rules="", share=True,learn=True,tools=False)
+        with d.transaction(self.path) as (db,_):
+            agent.post(db, self.pid, "", "me", "message", "中庭专属资料")
+        self.assertTrue((await self.call("develop",prompt="私聊词表",budget=3,tree=[],files=[]))["pending"])
+        await self.decide()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE api_web_generations SET status='completed'")
+        self.model.side_effect=[lab.decision("answer",text="私聊结果")]
+        await self.worker.tick()
+        self.assertEqual((await self.status())["state"], "done")
+        self.assertNotIn("中庭专属资料", str(self.model.call_args))
+        self.assertNotIn("窗口专属", str(self.model.call_args))
+        own=(await self.post("read"))["current"]
+        self.assertIn("私聊词表",str(own["jobs"]))
+        other=(await self.post("read",sid="b"))["current"]
+        self.assertNotIn("私聊词表",str(other))
+        self.assertNotIn("私聊结果",str(other))
+        self.assertTrue(other["jobs"][0]["isolated"])
+        await self.post("seen",409,sid="b",ticket=own["jobs"][0]["ticket"])
+        await self.post("share",token=self.token,enabled=False)
+        current=(await self.post("read"))["current"]
+        self.assertNotIn("私聊词表",str(current))
+        self.assertEqual([e["body"] for e in current["timeline"]],["中庭专属资料"])
+        with d.transaction(self.path) as (db,scope):
+            self.assertNotIn("私聊",str(rooms.history(db,self.pid,"b","api",True)))
+            seq=db.execute("SELECT seq FROM desk_board WHERE body='私聊词表'").fetchone()[0]
+        await self.post("hall_context",404,project=self.pid,seq=seq)
+        results=await self.post("hall_search",range="all",query="私聊",start=0,end=0,before=0)
+        self.assertNotIn("私聊结果",str(results))
+
     async def test_develop_uses_existing_agent_with_repair(self):
         await self.setup_chat()
         self.assertTrue((await self.call("develop", prompt="测试并修复", budget=4, tree=["src/input.csv"], files=[]))["pending"])

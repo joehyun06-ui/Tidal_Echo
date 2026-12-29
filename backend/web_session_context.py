@@ -255,6 +255,9 @@ def finalize_documents(conn, sid, text, meta):
     Two devices can otherwise prepare snapshots concurrently against the same
     last message. Nothing is consumed by an uncommitted input or a replay.
     """
+    if "_keepsake" in meta:
+        from .web_keepsakes import admit as admit_citation
+        meta = admit_citation(conn, sid, text, meta)
     if "_call" in meta:
         from .web_calls import admit
         meta = admit(conn, sid, meta, text)
@@ -266,7 +269,8 @@ def finalize_documents(conn, sid, text, meta):
         raise ContextError("context_snapshot_invalid", 409)
     value = dict(value)
     del value["core_pending"]
-    private = meta.get("private") or meta.get("whisper")
+    from .project_capabilities import restricted
+    private = restricted(meta, sid)
     _freeze_documents(conn, sid, None if private else text, value)
     return {**meta, META_KEY: value}
 

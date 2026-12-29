@@ -12,7 +12,7 @@ from .web_session_context import META_KEY, CURRENT_VERSION
 STATES = ("available", "read", "partial", "unread", "unknown")
 BAD = re.compile(r"sk[-_]|gh[pousr]_|github_pat|bearer|eyJ[A-Za-z0-9_-]{8}|access.?key|api.?key|password|secret|token|密钥|密码|://|[A-Za-z0-9_-]{24}", re.I)
 KINDS = ("file", "tree", "photo", "prompt", "profile", "skill", "world", "field",
-         "lore", "past", "recall", "history", "images", "omitted", "continuity", "memory", "moment")
+         "lore", "past", "recall", "history", "images", "omitted", "continuity", "memory", "moment", "project_tools", "citation")
 TABLE = """CREATE TABLE IF NOT EXISTS web_input_receipts(
   provider TEXT, sid TEXT, mid INTEGER, stamp INTEGER, evidence TEXT, PRIMARY KEY(provider,sid,mid))"""
 ERRORS = (sqlite3.Error, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError, OSError)
@@ -88,6 +88,10 @@ def workspace(db, tool):
         def put(data):
             data.setdefault("grant", opaque(tool.token))
             data.setdefault("files", files)
+            from . import project_capabilities as caps
+            project = caps.chat(db, b.sid, b.mid)
+            if project and project[0]:
+                data.setdefault("project_tools", len(project[0]))
         update(db, (provider(b.store), b.sid, b.mid), put)
     except ERRORS:
         return
@@ -158,8 +162,8 @@ def _contexts(db, context, log, add, assembled):
 
 
 def receipt(db, service, sid, mid, source, details, *, final=False, completed=False):
-    if any(source.get(k) for k in ("web_deleted", "synthetic", "private", "whisper",
-                                   "branch_origin", "version_copy", "autonomous")):
+    from .project_capabilities import restricted
+    if restricted(source, sid) or source.get("synthetic") or source.get("autonomous"):
         return None
     items = []
     def add(kind, state, name="", n=0, excerpt=False):
@@ -182,11 +186,15 @@ def receipt(db, service, sid, mid, source, details, *, final=False, completed=Fa
         if not assembled and not log:
             return None
         if not context.get("world"):
+            if source.get("keepsake_reference"):
+                add("citation", "read" if assembled else "unknown")
             if "files" in log:
                 # A revoked scope must not be replaced by today's project.
                 active = db.execute("SELECT token FROM desk_access WHERE session_id=? AND token IS NOT NULL",
                                     (sid,)).fetchall()
                 if any(opaque(t[0]) == log["grant"] for t in active):
+                    if log.get("project_tools"):
+                        add("project_tools", "available", n=log["project_tools"])
                     for f in log["files"].values():
                         state = f["state"]
                         if state == "available" and final:

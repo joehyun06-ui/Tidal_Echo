@@ -2815,6 +2815,13 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "keepsake" in body:
+        if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
+                or not isinstance(body["keepsake"], dict) or not api_session or attachments or not receipt_meta
+                or not text or any(k in body for k in ("call", "handoff", "chat_batch", "song_gift", "night_pickup"))
+                or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+            raise HTTPException(409, detail="citation_unavailable")
+        receipt_meta["_keepsake"] = body["keepsake"]
     if "night_pickup" in body:
         if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
                 or not isinstance(body["night_pickup"], str) or not api_session or attachments or not receipt_meta

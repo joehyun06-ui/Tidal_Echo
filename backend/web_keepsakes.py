@@ -1,7 +1,8 @@
-"""Explicit placements owned by this single-user relay. No prompt or projection hooks."""
+"""Single-user placements and user-selected citations. No automatic retrieval."""
 import asyncio
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -118,6 +119,17 @@ def validate(item):
         check(key == item["source_id"] and ids == [key] and key.startswith("local:"))
         identity(key[6:])
         string(item["text"], 12000, True)
+    elif src.get("kind") == "project":
+        keys(src, "kind", "id", "project", "file", "name", "updated", "hash")
+        string(src["name"], 90, True)
+        string(item["text"], 60000, True)
+        for field in ("project", "file"):
+            check(isinstance(src[field], str) and re.fullmatch("[0-9a-f]{32}", src[field]))
+        check(number(src["updated"]) > 0)
+        digest(src["hash"])
+        check(key == dump([src["project"], src["file"], src["updated"], src["hash"]])
+              and item["source_id"] == key and ids == [key]
+              and hashlib.sha256(item["text"].encode()).hexdigest() == src["hash"])
     elif src.get("kind") == "favorite":
         keys(src, "kind", "id", "reference")
         check(item["text"] == "")
@@ -248,7 +260,107 @@ def save(path, body):
         return dict(item=item, previous=previous, version=version(db))
 
 
+def resolve(path, data):
+    """Read-only, owner-initiated citation. No model tool and no automatic recall."""
+    with database(path) as db:
+        db.row_factory = sqlite3.Row
+        return _resolve(db, data)
+
+
+def _resolve(db, data):
+    from .project_capabilities import restricted
+    from . import web_worlds as worlds, web_session_context, workspace_chat
+    keys(data, "id", "revision", "sid", "mode")
+    sid, mode = data["sid"], data["mode"]
+    check(isinstance(sid, str) and SID.fullmatch(sid) and mode in ("source", "quote"))
+    identity(data["id"])
+    identity(data["revision"])
+    row = db.execute("SELECT entry FROM web_keepsakes WHERE id=?", (data["id"],)).fetchone()
+    check(row and row[0], "missing", 404)
+    item = json.loads(row[0])
+    check(item["revision"] == data["revision"], "changed", 409)
+    src = item["source"]
+    kind = src["kind"]
+    if mode == "quote":
+        check(item["level"] in (None, "core") and not worlds.bound(db, sid), "unavailable", 403)
+    exists = lambda name: db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone()
+    if kind == "project":
+        check(exists("desk_files") and exists("web_relationship"), "missing", 404)
+        f = db.execute("""SELECT f.name,f.body,f.updated,p.scope FROM desk_files f
+            JOIN desk_projects p ON f.project=p.id JOIN web_relationship r ON r.relationship_id=p.scope
+            WHERE f.project=? AND f.id=?""", (src["project"], src["file"])).fetchone()
+        check(f and f["name"] == src["name"] and f["updated"] == src["updated"] and
+              hashlib.sha256(f["body"]).hexdigest() == src["hash"], "changed", 409)
+        if mode == "quote":
+            link = db.execute("SELECT token FROM desk_access WHERE scope=? AND session_id=? AND project=?",
+                              (f["scope"], sid, src["project"])).fetchone()
+            check(link, "unavailable", 403)
+            grant = workspace_chat.selected(db, link[0]) if exists("desk_chat_scope") else None
+            check(grant is None or src["file"] in grant["files"], "unavailable", 403)
+        return dict(text=item["text"], label=f["name"]+" · "+src["hash"][:10])
+    if kind == "manual":
+        return dict(text=item["text"], label=item["title"])
+    check(kind == "favorite" and src["reference"]["version"] == 1 and exists("messages"), "missing", 404)
+    ref = src["reference"]
+    origin = ref["source"]
+    original = origin["sessionId"]
+    message = db.execute("SELECT text,meta FROM messages WHERE id=?", (origin["messageId"],)).fetchone()
+    check(message and isinstance(message[0], str), "missing", 404)
+    meta = json.loads(message[1] or "{}")
+    check(not restricted(meta, original) and meta.get("api_session") == original and
+          web_session_context.root_id(db, original) == origin["conversationId"] and
+          all(meta.get(k) is None for k in ("web_deleted", "whisper", "private", "private_room"))
+          and (mode == "source" or not (worlds.bound(db, original) or (meta.get(web_session_context.META_KEY) or {}).get("world"))), "unavailable", 403)
+    text = message[0]
+    check(hashlib.sha256(text.encode()).hexdigest() == origin["textHash"], "changed", 409)
+    part = origin["range"]
+    if part:
+        text = text.encode("utf-16-le")[2*part["start"]:2*part["end"]].decode("utf-16-le", "replace")
+    check(text == ref["text"], "changed", 409)
+    return dict(text=text, label=ref["title"]+" · 消息 "+str(origin["messageId"]))
+
+
+def admit(db, sid, text, meta):
+    """Re-check under the message insert lock, including revocations since preview."""
+    from .project_capabilities import restricted
+    from .web_session_context import META_KEY
+    try:
+        handle = meta["_keepsake"]
+        keys(handle, "id", "revision", "space")
+        check(db.in_transaction and not restricted(meta, sid) and not meta.get("attachments")
+              and meta.get("api_session") == sid and meta.get("source") == "relay" and meta.get("channel") == "web"
+              and not (meta.get(META_KEY) or {}).get("world") and meta.get("client_request_id"))
+        item = _resolve(db, dict(id=handle["id"], revision=handle["revision"], mode="quote", sid=sid))
+        space = db.execute("SELECT json_extract(entry,'$.space') FROM web_keepsakes WHERE id=?",
+                           (handle["id"],)).fetchone()[0]
+        check(space == handle["space"])
+        name = {"deep": "深度收藏", "chapel": "礼拜堂"}[space]
+        title = re.sub(r"[\r\n]", " ", item["label"])
+        quote = "\n\n【引用 · " + name + " · " + title + "】\n" + "\n".join(
+            "> " + line for line in item["text"].split("\n"))
+        check(text.endswith(quote.rstrip()) and text[:-len(quote.rstrip())].strip())
+        string(text, 12000, True)
+    except (KeyError, ValueError, TypeError, AttributeError, sqlite3.Error, IndexError):
+        raise HTTPException(409, detail="citation_unavailable") from None
+    result = dict(meta)
+    del result["_keepsake"]
+    result["keepsake_reference"] = {"id": handle["id"], "revision": handle["revision"]}
+    return result
+
+
 def install_relay(relay):
+    @relay.app.post("/app/keepsakes/reference")
+    async def reference(request: Request):
+        if not request.headers.get("authorization", "").startswith("Bearer "):
+            raise HTTPException(401)
+        relay.check_auth(request)
+
+        async def operation():
+            body = await body_of(request, 4096)
+            return await asyncio.to_thread(resolve, relay.DB_PATH, body)
+
+        return await run(operation)
+
     @relay.app.api_route("/app/keepsakes", methods=["GET", "POST"])
     async def keepsakes(request: Request):
         if not request.headers.get("authorization", "").startswith("Bearer "):

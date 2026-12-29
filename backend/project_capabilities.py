@@ -69,7 +69,32 @@ def allowed(db, sid):
     return None if row is None else set(json.loads(row[2])) if row[0] else set()
 
 
+def restricted(meta, sid):
+    """A device may further restrict a turn. Never infer a project from its parent branch."""
+    return (not isinstance(meta, dict) or meta.get("api_session", sid) != sid
+            or meta.get("pending_eligible") is False
+            or any(meta.get(k) for k in ("private", "whisper", "private_room", "private_inline",
+                                         "temporary", "sensitive", "web_deleted", "ephemeral",
+                                         "branch_origin", "version_copy", "fork_origin", "group_chat")))
+
+
+def private_turn(db, sid, mid):
+    from .web_session_context import META_KEY
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone():
+        return False
+    row = db.execute("SELECT meta FROM messages WHERE id=?", (mid,)).fetchone()
+    if not row:
+        return False
+    try:
+        meta = json.loads(row[0])
+        return restricted(meta, sid) or bool((meta.get(META_KEY) or {}).get("world"))
+    except (ValueError, TypeError, AttributeError):
+        return True
+
+
 def chat(db, sid, mid):
+    if private_turn(db, sid, mid):
+        return {}, False
     from . import workspace_mcp as m, web_mcp_chat as service
     p = link(db, sid, mid)
     if not p:

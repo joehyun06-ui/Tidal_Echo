@@ -20,6 +20,8 @@ SCHEMA = (
        seq INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT REFERENCES desk_projects(id) ON DELETE CASCADE,
        ticket TEXT, author TEXT, kind TEXT, body TEXT, created INTEGER)""",
     "CREATE INDEX IF NOT EXISTS desk_board_proj ON desk_board(project,seq)",
+    """CREATE TABLE IF NOT EXISTS desk_inputs(
+       ticket TEXT PRIMARY KEY REFERENCES desk_jobs(ticket) ON DELETE CASCADE, room TEXT, receipt TEXT)""",
     """CREATE TABLE IF NOT EXISTS desk_flow(
        ticket TEXT PRIMARY KEY REFERENCES desk_jobs(ticket) ON DELETE CASCADE,
        cap INTEGER, used INTEGER, memory TEXT, pending TEXT, wake INTEGER, waits INTEGER, nonce TEXT)""",
@@ -125,8 +127,13 @@ def post(db, pid, ticket, author, kind, message, room=None):
                (SELECT seq FROM desk_board WHERE project=? ORDER BY seq DESC LIMIT 1 OFFSET 2000)""", (pid, pid))
 
 
+def chat_job(db, ticket):
+    return bool(db.execute("""SELECT 1 FROM desk_private_tickets WHERE ticket=?
+        UNION ALL SELECT 1 FROM desk_chat_requests WHERE ticket=? LIMIT 1""", (ticket,ticket)).fetchone())
+
+
 def board(db, pid, recent=80):
-    return [dict(r) for r in db.execute("""SELECT b.* FROM desk_board b LEFT JOIN desk_posts x ON x.seq=b.seq
+    return [dict(r) for r in db.execute("""SELECT b.* FROM desk_room_board b LEFT JOIN desk_posts x ON x.seq=b.seq
         WHERE b.project=? AND coalesce(x.room,'')=? ORDER BY b.seq DESC LIMIT ?""",
         (pid, rooms.selected(db, pid), recent))][::-1]
 
@@ -137,11 +144,29 @@ def flow(db, ticket):
     return r
 
 
-def snapshot(db, p):
+def snapshot(db, p, chat_token=""):
     pid = p["id"]
     p["options"] = settings(db, pid)
     p["timeline"] = board(db, pid)
+    by_ticket = {e["ticket"]:e for e in p["timeline"] if e["ticket"] and e["author"] != "me"}
+    if by_ticket:
+        placeholders = ",".join("?" for _ in by_ticket)
+        for ticket, raw in db.execute(f"""SELECT ticket,receipt FROM desk_inputs
+                WHERE room=? AND ticket IN ({placeholders})""", (rooms.selected(db,pid), *by_ticket)):
+            by_ticket[ticket]["materials"] = json.loads(raw)
     for j in p["jobs"]:
+        # Keep a status stub for project-wide busy indicators. Only the original
+        # grant can see the private prompt, inputs, result link or approval.
+        private = chat_job(db, j["ticket"])
+        allowed = private and chat_token and db.execute(
+            "SELECT 1 FROM desk_chat_requests WHERE ticket=? AND token=?", (j["ticket"], chat_token)).fetchone()
+        origin = db.execute("SELECT room FROM desk_inputs WHERE ticket=?", (j["ticket"],)).fetchone()
+        other_room = not private and origin and origin[0] != p["room"]
+        if (private and not allowed) or other_room:
+            # Old PWA versions still read kind/provider/timestamps while updating.
+            j.update(isolated=True, prompt="", ticket="", reason="", output="", unread=0,
+                     reviewing=False, total=0, step=0)
+            continue
         if j["kind"] not in KINDS:
             continue
         f = flow(db, j["ticket"])
@@ -183,10 +208,13 @@ def start(db, pid, ticket, data, *, approved_machine=None):
     cfg = settings(db, pid)
     recent = []
     room = rooms.profile(db, pid)
-    if kind != "vm" and cfg["share"]:
+    private = chat_job(db, ticket)
+    if kind != "vm" and cfg["share"] and not private:
         recent = rooms.history(db, pid, data["sid"], data["provider"], room["extended"])
-    mem = {"models": rooms.models(db, pid), "recent": recent, "profile": room["profile"], "steps": [], "rules": cfg["rules"], "tools": bool(cfg["tools"]),
+    mem = {"room": room["room"], "models": rooms.models(db, pid), "recent": recent, "profile": room["profile"], "steps": [], "rules": cfg["rules"], "tools": bool(cfg["tools"]),
            "learn": bool(cfg["learn"])}
+    if private:
+        mem.update(profile="", learn=False, models={"api": "", "codex": "", "effort": ""})
     if "reply_app" in data:
         check(kind == "consult" and not data["files"] and "photos" not in data)
         app_state(db, pid, data["reply_app"])
@@ -201,6 +229,7 @@ def start(db, pid, ticket, data, *, approved_machine=None):
         from . import workspace_cloud as cloud
         mem.update({"vm": approved_machine} if approved_machine else cloud.prepare(db, pid, data))
     db.execute("INSERT INTO desk_flow VALUES(?,?,0,?,'',0,0,?)", (ticket, cap, encode(mem), d.new_id()))
+    db.execute("INSERT INTO desk_inputs VALUES(?,?,?)", (ticket, room["room"], "[]"))
     post(db, pid, ticket, "me", "message", data["prompt"])
 
 
@@ -233,7 +262,7 @@ def owner(db, p, data, common):
         keys(data, *common)
         d.available(db, pid)
         room = rooms.selected(db, pid)
-        db.execute("""DELETE FROM desk_board WHERE seq IN (SELECT b.seq FROM desk_board b
+        db.execute("""DELETE FROM desk_board WHERE seq IN (SELECT b.seq FROM desk_room_board b
             LEFT JOIN desk_posts x ON x.seq=b.seq WHERE b.project=? AND coalesce(x.room,'')=?)""", (pid, room))
         db.execute("DELETE FROM desk_cursors WHERE project=? AND room=?", (pid, room))
     else:
@@ -255,7 +284,7 @@ def owner(db, p, data, common):
             db.execute("UPDATE desk_jobs SET sid=?,provider=? WHERE ticket=?", (sid, data["provider"], ticket))
             # Transfer only the confirmed handover and selected project materials.
             cfg = settings(db, pid)
-            share = cfg["share"] and rooms.profile(db, pid)["extended"]
+            share = not chat_job(db, ticket) and cfg["share"] and rooms.profile(db, pid)["extended"]
             visible = rooms.history(db, pid, sid, data["provider"], True) if share else []
             mem.update(recent=visible, steps=[{"handoff": pending["text"]}])
             mem.pop("tested", None)
@@ -294,6 +323,8 @@ def valid(db, owner, scope, t):
     from .workspace_worker import active
     j = active(db, scope, owner, t)
     f = flow(db, t["ticket"])
+    room = json.loads(f["memory"]).get("room")
+    check(room is None or room == rooms.selected(db, t["project"]), "changed", 409)
     check(j and j["sid"] == t["sid"] and j["provider"] == t["provider"] and
           f["nonce"] == t["nonce"] and not (j["sid"] and bound(db, j["sid"])), "cancelled", 409)
     return j, f
@@ -316,11 +347,33 @@ def tools_for(db, pid, mem, selected):
     return catalog
 
 
+def inputs(db, j, mem, payload):
+    """Capture only the names/counts actually put in this isolated room's payload."""
+    from .web_turn_sources import label
+    rows = []
+    for k, name in (("brief","项目简介"),("profile","当前窗口风格"),("rules","项目须知")):
+        if payload.get(k):
+            rows.append(dict(name=name, state="read"))
+    if payload.get("history"):
+        rows.append(dict(name="本窗口历史", state="read", count=len(payload["history"])))
+    for key, field, fallback in (("files","name","项目文件"),("images",None,"图片")):
+        for v in payload.get(key, []):
+            rows.append(dict(name=label(v[field] if field else v) or fallback, state="read"))
+    for k, name in (("mcp_tools","项目插件工具"), ("project_skills","项目技能"), ("tools","项目脚本")):
+        if payload.get(k):
+            rows.append(dict(name=name, state="available", count=len(payload[k])))
+    db.execute("INSERT OR REPLACE INTO desk_inputs VALUES(?,?,?)",
+               (j["ticket"], mem.get("room", rooms.selected(db, j["project"])), encode(rows)))
+
+
 def context(db, j, task, payload, items):
     from . import workspace_cloud as cloud
     f = flow(db, j["ticket"])
     mem = json.loads(f["memory"])
     pid = j["project"]
+    if chat_job(db, j["ticket"]):
+        mem.update(profile="", recent=[], learn=False, models={"api": "", "codex": "", "effort": ""})
+    check(mem.get("room", rooms.selected(db, pid)) == rooms.selected(db, pid), "changed", 409)
     nonce = d.new_id()
     db.execute("UPDATE desk_flow SET nonce=?,wake=0 WHERE ticket=?", (nonce, j["ticket"]))
     task.update(nonce=nonce, cap=f["cap"], used=f["used"], mem=mem)
@@ -342,6 +395,7 @@ def context(db, j, task, payload, items):
         task["images"] = rooms.photos(db, pid, mem["photos"])
         payload["images"] = [name for name, _ in task["images"]]
     if j["kind"] == "consult":
+        inputs(db, j, mem, payload)
         return
     catalog = tools_for(db, pid, mem, items)
     task.update(catalog=catalog, inputs=[f["body"].decode() for f in items
@@ -376,6 +430,7 @@ def context(db, j, task, payload, items):
         del actions["shell_exec"]
     task["actions"] = actions
     payload.update(available=actions, purpose={k: ACTIONS[k][0] for k in actions})
+    inputs(db, j, mem, payload)
 
 
 def web(db, p, data, common):
@@ -604,7 +659,7 @@ def checkpoint(path, owner, t, event):
                                             "body": summary.encode(), "tests": 0})
             result.update(file=output["file"])
         if result.get("finish"):
-            if "reply_app" not in mem:
+            if "reply_app" not in mem and not chat_job(db,ticket):
                 rooms.mark(db, j)
             finish(db, j, "done", fid=result.get("file", ""))
         elif f["used"] == f["cap"]:

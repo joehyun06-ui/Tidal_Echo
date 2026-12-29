@@ -61,6 +61,34 @@ class Extended(unittest.IsolatedAsyncioTestCase):
         await self.post("hall_shelve", archived=False)
         self.assertFalse((await self.current())["archived"])
 
+    async def test_room_materials_and_roles_are_isolated(self):
+        await self.create()
+        first = await self.save("river.md", "private-1")
+        second = await self.save("lake.md", "shared-2")
+        await self.options(share=True)
+        await self.post("hall_settings", title="窗口甲", profile="甲的角色", preferred="a", extended=True)
+        await self.begin(kind="consult", cap=1, files=[first])
+        await self.worker.tick()  # verify selected file
+        await self.worker.tick()
+        before = await self.current()
+        self.assertIn("river.md", str(before["timeline"][-1]["materials"]))
+        self.assertNotIn("private-1", str(before["timeline"][-1]["materials"]))
+        await self.post("hall_new", title="协作乙")
+        await self.post("hall_settings", title="协作乙", profile="乙的角色", preferred="b", extended=True)
+        await self.begin(kind="consult", cap=1, files=[second], sid="b")
+        await self.worker.tick()  # verify selected file
+        await self.worker.tick()
+        room = await self.current()
+        sent = json.loads(self.model.call_args.args[0][1]["content"])
+        self.assertEqual(sent["history"], [])
+        self.assertEqual(sent["profile"], "乙的角色")
+        self.assertNotIn("private-1", str(sent))
+        self.assertIn("lake.md", str(room["timeline"][-1]["materials"]))
+        self.assertNotIn("river.md", str(room["timeline"]))
+        self.assertTrue(room["jobs"][1]["isolated"])
+        await self.post("hall_switch", room="")
+        self.assertEqual((await self.current())["timeline"], before["timeline"])
+
     async def test_profile_and_cursor_respect_share(self):
         await self.create()
         await self.post("hall_settings", title="写作", profile="简洁", preferred="a", extended=True)

@@ -69,6 +69,9 @@ def current_input(db, sid, mid, *, allow_photo=False):
     meta = json.loads(row["meta"])
     # Only the drawing tool may also compose from an already delivered photo.
     # No uploader, path or pixel data is passed to the drawing worker.
+    from .project_capabilities import restricted
+    if restricted(meta, sid):
+        return None
     guard = meta
     if allow_photo and meta.get("attachments"):
         photos = meta["attachments"]

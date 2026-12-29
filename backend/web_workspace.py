@@ -177,9 +177,10 @@ def snapshot(db, scope, sid, pid="", ticket=""):
             EXISTS(SELECT 1 FROM desk_reviews r WHERE r.ticket=desk_jobs.ticket AND r.first IS NOT NULL) AS reviewing
             FROM desk_jobs WHERE project=? ORDER BY rowid DESC LIMIT 24""", (pid,))]
         from . import workspace_agent, workspace_cloud
-        workspace_agent.snapshot(db, p)
+        authorized = link and link["project"] == pid and not w.bound(db, sid)
+        workspace_agent.snapshot(db, p, link["token"] if authorized else "")
         workspace_cloud.snapshot(db, p)
-        if link and link["project"] == pid and not w.bound(db, sid):
+        if authorized:
             from . import workspace_chat
             result["chat"] = workspace_chat.summary(db, link, p, full=True, ticket=ticket)
         result["current"] = p
@@ -260,7 +261,7 @@ def owner(path, data):
                 return {"name": item["name"], "text": item["body"].decode(), "rev": p["rev"]}
             common = ("op", "sid", "id", "rev")
             check(number(data["rev"]) == p["rev"], "changed", 409)
-            if op in ("approve", "steer", "resume"):
+            if op in ("approve", "steer", "resume", "pause", "cancel", "seen"):
                 from . import workspace_chat
                 workspace_chat.check_resume(db, scope, data)
             if op.startswith("hall_"):

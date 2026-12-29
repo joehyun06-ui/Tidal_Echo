@@ -21,6 +21,18 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS desk_chat_requests(
         ticket TEXT PRIMARY KEY, token TEXT, mid INTEGER, origin TEXT, created INTEGER,
         rev INTEGER, state TEXT, detail TEXT, UNIQUE(token, mid))""",
+    # A grant can disappear before its task history. Remember only the ticket's
+    # origin, so revoking it can never unhide private messages in a project room.
+    """CREATE TABLE IF NOT EXISTS desk_private_tickets(
+        ticket TEXT PRIMARY KEY, project TEXT REFERENCES desk_projects(id) ON DELETE CASCADE)""",
+    """CREATE TRIGGER IF NOT EXISTS desk_keep_scope BEFORE DELETE ON desk_chat_requests
+        WHEN old.state='job' BEGIN
+        INSERT OR IGNORE INTO desk_private_tickets SELECT old.ticket,project FROM desk_board
+        WHERE ticket=old.ticket LIMIT 1;
+        END""",
+    """CREATE VIEW IF NOT EXISTS desk_room_board AS SELECT b.* FROM desk_board b
+        WHERE NOT EXISTS(SELECT 1 FROM desk_private_tickets p WHERE p.ticket=b.ticket)
+        AND NOT EXISTS(SELECT 1 FROM desk_chat_requests r WHERE r.ticket=b.ticket)""",
     # Some session-deletion paths use a connection with foreign keys off.
     """CREATE TRIGGER IF NOT EXISTS desk_chat_revoke BEFORE DELETE ON desk_access BEGIN
        UPDATE desk_flow SET memory='{}',pending='',wake=0 WHERE ticket IN
@@ -133,8 +145,15 @@ def check_resume(db, scope, data):
         link = d.access(db, scope, sid)
         check(link and link["token"] == row["token"] and link["project"] == data["id"]
               and not bound(db, sid), "session", 409)
-        turn = d.journal.current_input(db, sid, row["mid"])
-        check(turn and row["origin"] == origin(turn), "changed", 409)
+        if data["op"] in ("approve", "steer", "resume"):
+            turn = d.journal.current_input(db, sid, row["mid"])
+            check(turn and row["origin"] == origin(turn), "changed", 409)
+    else:
+        from . import workspace_rooms as rooms
+        check(not db.execute("SELECT 1 FROM desk_private_tickets WHERE ticket=?",
+                             (data["ticket"],)).fetchone(), "session", 409)
+        source = db.execute("SELECT room FROM desk_inputs WHERE ticket=?", (data["ticket"],)).fetchone()
+        check(not source or source[0] == rooms.selected(db, data["id"]), "session", 409)
 
 
 def entry(db, p, r, full):
@@ -430,6 +449,7 @@ def owner(db, scope, p, data, common):
         permit(grant, req["files"])
         check(all(n in grant["tree"] for n in req["tree"]), "tree_denied", 403)
         state = "job"
+        db.execute("INSERT INTO desk_private_tickets VALUES(?,?)", (ticket, pid))
         job = dict(op="start", id=pid, sid=sid, rev=p["rev"], ticket=ticket, files=req["files"])
         if req["action"] in ("develop", "ask"):
             if req["action"] == "ask":

@@ -20,13 +20,15 @@ def _turn(conn, sid, mid):
             or meta.get("source") != "relay" or any(meta.get(k) is not None for k in
                 ("private", "whisper", "web_deleted", "branch_origin"))):
         return None
+    from . import project_capabilities as caps
+    if caps.restricted(meta, sid):
+        return None
     snap = meta.get(META_KEY)
     if not isinstance(snap, dict) or snap.get("version") != CURRENT_VERSION:
         return None
     refs = snap.get("core_refs")
     if isinstance(refs, dict) and "available" in refs:
         core._revisions(refs)
-        from . import project_capabilities as caps
         p = caps.link(conn, sid, mid)
         if p:
             if not p[0]:

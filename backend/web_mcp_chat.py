@@ -402,10 +402,12 @@ class Context:
         from .web_remark_tool import NAME
         if name == LOADER:
             alias = arguments.get('name') if isinstance(arguments, dict) else None
-            if (not self.short or not isinstance(alias, str) or set(arguments) != {'name'}
-                    or alias not in self.catalog):
-                self.short = False  # Fall back on the next request, never replay an action.
+            if not self.short:
                 raise McpError('tool_not_selected')
+            if not isinstance(alias, str) or set(arguments) != {'name'} or alias not in self.catalog:
+                self.short = False
+                return packed(dict(status='catalog_restored', executed=False, retry=False,
+                                   message='Lookup did not match an authorized alias. Use the full list.'))
             from . import project_capabilities as caps
             with self.store.db() as conn:
                 project = caps.chat(conn, self.sid, self.mid)

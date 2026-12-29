@@ -166,7 +166,7 @@ def search(db, scope, pid, data):
         terms.append("b.seq<?")
         args.append(before)
     rows = [dict(r) for r in db.execute("""SELECT b.*,p.title,coalesce(x.room,'') room,
-            coalesce(w.title,'主窗口') windowTitle FROM desk_board b
+            coalesce(w.title,'主窗口') windowTitle FROM desk_room_board b
             JOIN desk_projects p ON b.project=p.id LEFT JOIN desk_posts x ON x.seq=b.seq
             LEFT JOIN desk_rooms w ON w.project=b.project AND w.room=coalesce(x.room,'')
             WHERE """ + " AND ".join(terms) + " ORDER BY b.seq DESC LIMIT 41", args)]
@@ -181,10 +181,10 @@ def owner(db, scope, p, data):
         keys(data, *FIELDS, "seq", "project")
         pid = d.project(db, scope, data["project"])["id"]
         seq = number(data["seq"])
-        room = db.execute("""SELECT coalesce(x.room,'') FROM desk_board b LEFT JOIN desk_posts x ON x.seq=b.seq
+        room = db.execute("""SELECT coalesce(x.room,'') FROM desk_room_board b LEFT JOIN desk_posts x ON x.seq=b.seq
                    WHERE b.project=? AND b.seq=?""", (pid, seq)).fetchone()
         check(room, "missing", 404)
-        sql = """SELECT b.* FROM desk_board b LEFT JOIN desk_posts x ON x.seq=b.seq
+        sql = """SELECT b.* FROM desk_room_board b LEFT JOIN desk_posts x ON x.seq=b.seq
                    WHERE b.project=? AND coalesce(x.room,'')=? AND b.seq"""
         before = list(db.execute(sql+"<? ORDER BY b.seq DESC LIMIT 12", (pid, room[0], seq)))
         after = list(db.execute(sql+">=? ORDER BY b.seq LIMIT 13", (pid, room[0], seq)))
@@ -221,7 +221,7 @@ def owner(db, scope, p, data):
             if op == "hall_fork":
                 from .workspace_agent import post
                 seq = number(data["seq"])
-                rows = list(db.execute("""SELECT b.* FROM desk_board b LEFT JOIN desk_posts x ON x.seq=b.seq
+                rows = list(db.execute("""SELECT b.* FROM desk_room_board b LEFT JOIN desk_posts x ON x.seq=b.seq
                     WHERE b.project=? AND coalesce(x.room,'')=? AND b.seq<=? ORDER BY b.seq DESC LIMIT 40""",
                     (pid, old, seq)))
                 check(rows and rows[0]["seq"] == seq, "missing", 404)
