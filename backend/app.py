@@ -540,6 +540,7 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
     ts = meta.get("ts") or now_iso()
     ticket = meta.pop("_gt_ticket", None) if direction == "in" and kind == "user" else None
     song = meta.pop("_song_gift", None) if direction == "in" and kind == "user" else None
+    pickup = meta.pop("_night_pickup", None) if direction == "in" and kind == "user" else None
     with db() as conn:
         if direction == "out" and meta.get("source") == "autonomous_wake":
             from backend.autonomous_wake_session_guard import AutonomousWakeSessionError, selected_wake_version
@@ -566,6 +567,9 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
         if song is not None:
             from backend import web_records
             web_records.accept(conn, DB_PATH, meta.get("api_session"), cur.lastrowid, song)
+        if pickup is not None:
+            from backend import web_overnight
+            web_overnight.accept(conn, meta.get("api_session"), cur.lastrowid, pickup)
         if direction == "out" and meta.get("source") == "autonomous_wake":
             chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
             from backend import web_kitchen
@@ -2811,6 +2815,13 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    if "night_pickup" in body:
+        if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
+                or not isinstance(body["night_pickup"], str) or not api_session or attachments or not receipt_meta
+                or not text or any(k in body for k in ("call","handoff","chat_batch","song_gift"))
+                or brain_target() != "loop" or not globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+            raise HTTPException(409, detail="pickup_unavailable")
+        receipt_meta["_night_pickup"] = body["night_pickup"]
     if "song_gift" in body:
         if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
                 or not isinstance(body["song_gift"],dict) or not api_session or attachments or not receipt_meta
@@ -2845,7 +2856,7 @@ async def app_send(request: Request):
         from backend.pending_thoughts import narrow
         receipt_meta["pending_eligible"] = await asyncio.to_thread(narrow, DB_PATH, api_session, body["pending_windows"])
     if (body.get("still_true") is True and api_session and text and receipt_meta.get("client_request_id")
-            and not attachments and not any(k in body for k in ("call", "handoff", "song_gift"))
+            and not attachments and not any(k in body for k in ("night_pickup", "handoff", "song_gift"))
             and receipt_meta.get("pending_eligible") is not False
             and request.headers.get("authorization", "").startswith("Bearer ") and not request.query_params
             and brain_target() == "loop" and globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):

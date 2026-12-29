@@ -229,6 +229,8 @@ def delete(conn, sid):
     from . import web_life_time
     web_life_time.delete(conn, sid)
     from .still_true.store import forget
+    from . import web_overnight
+    web_overnight.forget(conn, sid)
     forget(conn, sid)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='gt_public_web'").fetchone():
         conn.execute("DELETE FROM gt_public_web WHERE sid=?", (sid,))

@@ -18,6 +18,7 @@ from . import web_elevenlabs as el, web_voice_performance as performance, web_vo
 from .codex_generation_progress import safe_id
 from .web_relationship_routes import body_of
 from .web_session_context import ContextError
+from . import web_overnight as night
 
 LEASE_SECONDS = 95
 RING_SECONDS = 45
@@ -32,6 +33,7 @@ CUES = {
 }
 KEY = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 ACTIONS = {
+    **night.ACTIONS,
     "info": (), "incoming": ("enabled",), "decline": ("mid",), "release": ("ticket",),
     "start": ("key", "invite", "scribe"), "ping": ("key",), "end": ("key",),
     "sound": ("key", "mid"), "speak": ("key", "mid", "part"), "voicemail": ("mid",),
@@ -83,6 +85,7 @@ def schema(db):
         WHEN NEW.kind!=OLD.kind OR NEW.text!=OLD.text OR instr(NEW.meta,'"web_deleted"')>0
         BEGIN DELETE FROM web_call_invites WHERE mid=OLD.id; END""")
     call_scene.setup(db)
+    night.setup(db)
 
 
 def disconnect(db):
@@ -103,7 +106,7 @@ def write(path):
 def active(db, sid, key, now):
     row = db.execute("SELECT * FROM web_calls WHERE k=? AND sid=?", (digest(key), sid)).fetchone()
     check(row and row["ended"] is None and 0 <= now-row["seen"] < LEASE_SECONDS
-          and 0 <= now-row["started"] < MAX_SECONDS, "expired", 409)
+          and 0 <= now-row["started"] < (night.MAX if night.overnight(db, row["k"]) else MAX_SECONDS), "expired", 409)
     return row
 
 
@@ -127,6 +130,10 @@ def admit(db, sid, meta, text):
                    (rid, now, call["k"]))
         from . import call_scene
         call_scene.bind(db, call["k"], rid, data.get("scene"))
+        if night.bind(db, call["k"], rid):
+            meta["overnight"] = True
+        else:
+            meta.pop("still_allowed", None)
         context = dict(meta["web_context_v1"])
         context.pop("voice_request", None)  # do not also create a voice note
         context["web_call"] = {"cue": data["cue"], "cut": data["cut"]}
@@ -204,11 +211,24 @@ def manage(path, data):
     action = validate(sid, data)
     with write(path) as db:
         now = int(time.time())
+        if action in ("night_resume", "night_end"):
+            return dict(ok=True, session_id=sid, **night.manage(path, db, sid, data, now))
+        if action == "night_cards":
+            return dict(ok=True, session_id=sid, **night.manage(path, db, sid, data, now))
         db.execute("""UPDATE web_calls SET ended=seen WHERE ended IS NULL AND
-                    (seen<=? OR started<=?)""", (now-LEASE_SECONDS, now-MAX_SECONDS))
+                    (seen<=? OR started<=? OR (started<=? AND NOT EXISTS(
+                      SELECT 1 FROM gt_nights n WHERE n.k=web_calls.k AND n.stop IS NULL)))""",
+                   (now-LEASE_SECONDS, now-night.MAX, now-MAX_SECONDS))
         db.execute("DELETE FROM web_calls WHERE ended<?", (now-7*86400,))
         rev = voice.revision(db)
         result = dict(ok=True, voice=bool(rev), session_id=sid)
+        if action in night.ACTIONS:
+            extra = night.manage(path, db, sid, data, now)
+            if isinstance(extra, bytes):
+                return extra
+            return {**result, **extra}
+        if action == "info":
+            night.prune(db, now)
         if action == "incoming":
             after = db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
             db.execute("INSERT OR REPLACE INTO web_call_incoming VALUES(?,?,?)", (sid, after, data["enabled"]))
@@ -224,7 +244,8 @@ def manage(path, data):
                 row = None
             ongoing = None
             if row:
-                remaining = min(row["seen"]+LEASE_SECONDS, row["started"]+MAX_SECONDS) - now
+                duration = night.MAX if night.overnight(db, row["k"]) else MAX_SECONDS
+                remaining = min(row["seen"]+LEASE_SECONDS, row["started"]+duration) - now
                 ongoing = dict(ticket=recovery_ticket(row, sid), remaining=max(1, remaining),
                                same_session=row["sid"] == sid)
             last = db.execute("""SELECT started,ended FROM web_calls WHERE sid=? AND ended IS NOT NULL
@@ -289,7 +310,7 @@ def answer(db, sid, call, mid):
 
 
 def claim(path, data):
-    sid, mid, now = data["session_id"], data["mid"], int(time.time())
+    sid, mid, now = data["session_id"], data.get("mid"), int(time.time())
     with write(path) as db:
         rev = voice.revision(db)
         check(rev, "off", 403)
@@ -309,6 +330,9 @@ def claim(path, data):
 
         call = active(db, sid, data["key"], now)
         check(rev == call["rev"], "changed", 409)
+        if data["action"] == "night_say":
+            line = night.claim(db, sid, call, data, now)
+            return profile, spoken_part([line], 0, performance.Tone.LOW), 0, None
         part = data["part"]
         check(call["part"] == part and call["answer"] in (0, mid), "claimed", 409)
         if mid == call["invite"] and not call["last_request"]:
@@ -331,7 +355,13 @@ def credentials(path, row):
 def confirm(path, data, rev, plan, vault, audio):
     with write(path) as db:
         check(voice.revision(db) == rev, "changed", 409)
-        sid, mid = data["session_id"], data["mid"]
+        sid, mid = data["session_id"], data.get("mid")
+        if data["action"] == "night_say":
+            call = active(db, sid, data["key"], int(time.time()))
+            col = "morning" if data["kind"] == "morning" else "comfort"
+            check(db.execute(f"SELECT 1 FROM gt_nights WHERE k=? AND {col}>0 AND stop IS NULL",
+                             (call["k"],)).fetchone(), "lost", 404)
+            return
         if data["action"] == "voicemail":
             check(wake(db, sid, mid) and db.execute("""UPDATE web_call_invites SET clip=?
                 WHERE mid=? AND sid=? AND rev=? AND state='missed'""",
@@ -407,19 +437,24 @@ def install(relay):
         try:
             authorize(request)
             check(request.headers.get("content-type","").split(";")[0].strip() == "application/json")
-            data = await body_of(request)
+            upload = request.url.path.endswith("/pickup")
+            data = await body_of(request, limit=88000 if upload else 16384)
             check(isinstance(data, dict))
             sid = data.get("session_id")
             action = validate(sid, data)
-            if action in ("start", "info", "incoming", "voicemail", "release"):
+            check((action == "night_clip") == upload)
+            if action in ("start", "info", "incoming", "voicemail", "release", "night_on", "night_resume") or (
+                    action in night.ACTIONS and "key" not in data and action != "night_cards"):
                 sessions = await asyncio.to_thread(relay.loop_json, "/loop/sessions")
                 check(any(s.get("id") == sid and s.get("provider") in ("api", "codex")
                           for s in sessions.get("sessions", [])), "lost", 404)
-            if action in ("speak","voicemail"):
+            if action in ("speak","voicemail","night_say"):
                 audio, left = await speak(relay.DB_PATH, data)
                 return Response(audio, media_type="audio/mpeg", headers={**el.HEADERS,
                     "X-GT-Remaining": str(left), "Access-Control-Expose-Headers": "X-GT-Remaining"})
             result = await asyncio.to_thread(manage, relay.DB_PATH, data)
+            if action == "night_play":
+                return Response(result, media_type="audio/wav", headers=el.HEADERS)
             return JSONResponse(result, headers=el.HEADERS)
         except el.VoiceError as exc:
             return el.error(exc.code, exc.status)
@@ -429,6 +464,8 @@ def install(relay):
             return el.error("network", 502)
         except (sqlite3.Error, el.InvalidToken, el.SettingsError, OSError, ValueError, TypeError):
             return el.error("unavailable", 503)
+
+    relay.app.post("/app/calls/pickup")(calls)
 
     @relay.app.post("/app/calls/transcribe")
     async def speech(request: Request):

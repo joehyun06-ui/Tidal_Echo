@@ -20,11 +20,11 @@ def _fields(pairs):
     return fields
 
 
-async def body_of(request):
+async def body_of(request, *, limit=16384):
     # Six preference fields may include up to 2660 four-byte characters.
     raw = bytearray()
     async for chunk in request.stream():
-        if len(raw) + len(chunk) > 16384:
+        if len(raw) + len(chunk) > limit:
             raise ContextError("relationship_invalid", 413)
         raw.extend(chunk)
     try:

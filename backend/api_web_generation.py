@@ -220,6 +220,7 @@ class Store:
             from .web_model_routing import attach
             ticket = meta.pop("_gt_ticket", None)
             song = meta.pop("_song_gift", None)
+            pickup = meta.pop("_night_pickup", None)
             chat_choices.rhythm.cancel(conn, session_id)
             meta = attach(conn, session_id, text, meta, "api")
             cur = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'in','user',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False)))
@@ -227,6 +228,9 @@ class Store:
             if song is not None:
                 from . import web_records
                 web_records.accept(conn, self.path, session_id, mid, song)
+            if pickup is not None:
+                from . import web_overnight
+                web_overnight.accept(conn, session_id, mid, pickup)
             if ticket is not None:
                 from . import web_handoff
                 try:

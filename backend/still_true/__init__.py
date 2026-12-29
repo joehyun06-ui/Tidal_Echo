@@ -15,6 +15,10 @@ from . import rules, store
 
 def ordinary(meta):
     allow = meta.get("still_allowed")
+    if meta.get("overnight") is True and (meta.get("web_context_v1") or {}).get("web_call"):
+        context = dict(meta["web_context_v1"])
+        context.pop("web_call")
+        meta = {**meta, "web_context_v1": context}
     return (web_life_time.ordinary(meta) and (allow is True or type(allow) is list)
             and not any(meta.get(k) for k in ("song_gift", "call", "wake", "autonomous", "steer")))
 
