@@ -363,6 +363,12 @@ def assert_idle(conn, session_id, *, deleting=False):
             conn.execute("DELETE FROM api_web_generations WHERE session_id=?", (session_id,))
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='desk_access'").fetchone():
             conn.execute("DELETE FROM desk_access WHERE session_id=?", (session_id,))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='desk_reviews'").fetchone():
+                conn.execute("UPDATE desk_jobs SET state='cancelled',draft=NULL WHERE ticket IN "
+                             "(SELECT ticket FROM desk_reviews WHERE reviewer=?) AND "
+                             "state IN ('queued','checking','running','saving','paused','pausing')", (session_id,))
+                conn.execute("DELETE FROM desk_reviews WHERE reviewer=? OR ticket IN "
+                             "(SELECT ticket FROM desk_jobs WHERE sid=?)", (session_id, session_id))
             conn.execute("UPDATE desk_jobs SET state='cancelled',draft=NULL WHERE sid=? AND "
                          "state IN ('queued','checking','running','saving','paused','pausing')", (session_id,))
         for table in ('web_mcp_actions', 'web_mcp_codex_actions', 'web_mcp_chat_settings'):
