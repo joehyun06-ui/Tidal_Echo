@@ -375,6 +375,9 @@ def bind(binding):
                     tool.token = link["token"]
                     from . import workspace_chat
                     tool.development, tool.runtime = workspace_chat.capabilities(db, tool.token, link["project"])
+                    from . import web_turn_sources
+                    with db:
+                        web_turn_sources.workspace(db, tool)
                     return tool
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -399,7 +402,27 @@ class Tool(journal.Tool):
             if dev and action in workspace_chat.RUN and not self.runtime:
                 return {"status": "error", "error": "connect", "reason": "未连接独立沙箱，可申请离线文本脚本。"}
             if dev and (action in workspace_chat.BASE or (self.runtime and action in workspace_chat.RUN)):
-                return {**result, **workspace_chat.request(db, b, link, ask, args, job is not None)}
+                reply = workspace_chat.request(db, b, link, ask, args, job is not None)
+                from . import web_turn_sources as receipts
+                if action == "photo":
+                    receipts.read(db, self, "photo", args["photo"])
+                elif action == "ws_read":
+                    f = reply["data"]
+                    pos = int(args["offset"])
+                    size = len(f["content"])
+                    receipts.read(db, self, "tree", f["path"], start=pos, length=size,
+                                  total=pos+size if f["next"] is None else -1, digest=f["digest"])
+                elif action == "ws_diff":
+                    receipts.read(db, self, "tree", args["path"], excerpt=True)
+                elif action == "ws_grep":
+                    grant = workspace_chat.selected(db, self.token)
+                    names = {f["name"]: f["id"] for f in files(db, pid) if f["id"] in grant["files"]}
+                    for name in {match[0] for match in reply["data"]}:
+                        if name in names and name not in grant["tree"]:
+                            receipts.read(db, self, "file", names[name], excerpt=True)
+                        elif name not in names:
+                            receipts.read(db, self, "tree", name, excerpt=True)
+                return {**result, **reply}
             check(re.search("工作区|工作空间|项目|workspace", ask, re.I)
                   or (dev and workspace_chat.INTENT.search(ask) and action in ("inspect", "read", "guide", "save")),
                   "ask_first", 403)
@@ -433,7 +456,11 @@ class Tool(journal.Tool):
                 check(pos <= len(data))
                 if dev:
                     result["digest"] = workspace_tree.digest(data)
-                return {**result, "text": data[pos:pos+4000], "length": len(data)}
+                from . import web_turn_sources
+                snippet = data[pos:pos+4000]
+                web_turn_sources.read(db, self, "file", row["id"], start=pos, length=len(snippet),
+                                      total=len(data), digest=workspace_tree.digest(data))
+                return {**result, "text": snippet, "length": len(data)}
             check(action == "save")
             keys(args, "action", "name", "text")
             check(re.search("保存|存入|存到|放进|存进|写入|新建|创建|做个|做一个|制作|save", ask, re.I) and

@@ -326,7 +326,8 @@ class Store:
                 route_receipt = receipt(source_meta)
                 if route_receipt:
                     meta["model_route"] = route_receipt
-                facts = snapshot(conn, "api", sid, mid, source_meta, details=evidence)
+                facts = snapshot(conn, "api", sid, mid, source_meta, details=evidence,
+                                 final=True, completed=status == "completed" and not unknown)
                 if facts:
                     meta["public_process"] = facts
                     if unknown:
@@ -541,6 +542,9 @@ class ApiWebRuntime:
             options = {"selected_route": selected} if selected else {}
             evidence = {}
             messages = input_messages(self.legacy, sid, mid, text, evidence=evidence)
+            evidence["assembled"] = True
+            evidence["continuity"] = (getattr(self.legacy, "TRANSIENT_CONTINUITY_ENABLED", False) and
+                                      any(m.get("role") == "developer" for m in messages))
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope, reply_accounting
             receipts = []
@@ -642,4 +646,3 @@ class ApiWebRuntime:
             from .web_mcp_chat import Store as McpStore
             McpStore(self.legacy.RELAY_DB).end(sid, mid)
             self.providers.pop(mid, None); self.progress.pop(mid, None); self.corrections.pop(mid, None)
-

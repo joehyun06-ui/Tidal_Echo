@@ -107,7 +107,7 @@ def _tools(conn, provider, sid, mid):
             "tools_truncated": len(rows) > 24}
 
 
-def snapshot(conn, provider, sid, mid, source, *, details=None):
+def snapshot(conn, provider, sid, mid, source, *, details=None, final=False, completed=False):
     """Derive a closed set of facts from the canonical question and its own turn."""
     if (provider not in ("api", "codex") or not counter(mid) or not isinstance(source, dict)
             or source.get("api_session") != sid or
@@ -125,6 +125,10 @@ def snapshot(conn, provider, sid, mid, source, *, details=None):
         info["context"] = [k for k in ("state", "relationship", "time") if context.get(k)]
     info.update(_tools(conn, provider, sid, mid))
     details = details if isinstance(details, dict) else {}
+    from .web_turn_sources import receipt
+    inputs = receipt(conn, provider, sid, mid, source, details, final=final, completed=completed)
+    if inputs:
+        info["materials"] = inputs
     if provider == "api":
         for key in ("history_messages", "history_images", "omitted_groups", "history_excerpted", "corrections"):
             if counter(details.get(key)) is not None:

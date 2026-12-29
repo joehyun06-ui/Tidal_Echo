@@ -203,7 +203,8 @@ def complete_codex_web_generation(
                     meta["web_sources"] = verified
             if route_receipt:
                 meta["model_route"] = route_receipt
-            facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing)
+            facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing,
+                             final=True, completed=finish_reason == "completed")
             if facts:
                 meta["public_process"] = facts
             attach_drawing(conn, meta, quiet)

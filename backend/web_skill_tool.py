@@ -103,6 +103,9 @@ class Tool:
                 # Only the most recent read timestamp, never the chat or tool arguments.
                 conn.execute("UPDATE web_core_documents SET skill_last_read=? WHERE rev=?",
                              (datetime.now(timezone.utc).isoformat(), rev))
+                from . import web_turn_sources as receipts
+                receipts.update(conn, (receipts.provider(self.store), self.sid, self.mid),
+                                lambda d: d.setdefault("skills", []).append(rev))
                 self.seen.add(rev)
                 self.remaining -= size
                 return {"status": "success", "scope": "current_turn_only",

@@ -219,6 +219,7 @@ class Manager:
 
     async def begin(self, job):
         self.active, self.context, self.seen = dict(job), None, set()
+        self.reused_settings = False
         self.web = self.parent = None
         self.regular_calls = 0
         self.stopping = False
@@ -444,8 +445,10 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
         # Reuse only material confirmed on the already required resume page.
         # Admission, recovery and the canonical digest retain the full input.
         from .web_codex_context import resumed_input
-        return await asyncio.to_thread(resumed_input, self.runtime.relay_db, self.store_path,
-                                       job, session, text, page)
+        actual = await asyncio.to_thread(resumed_input, self.runtime.relay_db, self.store_path,
+                                         job, session, text, page)
+        self.chat_mcp.reused_settings = actual != text
+        return actual
 
     async def _recover(self, job):
         if (job.get("thread_attempt_id") or "").startswith("joint:"):
@@ -462,6 +465,9 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
 
         job = self.chat_mcp.active
         sid, mid = job["api_session"], job["canonical_message_id"]
+        from .web_turn_sources import native_input
+        await asyncio.to_thread(native_input, self.runtime.relay_db, sid, mid,
+                                getattr(self.chat_mcp, "reused_settings", False))
         from .web_stickers import codex_text
         lead = None
         if not getattr(self.chat_mcp, "fiction", False):

@@ -68,6 +68,8 @@ class Tool:
                     moment.require(set(args) == {"relationship_id"})
                     cards = moment.reports(conn, scope, "ai")
                     self.read_revision = cards["ai"]["revision"]
+                    from . import web_turn_sources as receipts
+                    receipts.update(conn, (receipts.provider(b.store), b.sid, b.mid), lambda d: d.update(moment=True))
                     conn.commit()
                     return {"status": "success", "cards": cards, "data_only": True}
                 moment.require(self.read_revision is not None and args.get("revision") == self.read_revision, 409)
