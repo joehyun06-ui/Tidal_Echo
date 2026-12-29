@@ -349,7 +349,7 @@ class Context:
                      [inline_cards.definition()] if self.cards else []) + (
                      [web_wardrobe.definition()] if self.wardrobe else []) + (
                      [web_stopover.definition()] if self.stopover else []) + (
-                     [web_workspace.definition()] if self.workspace else []) + (
+                     [web_workspace.definition(self.workspace)] if self.workspace else []) + (
                      [web_dossier.definition()] if self.dossier else []) + (
                      [web_kitchen.definition()] if self.kitchen else []) + (
                      [web_journal.definition()] if self.journal else []) + (

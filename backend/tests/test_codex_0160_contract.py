@@ -128,6 +128,25 @@ class BundledCodexContractTests(unittest.IsolatedAsyncioTestCase):
         for text in ('synthetic-private-error', 'synthetic-private-reply'):
             self.assertNotIn(text, json.dumps(rows))
 
+    async def test_project_approval_never_grants_relay_access(self):
+        from unittest.mock import AsyncMock
+        rt = CodexSharedAppServerRuntime(CodexSharedTransportConfig(False, self.root, self.root, 2))
+        rt._process = owner = object()
+        rt._write_message = AsyncMock()
+        for tag, kind, detail in [
+            ("fileChange", "FileChange", {"reason": "synthetic edit"}),
+            ("commandExecution", "CommandExecution", {"command": "python3 -V", "cwd": "/work"}),
+        ]:
+            params = dict(threadId="thread", turnId="turn", itemId="item", startedAtMs=1300000000000, **detail)
+            schema = self.schema_dir / (kind+"RequestApprovalParams.json")
+            Draft7Validator(json.loads(schema.read_text())).validate(params)
+            msg = {"id": tag, "method": "item/"+tag+"/requestApproval", "params": params}
+            await rt._consume_message(msg, owner=owner)
+            reply = rt._write_message.await_args.args[0]
+            self.assertEqual(reply, {"id": tag, "result": {"decision": "decline"}})
+            schema = self.schema_dir / (kind+"RequestApprovalResponse.json")
+            Draft7Validator(json.loads(schema.read_text())).validate(reply["result"])
+
     async def test_native_plugin_bridge_matches_pinned_dynamic_tool_schema(self):
         from backend.codex_mcp_chat import TOOLS, output
         schema = self.schema('ThreadStartParams')

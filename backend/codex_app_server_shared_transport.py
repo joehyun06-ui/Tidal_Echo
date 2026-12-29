@@ -476,6 +476,11 @@ class CodexSharedAppServerRuntime:
                     raise ValueError
                 # Never block the JSONL reader on a user decision: interrupts,
                 # terminal notifications and unrelated RPC replies must still flow.
+                # A native approval would apply to the relay process itself.
+                # Only isolated project proposals can be accepted by the owner.
+                if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+                    await self._write_message({"id": request_id, "result": {"decision": "decline"}}, owner=owner)
+                    return
                 if method == 'item/tool/call' and self._tool_handler is not None:
                     if request_id in self._tool_tasks:
                         raise ValueError

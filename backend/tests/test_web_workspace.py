@@ -173,6 +173,13 @@ class Workspace(unittest.IsolatedAsyncioTestCase):
         await self.create()
         await self.post("share", token="", enabled=True)
         self.turn("读一下项目")
+        manager, invoke = await self.codex_tools()
+        self.assertFalse((await invoke({"action": "inspect"}, "other"))["success"])
+        result = await invoke({"action": "inspect"})
+        self.assertTrue(result["success"])
+        self.assertIn("模拟计划", str(result))
+
+    async def codex_tools(self):
         gen = self.path.with_name("jobs.db")
         jobs.initialize(gen)
         jobs.pin_session(
@@ -221,10 +228,7 @@ class Workspace(unittest.IsolatedAsyncioTestCase):
                 }
             )
 
-        self.assertFalse((await invoke({"action": "inspect"}, "other"))["success"])
-        result = await invoke({"action": "inspect"})
-        self.assertTrue(result["success"])
-        self.assertIn("模拟计划", str(result))
+        return manager, invoke
 
     async def test_bundle_pause_restart_resume_and_notice(self):
         await self.create()

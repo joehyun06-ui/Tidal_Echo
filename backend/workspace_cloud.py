@@ -180,7 +180,7 @@ async def sandbox(target, secret, vm, items):
     from render.sandbox import NetworkPolicy, EgressRule, SandboxExecOutput, SandboxExecExit
     name, source, packages = vm["name"], vm["source"], vm["packages"]
     shell_mode = "entries" in vm and name == "task.sh"
-    check(len(items) <= (tree.MAX_FILES+24 if shell_mode else 24)
+    check(len(items) <= (tree.MAX_FILES+24 if "entries" in vm else 24)
           and all(f["name"].casefold() != name.casefold() for f in items), "materials")
     check(len({f["name"].casefold() for f in items}) == len(items), "duplicate", 409)
     py = name.endswith(".py")
@@ -207,7 +207,7 @@ async def sandbox(target, secret, vm, items):
         # Only explicit inputs go into the upload, never the relay's cwd or env.
         with TemporaryDirectory() as tmp:
             for item in [*items, {"name": name, "text": source}]:
-                dest = Path(tmp)/(tree.path(item["name"]) if shell_mode else d.filename(item["name"]))
+                dest = Path(tmp)/(tree.path(item["name"]) if "entries" in vm else d.filename(item["name"]))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(item["text"].encode())
             await sdk.copy_to(box.id, tmp, "/tmp/work")
@@ -240,6 +240,8 @@ def record_vm(path, owner, t, code, output, archive=None):
         a.post(db, pid, ticket, "sandbox", "vm", label+"\n"+output[:1200])
         if j["kind"] == "vm":
             if archive is not None:
+                from . import workspace_chat
+                workspace_chat.prepare_sync(db, pid, ticket, vm, archive)
                 fid = d.put(db, pid, "运行-"+ticket[:12]+".zip", archive, "sandbox")
             else:
                 fid = d.put(db, pid, "运行-"+ticket[:12]+".txt", (label+"\n"+output).encode(), "sandbox")

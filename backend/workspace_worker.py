@@ -16,7 +16,7 @@ PROMPT = ("按 task 完成一份可以独立交付的 Markdown 文档，直接�
 TIMEOUT = 150_000
 
 
-def command(db, project, data, common):
+def command(db, project, data, common, *, approved_machine=None):
     pid, op, ticket = project["id"], data["op"], ident(data["ticket"])
     if op == "start":
         pair = data.get("kind") == "pair"
@@ -63,7 +63,7 @@ def command(db, project, data, common):
         db.execute("""INSERT INTO desk_jobs VALUES(?,?,?,?,?,?,?,'queued',0,?,NULL,'','',0)""",
                    (pid, ticket, kind, sid, provider, prompt, json.dumps(choice), desk.now()))
         if kind in agent.KINDS:
-            agent.start(db, pid, ticket, data)
+            agent.start(db, pid, ticket, data, approved_machine=approved_machine)
         if pair:
             db.execute("INSERT INTO desk_reviews VALUES(?,?,?,NULL)",
                        (ticket, reviewer, "api" if provider == "codex" else "codex"))

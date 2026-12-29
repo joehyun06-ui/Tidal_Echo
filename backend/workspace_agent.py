@@ -173,7 +173,7 @@ def app_state(db, pid, app):
     return json.loads(row[1]) if row else None
 
 
-def start(db, pid, ticket, data):
+def start(db, pid, ticket, data, *, approved_machine=None):
     kind = data["kind"]
     cap = number(data["budget"])
     check((kind == "agent" and 2 <= cap <= 8) or (kind == "consult" and cap == 1) or
@@ -197,7 +197,7 @@ def start(db, pid, ticket, data):
         mem["tree"] = data["tree"]
     if kind == "vm":
         from . import workspace_cloud as cloud
-        mem.update(cloud.prepare(db, pid, data))
+        mem.update({"vm": approved_machine} if approved_machine else cloud.prepare(db, pid, data))
     db.execute("INSERT INTO desk_flow VALUES(?,?,0,?,'',0,0,?)", (ticket, cap, encode(mem), d.new_id()))
     post(db, pid, ticket, "me", "message", data["prompt"])
 

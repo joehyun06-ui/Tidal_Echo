@@ -1,0 +1,192 @@
+"""Real project transactions and API + Codex routing, external execution stays local."""
+import io
+import json
+import sqlite3
+import unittest
+import zipfile
+from contextlib import closing
+from unittest.mock import AsyncMock, patch
+
+from backend import web_mcp_chat as mcp, web_workspace as d, workspace_cloud as cloud, workspace_tree as tree
+from backend.tests import test_workspace_lab as lab, test_web_workspace as fixture
+
+
+class Chat(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixture.Workspace.asyncSetUp
+    post = fixture.Workspace.post
+    create = fixture.Workspace.create
+    save = fixture.Workspace.save
+    turn = fixture.Workspace.turn
+    codex_tools = fixture.Workspace.codex_tools
+    connect = lab.Lab.connect
+
+    async def setup_chat(self, render=False, message="修改项目文件并运行测试"):
+        await self.create()
+        self.fid = await self.save()
+        if render:
+            await self.connect()
+        for name in ("src/input.csv", "private.py"):
+            await self.post("tree_write", path=name, digest="", body="initial")
+        self.token = (await self.post("chat_share", token="", tree=["src/input.csv"]))["token"]
+        self.turn(message)
+        self.ctx = mcp.prepare(self.path, "a", 1)
+
+    async def call(self, action, **more):
+        return json.loads(await self.ctx.invoke(d.NAME, dict(action=action, **more)))
+
+    async def status(self, sid="a"):
+        return d.owner(self.path, {"op": "chat_status", "sid": sid, "id": ""})
+
+    async def decide(self, code=200, approved=True, op="chat_decide", **values):
+        ticket = (await self.status())["ticket"]
+        return await self.post(op, code, token=self.token, ticket=ticket, approved=approved, **values)
+
+    async def test_minimal_grants_and_private_context(self):
+        self.assertEqual(await self.status(), {})
+        await self.create()
+        await self.post("share", token="", enabled=True)
+        self.turn("修改项目文件")
+        ctx = mcp.prepare(self.path, "a", 1)
+        spec = next(t for t in ctx.definitions() if t["name"] == d.NAME)
+        self.assertNotIn("replace", spec["parameters"]["properties"]["action"]["enum"])
+        old = (await self.post("read"))["token"]
+        await self.post("chat_share", token=old, tree=[])
+        self.assertIn("revoked", await ctx.invoke(d.NAME, {"action": "inspect"}))
+        self.assertIsNone(mcp.prepare(self.path, "a", 1).workspace)
+        self.assertEqual(await self.status("b"), {})
+
+    async def test_new_download_and_explicit_intent(self):
+        await self.setup_chat(message="帮我新建文件 结果.csv")
+        saved = await self.call("save", name="结果.csv", text="x,y\n2,3")
+        self.assertEqual((await self.status())["output"], saved["file"])
+        self.assertEqual(await self.post("download", file=saved["file"]), b"x,y\n2,3")
+        self.turn("你好")
+        self.assertEqual((await self.call("inspect"))["error"], "ask_first")
+
+    async def test_flat_replace_replay_and_wrong_session(self):
+        await self.setup_chat()
+        spec = next(t for t in self.ctx.definitions() if t["name"] == d.NAME)
+        actions = spec["parameters"]["properties"]["action"]["enum"]
+        self.assertIn("replace", actions)
+        self.assertNotIn("shell_exec", actions)
+        old = await self.call("read", file=self.fid, offset=0)
+        bad = await self.call("replace", file=self.fid, digest="", text="改")
+        self.assertEqual(bad["error"], "tree_conflict")
+        r = await self.call("replace", file=self.fid, digest=old["digest"], text="改")
+        self.assertTrue(r["pending"])
+        self.assertFalse(r["executed"])
+        self.assertEqual((await self.post("file", file=self.fid))["text"], old["text"])
+        self.assertEqual(await self.status("b"), {})
+        self.assertNotIn("request", await self.status())
+        self.assertIn("+改", (await self.post("read"))["chat"]["request"]["diff"])
+        await self.decide(403, sid="b")
+        self.assertEqual((await self.decide())["chat"]["state"], "saved")
+        self.assertEqual((await self.post("file", file=self.fid))["text"], "改")
+        await self.decide(409)
+
+    async def test_tree_authorization_and_version_history(self):
+        await self.setup_chat()
+        self.assertNotIn("private.py", str(await self.call("inspect")))
+        denied = await self.call("ws_read", path="private.py", offset=0)
+        self.assertEqual(denied["error"], "tree_denied")
+        src = (await self.call("ws_read", path="src/input.csv", offset=0))["data"]
+        change = await self.call("ws_edit", path=src["path"], digest=src["digest"],
+                                 match="initial", replacement="final")
+        self.assertTrue(change["pending"])
+        self.assertEqual((await self.post("tree_read", path=src["path"]))["body"], "initial")
+        await self.decide()
+        self.assertEqual((await self.post("tree_read", path=src["path"]))["body"], "final")
+        previous = (await self.post("tree_versions"))["versions"][0]
+        self.assertEqual(previous["path"], src["path"])
+        self.assertEqual((await self.post("tree_revision", version=previous["rev"]))["body"], src["content"])
+
+    async def test_stale_approval_and_revoke(self):
+        await self.setup_chat()
+        await self.call("ws_write", path="output.md", digest="", body="hello")
+        await self.save("别处.md", "已变更")
+        self.assertEqual((await self.status())["state"], "expired")
+        await self.decide(409)
+        ticket = (await self.status())["ticket"]
+        await self.post("revoke")
+        self.assertEqual(await self.status(), {})
+        self.assertEqual((await self.call("result"))["error"], "revoked")
+        await self.post("chat_decide", 403, ticket=ticket, token=self.token, approved=True)
+
+    async def test_refuse_changed_turn_and_expiry(self):
+        await self.setup_chat()
+        await self.call("ws_write", path="out.txt", digest="", body="1")
+        with patch.object(d, "now", return_value=d.now()+1801000):
+            self.assertEqual(await self.decide(409), "expired")
+        self.turn("修改项目文件并运行测试", private=True)
+        await self.decide(409)
+
+    async def test_codex_plugin_list_and_denial(self):
+        await self.setup_chat(render=True)
+        manager, invoke = await self.codex_tools()
+        result = await manager.handle({"threadId":"t", "turnId":"r", "callId":"list",
+                                       "tool":"guiting_plugin_list", "arguments":{}})
+        self.assertTrue(result["success"])
+        spec = next(t for t in json.loads(result["contentItems"][0]["text"])["tools"] if t["name"] == d.NAME)
+        self.assertIn("shell_exec", spec["parameters"]["properties"]["action"]["enum"])
+        args = dict(action="shell_exec", script="python3 -V", tree=[], files=[], outputs=[], sync=[])
+        self.assertFalse((await invoke(args, "other"))["success"])
+        self.assertTrue((await invoke(args))["success"])
+        self.assertEqual((await self.decide(approved=False))["chat"]["state"], "declined")
+        await self.decide(409)
+        self.assertFalse((await self.post("read"))["current"]["jobs"])
+
+    async def test_pinned_vm_approved_artifact_and_explicit_writeback(self):
+        await self.setup_chat(render=True)
+        opts = dict(source="print('demo')", name="main.py", packages="openpyxl==3.1.5", files=[self.fid],
+                    tree=["src/input.csv"], outputs=["report.xlsx"], sync=["src/input.csv"])
+        for extra in [dict(sync=["private.py"]), dict(outputs=["../x"]), dict(packages="test"), dict(tree=["private.py"])]:
+            self.assertIn("error", await self.call("vm", **{**opts, **extra}))
+        self.assertTrue((await self.call("vm", **opts))["pending"])
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            z.writestr("artifacts/report.xlsx", b"fixture")
+            z.writestr("artifacts/src/input.csv", b"edited")
+        with patch.object(cloud, "sandbox", new_callable=AsyncMock, return_value=(0, "ok", b.getvalue())) as run:
+            await self.worker.tick()
+            run.assert_not_awaited()
+            self.assertEqual((await self.decide())["chat"]["state"], "queued")
+            await self.worker.tick()
+            await self.worker.tick()
+            self.assertEqual(run.await_count, 1)
+            _, _, vm, items = run.call_args.args
+            self.assertEqual(vm["packages"], opts["packages"])
+            self.assertEqual([f["name"] for f in items], ["计划.md", "src/input.csv"])
+        s = (await self.post("read"))["chat"]
+        self.assertTrue(s["sync"])
+        self.assertIn("+edited", s["changes"][0]["diff"])
+        self.assertEqual((await self.post("tree_read", path="src/input.csv"))["body"], "initial")
+        self.assertEqual(await self.post("download", file=s["output"]), b.getvalue())
+        await self.decide(op="chat_sync")
+        self.assertEqual((await self.post("tree_read", path="src/input.csv"))["body"], "edited")
+        await self.decide(409, op="chat_sync")
+
+    async def test_revoke_blocks_queued_command(self):
+        await self.setup_chat(render=True)
+        args = dict(script="python3 -V", tree=[], files=[], outputs=[], sync=[])
+        self.assertTrue((await self.call("shell_exec", **args))["pending"])
+        await self.decide()
+        await self.post("share", enabled=True, token=self.token)
+        with patch.object(cloud, "sandbox", new_callable=AsyncMock) as run:
+            await self.worker.tick()
+            run.assert_not_awaited()
+        self.assertEqual((await self.post("read"))["current"]["jobs"][0]["state"], "cancelled")
+
+    async def test_develop_uses_existing_agent_with_repair(self):
+        await self.setup_chat()
+        self.assertTrue((await self.call("develop", prompt="测试并修复", budget=4, tree=["src/input.csv"], files=[]))["pending"])
+        self.model.assert_not_awaited()
+        await self.decide()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE api_web_generations SET status='completed'")
+        self.model.side_effect = [lab.decision("test", source="assert 1 == 0"),
+                                  lab.decision("answer", text="已核对")]
+        await self.worker.tick()
+        self.assertEqual((await self.status())["state"], "done")
+        self.assertEqual(self.model.await_count, 2)
+        self.assertNotIn("private.py", str(self.model.call_args))
+        self.assertIn("failure", str(self.model.call_args))
