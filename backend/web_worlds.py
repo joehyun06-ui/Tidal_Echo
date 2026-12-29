@@ -95,8 +95,10 @@ def db(path):
 def read_book(c, wid):
     row = c.execute("SELECT * FROM web_au_books WHERE id=?", (ident(wid),)).fetchone()
     check(row is not None, "missing", 404)
-    from . import web_elsewhere
-    return {**dict(row), "fields": book(json.loads(row["fields"])), "profile": web_elsewhere.read(c, wid)}
+    from . import web_elsewhere, web_au_play
+    play = web_au_play.read(c, wid)
+    return {**dict(row), "fields": book(json.loads(row["fields"])), "profile": web_elsewhere.read(c, wid),
+            **({"play": play} if play else {})}
 
 
 def expect_rev(current, body):
@@ -132,8 +134,8 @@ def read(path, wid, n=None):
 
 
 def save(path, body):
-    from . import web_elsewhere
-    keys(body, "id", "title", "cover", "fields", "rev", *(["profile"] if "profile" in body else []))
+    from . import web_elsewhere, web_au_play
+    keys(body, "id", "title", "cover", "fields", "rev", *(k for k in ("profile", "play") if k in body))
     wid, rev = ident(body["id"]), number(body["rev"])
     title, fields = label(body["title"]), book(body["fields"])
     check(body["cover"] in COVERS and bool(fields["setting"].strip()), "setting_required")
@@ -141,11 +143,16 @@ def save(path, body):
         previous = c.execute("SELECT * FROM web_au_books WHERE id=?", (wid,)).fetchone()
         old_profile = web_elsewhere.read(c, wid)
         profile = web_elsewhere.profile(body.get("profile", old_profile))
-        if previous and old_profile == profile and (previous["title"], previous["cover"], previous["fields"]) == (title, body["cover"], dump(fields)):
+        old_play = web_au_play.read(c, wid)
+        play = web_au_play.options(body["play"]) if "play" in body else old_play
+        if previous and old_profile == profile and play == old_play and (
+                previous["title"], previous["cover"], previous["fields"]) == (title, body["cover"], dump(fields)):
             return detail(c, wid)
         check((previous["rev"] if previous else 0) == rev, "changed", 409)
         if not previous:
             check(c.execute("SELECT count(*) FROM web_au_books").fetchone()[0] < 100, "shelf_full", 409)
+        if play != old_play:
+            web_au_play.save(c, wid, play)
         c.execute("INSERT OR REPLACE INTO web_au_profiles VALUES(?,?)", (wid, dump(profile)))
         c.execute("INSERT OR REPLACE INTO web_au_books VALUES(?,?,?,?,?,?)",
                   (wid, title, body["cover"], dump(fields), rev + 1, now()))

@@ -45,7 +45,7 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
         legacy.check_internal_auth(request)
 
         async def operation():
-            b = web_au_draft.validate(await body_of(request, 4800))
+            b = web_au_draft.validate(await body_of(request, 15000))
             return await web_au_draft.generate(b, legacy, integration, runtime, api)
         return await run(operation)
 
@@ -79,6 +79,16 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
 
 
 def install_relay(relay):
+    @relay.app.api_route("/app/au/words", methods=["GET", "POST"])
+    async def word_pools(request: Request):
+        relay.check_auth(request)
+
+        async def operation():
+            from .web_au_play import words
+            changes = await body_of(request, 144000) if request.method == "POST" else None
+            return await asyncio.to_thread(words, relay.DB_PATH, changes)
+        return await run(operation)
+
     @relay.app.api_route("/app/au", methods=["GET", "POST"])
     async def library(request: Request):
         relay.check_auth(request)
@@ -114,7 +124,7 @@ def install_relay(relay):
         relay.check_auth(request)
 
         async def operation():
-            b = web_au_draft.validate(await body_of(request, 4800))
+            b = web_au_draft.validate(await body_of(request, 15000))
             try:
                 result = await asyncio.to_thread(relay.loop_json, "/loop/au/draft", method="POST", body=b)
             except HTTPException as exc:
