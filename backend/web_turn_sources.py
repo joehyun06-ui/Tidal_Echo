@@ -12,7 +12,7 @@ from .web_session_context import META_KEY, CURRENT_VERSION
 STATES = ("available", "read", "partial", "unread", "unknown")
 BAD = re.compile(r"sk[-_]|gh[pousr]_|github_pat|bearer|eyJ[A-Za-z0-9_-]{8}|access.?key|api.?key|password|secret|token|密钥|密码|://|[A-Za-z0-9_-]{24}", re.I)
 KINDS = ("file", "tree", "photo", "prompt", "profile", "skill", "world", "field",
-         "lore", "past", "recall", "history", "images", "omitted", "continuity", "memory", "moment", "project_tools", "citation")
+         "lore", "past", "recall", "history", "images", "omitted", "continuity", "memory", "moment", "project_tools", "citation", "confirmed")
 TABLE = """CREATE TABLE IF NOT EXISTS web_input_receipts(
   provider TEXT, sid TEXT, mid INTEGER, stamp INTEGER, evidence TEXT, PRIMARY KEY(provider,sid,mid))"""
 ERRORS = (sqlite3.Error, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError, OSError)
@@ -186,6 +186,9 @@ def receipt(db, service, sid, mid, source, details, *, final=False, completed=Fa
         if not assembled and not log:
             return None
         if not context.get("world"):
+            if context.get("confirmed_notes"):
+                for note in context["confirmed_notes"]:
+                    add("confirmed", "read" if assembled else "unknown", "来源 "+note[0][:8]+" 版本 "+str(note[1]))
             if source.get("keepsake_reference"):
                 add("citation", "read" if assembled else "unknown")
             if "files" in log:

@@ -134,6 +134,10 @@ def install_relay(relay):
         inline_cards.install(relay)
         from . import web_memo
         web_memo.install(relay)
+        from . import web_companion
+        web_companion.install(relay)
+        from . import web_recovery
+        web_recovery.install(relay)
         from . import web_postcards
         web_postcards.install(relay)
         from . import web_marginalia

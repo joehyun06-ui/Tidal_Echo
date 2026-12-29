@@ -850,8 +850,8 @@ def app_payload(msg: dict) -> dict:
     # Relationship snapshots belong to the generation receipt. Never copy them
     # into chat history or SSE. The owner reads current names via /app/relationship.
     frozen = meta.get("web_context_v1") if isinstance(meta, dict) else None
-    if isinstance(frozen, dict) and ("remarks" in frozen or "core_refs" in frozen or "listening" in frozen):
-        meta = {**meta, "web_context_v1": {k: v for k, v in frozen.items() if k not in ("remarks", "core_refs", "listening")}}
+    if isinstance(frozen, dict) and ("remarks" in frozen or "core_refs" in frozen or "listening" in frozen or "confirmed_notes" in frozen):
+        meta = {**meta, "web_context_v1": {k: v for k, v in frozen.items() if k not in ("remarks", "core_refs", "listening", "confirmed_notes")}}
     if msg["kind"] == "thinking":
         # Preserve the pagination cursor even for legacy, unclassified rows.
         meta = meta if isinstance(meta, dict) else {}
@@ -1965,14 +1965,19 @@ async def lifespan(app: FastAPI):
         worker_task = asyncio.create_task(worker.run_forever())
         worker_task.add_done_callback(_telegram_worker_done)
         app.state.telegram_worker_task = worker_task
-    from backend import postcard_worker
+    from backend import postcard_worker, web_companion
+    from types import SimpleNamespace
+    reminder_task = asyncio.create_task(web_companion.reminders(SimpleNamespace(
+        DB_PATH=DB_PATH, app_subs=app_subs, app_payload=app_payload, broadcast=broadcast,
+        notification_from_message=notification_from_message, push_to_all=push_to_all)))
     post_notices = asyncio.create_task(postcard_worker.notifications(DB_PATH, push_to_all))
     try:
         yield
     finally:
         app.state.shutting_down = True
         post_notices.cancel()
-        await asyncio.gather(post_notices, return_exceptions=True)
+        reminder_task.cancel()
+        await asyncio.gather(post_notices, reminder_task, return_exceptions=True)
         await push_delivery.close()
         shadow_task = getattr(app.state, "memory_formation_shadow_task", None)
         if shadow_task is not None:

@@ -270,6 +270,9 @@ def owner(path, data):
             if op.startswith("tree_"):
                 from . import workspace_tree
                 return workspace_tree.owner(db, scope, p, data)
+            if op.startswith("deck_"):
+                from .workspace_editions import handle
+                return handle(db,pid,data,common)
             if op in ("app", "app_save"):
                 return workspace_studio.app(db, p, data, common)
             if op in ("library", "collect", "forget", "import"):

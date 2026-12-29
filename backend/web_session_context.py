@@ -221,6 +221,8 @@ def copy_in_transaction(conn, source, target):
 def delete(conn, sid):
     from .web_handoff import invalidate
     invalidate(conn, sid)
+    from . import web_companion
+    web_companion.forget(conn, sid)
     from . import web_blackbox
     web_blackbox.invalidate(conn, sid, delete=True)
     from .web_context_budget import delete as delete_observation
@@ -272,6 +274,11 @@ def finalize_documents(conn, sid, text, meta):
     from .project_capabilities import restricted
     private = restricted(meta, sid)
     _freeze_documents(conn, sid, None if private else text, value)
+    if not private and not value.get("world") and not meta.get("autonomous"):
+        from .web_companion import freeze
+        notes = freeze(conn,sid)
+        if notes:
+            value["confirmed_notes"] = notes
     return {**meta, META_KEY: value}
 
 
@@ -379,6 +386,15 @@ def prompt_parts(meta, core_db=None):
         if value.get("version") != CURRENT_VERSION:
             raise ContextError("context_snapshot_invalid", 409)
         return "", world_prompt(value["world"])
+    if isinstance(value, dict) and "confirmed_notes" in value:
+        from .web_companion import guide
+        original = dict(value)
+        try:
+            hint = guide(original.pop("confirmed_notes"))
+        except (TypeError, ValueError):
+            raise ContextError("context_snapshot_invalid",409) from None
+        fixed, tail = prompt_parts({META_KEY: original}, core_db)
+        return fixed, tail + hint
     if isinstance(value, dict) and "web_call" in value:
         from .web_calls import guide
         if value.get("version") != CURRENT_VERSION or "voice_request" in value:
