@@ -45,13 +45,15 @@ def now():
 @contextmanager
 def transaction(path):
     from . import workspace_studio, workspace_agent, workspace_cloud, workspace_mcp, workspace_github_app
+    from . import workspace_rooms, workspace_tree
     with closing(sqlite3.connect(path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         scope = web_relationship.freeze(db)["relationship_id"]
         for statement in (SCHEMA + workspace_studio.SCHEMA + workspace_agent.SCHEMA + workspace_cloud.SCHEMA
-                          + workspace_mcp.SCHEMA + workspace_github_app.SCHEMA):
+                          + workspace_mcp.SCHEMA + workspace_github_app.SCHEMA
+                          + workspace_rooms.SCHEMA + workspace_tree.SCHEMA):
             db.execute(statement)
         yield db, scope
         db.commit()
@@ -148,14 +150,21 @@ def snapshot(db, scope, sid, pid=""):
     link = access(db, scope, sid)
     rows = db.execute("""SELECT p.id,p.title,p.updated,p.rev,
         (SELECT count(*) FROM desk_files WHERE project=p.id) AS count,
-        (SELECT count(*) FROM desk_jobs WHERE project=p.id AND unread=1) AS unread,
+        coalesce((SELECT archived FROM desk_views WHERE project=p.id),0) archived,
+        (SELECT count(*) FROM desk_reminders WHERE project=p.id AND fired=0) AS alarms,
+        (SELECT count(*) FROM desk_jobs WHERE project=p.id AND unread=1) +
+        (SELECT count(*) FROM desk_reminders WHERE project=p.id AND fired>0 AND seen=0) AS unread,
         (SELECT state FROM desk_jobs WHERE project=p.id ORDER BY rowid DESC LIMIT 1) AS latest
         FROM desk_projects p WHERE scope=? ORDER BY p.updated DESC,p.rowid DESC""", (scope,))
     result = {"projects": [dict(r) for r in rows], "linked": link["project"] if link else "",
               "token": link["token"] if link else ""}
     if pid:
         p = dict(project(db, scope, pid))
+        p["archived"] = next(r["archived"] for r in result["projects"] if r["id"] == pid)
         from . import workspace_github_app, workspace_mcp
+        from . import workspace_rooms, workspace_tree
+        workspace_rooms.snapshot(db, p)
+        workspace_tree.snapshot(db, p)
         workspace_github_app.snapshot(db, p)
         workspace_mcp.snapshot(db, p)
         p.pop("scope")
@@ -184,12 +193,20 @@ def notice(path):
         count, latest, active = db.execute("""SELECT sum(unread),max(CASE WHEN unread=1 THEN j.updated END),
             sum(j.state IN ('queued','checking','running','saving','pausing')) FROM desk_jobs j
             JOIN desk_projects p ON p.id=j.project JOIN web_relationship r ON r.relationship_id=p.scope""").fetchone()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_reminders'").fetchone():
+            pending, done, stamp = db.execute("""SELECT sum(fired=0),sum(fired>0),max(fired)
+                FROM desk_reminders a JOIN desk_projects p ON a.project=p.id
+                JOIN web_relationship r ON r.relationship_id=p.scope WHERE seen=0""").fetchone()
+            count = (count or 0)+(done or 0)
+            active = (active or 0)+(pending or 0)
+            latest = max(latest or 0, stamp or 0)
         return {"unread": count or 0, "latest": latest or "", "active": active or 0}
 
 
 def owner(path, data):
     from . import workspace_worker, workspace_studio, workspace_agent, workspace_cloud
     op = data["op"]
+    check(isinstance(op, str))
     if op == "notice":
         keys(data, "op")
         return notice(path)
@@ -221,6 +238,9 @@ def owner(path, data):
                        (scope, pid, w.label(data["title"]), text(data["brief"], 2000), now()))
         else:
             p = project(db, scope, pid)
+            archived = db.execute("SELECT archived FROM desk_views WHERE project=?", (pid,)).fetchone()
+            check(not archived or not archived[0] or op in ("hall_shelve", "hall_dismiss", "hall_search", "hall_context"),
+                  "archived", 409)
             if op in ("file", "download"):
                 keys(data, "op", "sid", "id", "file")
                 item = file(db, pid, data["file"])
@@ -230,13 +250,19 @@ def owner(path, data):
                 return {"name": item["name"], "text": item["body"].decode(), "rev": p["rev"]}
             common = ("op", "sid", "id", "rev")
             check(number(data["rev"]) == p["rev"], "changed", 409)
+            if op.startswith("hall_"):
+                from . import workspace_rooms
+                return workspace_rooms.owner(db, scope, p, data)
+            if op.startswith("tree_"):
+                from . import workspace_tree
+                return workspace_tree.owner(db, scope, p, data)
             if op in ("app", "app_save"):
                 return workspace_studio.app(db, p, data, common)
             if op in ("library", "collect", "forget", "import"):
                 return workspace_studio.library(db, scope, p, data, common)
             if op in ("web_open", "web_save", "web_event"):
                 return workspace_agent.web(db, p, data, common)
-            if op in ("rules", "clear_board", "approve"):
+            if op in ("rules", "clear_board", "approve", "steer"):
                 workspace_agent.owner(db, p, data, common)
             elif op == "connect":
                 workspace_cloud.connect(path, db, p, data, common)

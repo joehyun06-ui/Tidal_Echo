@@ -23,6 +23,14 @@ def command(db, project, data, common):
         extra = ("reviewer",) if pair else ()
         if data.get("kind") in agent.KINDS:
             extra = ("budget", "file", "packages") if data["kind"] == "vm" else ("budget",)
+        if data.get("kind") == "consult" and "reply_app" in data:
+            extra += ("reply_app",)
+        if data.get("kind") in ("agent", "consult") and "photos" in data:
+            extra += ("photos",)
+        if data.get("kind") == "agent" and "tree" in data:
+            extra += ("tree",)
+        if data.get("kind") == "vm" and "shell" in data:
+            extra += ("shell", "tree", "outputs")
         keys(data, *common, "ticket", "kind", "provider", "prompt", "files", *extra)
         desk.available(db, pid)
         choice, kind, provider = data["files"], data["kind"], data["provider"]
@@ -112,6 +120,11 @@ def ready(path):
             return False
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_flow'").fetchone():
             return True  # one-time schema migration
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_reminders'").fetchone()
+                and db.execute("""SELECT 1 FROM desk_reminders a JOIN desk_projects p ON a.project=p.id
+                    JOIN web_relationship r ON r.relationship_id=p.scope
+                    WHERE a.fired=0 AND a.due<=? LIMIT 1""", (desk.now(),)).fetchone()):
+            return True
         return db.execute("""SELECT 1 FROM desk_jobs WHERE
             (state IN ('queued','checking','saving') AND ticket NOT IN (SELECT ticket FROM desk_flow WHERE wake>?))
             OR (state IN ('running','pausing') AND updated<?) LIMIT 1""", (desk.now(), desk.now()-TIMEOUT)).fetchone()
@@ -121,6 +134,8 @@ def step(path):
     if not ready(path):
         return
     with desk.transaction(path) as (db, scope):
+        from . import workspace_rooms
+        workspace_rooms.deliver(db, scope)
         j = db.execute("""SELECT j.* FROM desk_jobs j JOIN desk_projects p ON j.project=p.id WHERE p.scope=?
             AND j.ticket NOT IN (SELECT ticket FROM desk_flow WHERE wake>?)
             AND (j.state IN ('queued','checking','saving') OR

@@ -5,6 +5,8 @@ import asyncio
 import base64
 import difflib
 import json
+import io
+import zipfile
 import logging
 import re
 import shlex
@@ -14,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import web_workspace as d, workspace_agent as a
+from . import web_workspace as d, workspace_agent as a, workspace_tree as tree
 from .web_worlds import check, Error, keys, number, ident
 
 SCHEMA = (
@@ -97,7 +99,21 @@ def program(name, source, packages):
     return {"name": name, "source": source, "packages": " ".join(pins)}
 
 
+def shell(db, pid, script, names, outputs):
+    script = d.text(script, 12000).strip()
+    check(script and isinstance(outputs, list) and len(outputs) <= 8)
+    paths = [tree.path(name) for name in outputs]
+    check(len(paths) == len(set(paths)))
+    src = tree.allowed(db, pid, names)
+    check(all(r["path"].split("/")[0].casefold() != "task.sh" for r in src), "duplicate", 409)
+    return dict(name="task.sh", source=script, packages="", entries=src, outputs=paths)
+
+
 def prepare(db, pid, data):
+    if "shell" in data:
+        check(not data["files"] and not data["file"] and not data["packages"])
+        vm = shell(db, pid, data["shell"], data["tree"], data["outputs"])
+        return {"vm": {**vm, "config": version(db, pid, "render")}}
     f = d.file(db, pid, data["file"])
     check(f["id"] not in data["files"] and not f["name"].endswith(".zip"))
     check(len(data["files"]) <= 24, "materials")
@@ -113,14 +129,60 @@ def setup(path, owner, t):
             return
         cfg, target, secret = credentials(path, db, j["project"], "render")
         check(t["machine"]["config"] == cfg, "config_changed", 409)
-        return target, secret
+        if "entries" in t["machine"]:
+            docs = [tree.read(db, j["project"], r["path"]) for r in t["machine"]["entries"]]
+            check(all(r["digest"] == doc["digest"] for r, doc in zip(t["machine"]["entries"], docs)),
+                  "tree_conflict", 409)
+            return target, secret, docs
+        return target, secret, []
+
+
+# This reader is sent to the VM. No server-side file access or archive extraction.
+COLLECT = """
+import base64,json,sys
+from pathlib import Path
+out={}
+for name in sys.argv[1:]:
+ p=Path(name)
+ if not p.is_file() or not p.resolve().is_relative_to(Path.cwd()):raise SystemExit(1)
+ with p.open('rb') as stream: value=stream.read(262145)
+ if len(value)>262144:raise SystemExit(1)
+ out[name]=base64.b64encode(value).decode()
+print(json.dumps(out))
+"""
+
+
+async def collect(sdk, box, names, output):
+    from render.sandbox import SandboxExecOutput, SandboxExecExit
+    cmd = "cd /tmp/work && timeout 10 python3 -I -S -c "+shlex.quote(COLLECT)+" "+shlex.join(names)
+    raw, rc = "", None
+    async for event in sdk.exec(box, cmd):
+        if isinstance(event, SandboxExecOutput):
+            raw += event.data
+            check(len(raw) <= 3_000_000, "output_limit")
+        if isinstance(event, SandboxExecExit):
+            rc = event.exit_code
+    check(rc == 0, "artifacts")
+    data = json.loads(raw)
+    check(isinstance(data, dict) and set(data) == set(names), "artifacts")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("run.log", output.encode())
+        for name in names:
+            value = base64.b64decode(data[name], validate=True)
+            check(len(value) <= 262144, "output_limit")
+            z.writestr("artifacts/"+tree.path(name), value)
+    return buf.getvalue()
 
 
 async def sandbox(target, secret, vm, items):
     from render import RenderAsync
     from render.sandbox import NetworkPolicy, EgressRule, SandboxExecOutput, SandboxExecExit
     name, source, packages = vm["name"], vm["source"], vm["packages"]
-    check(len(items) <= 24 and all(f["name"].casefold() != name.casefold() for f in items), "materials")
+    shell_mode = "entries" in vm and name == "task.sh"
+    check(len(items) <= (tree.MAX_FILES+24 if shell_mode else 24)
+          and all(f["name"].casefold() != name.casefold() for f in items), "materials")
+    check(len({f["name"].casefold() for f in items}) == len(items), "duplicate", 409)
     py = name.endswith(".py")
     registries = ("pypi.org", "files.pythonhosted.org") if py else ("registry.npmjs.org",)
     policy = "deny-all"
@@ -133,6 +195,9 @@ async def sandbox(target, secret, vm, items):
     interpreter = "PYTHONPATH=.deps" if py else "NODE_PATH=$PWD/.deps/node_modules"
     command = ("cd /tmp/work && " + install + interpreter + " timeout -k 2 40 "
                + ("python3 " if py else "node ") + shlex.quote("./"+name))
+    if shell_mode:
+        check(not packages and policy == "deny-all")
+        command = "cd /tmp/work && timeout -k 2 40 bash --noprofile --norc ./task.sh"
     workspace, _, build = target.partition("/")
     sdk = RenderAsync(token=secret, owner_id=workspace).sandboxes
     opts = {"build_id": build} if build else {}
@@ -142,7 +207,9 @@ async def sandbox(target, secret, vm, items):
         # Only explicit inputs go into the upload, never the relay's cwd or env.
         with TemporaryDirectory() as tmp:
             for item in [*items, {"name": name, "text": source}]:
-                (Path(tmp)/d.filename(item["name"])).write_bytes(item["text"].encode())
+                dest = Path(tmp)/(tree.path(item["name"]) if shell_mode else d.filename(item["name"]))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(item["text"].encode())
             await sdk.copy_to(box.id, tmp, "/tmp/work")
         output, code = "", None
         async for event in sdk.exec(box.id, command):
@@ -152,7 +219,10 @@ async def sandbox(target, secret, vm, items):
             elif isinstance(event, SandboxExecExit):
                 code = event.exit_code
         check(type(code) is int, "sandbox")
-        return code, re.sub(r"[\x00-\x08\x0b-\x1f]", "", output.replace("\r", "\n"))
+        log = re.sub(r"[\x00-\x08\x0b-\x1f]", "", output.replace("\r", "\n"))
+        if code == 0 and vm.get("outputs"):
+            return code, log, await collect(sdk, box.id, vm["outputs"], log)
+        return code, log
     finally:
         try:
             await asyncio.wait_for(sdk.terminate(box.id), 12)
@@ -160,7 +230,7 @@ async def sandbox(target, secret, vm, items):
             logging.getLogger(__name__).warning("Sandbox termination pending for %s (hard timeout 180s)", box.id)
 
 
-def record_vm(path, owner, t, code, output):
+def record_vm(path, owner, t, code, output, archive=None):
     from .workspace_worker import finish
     with d.transaction(path) as (db, scope):
         j, _ = a.valid(db, owner, scope, t)
@@ -169,7 +239,10 @@ def record_vm(path, owner, t, code, output):
         label = "退出码 %d · %s" % (code, vm["name"])
         a.post(db, pid, ticket, "sandbox", "vm", label+"\n"+output[:1200])
         if j["kind"] == "vm":
-            fid = d.put(db, pid, "运行-"+ticket[:12]+".txt", (label+"\n"+output).encode(), "sandbox")
+            if archive is not None:
+                fid = d.put(db, pid, "运行-"+ticket[:12]+".zip", archive, "sandbox")
+            else:
+                fid = d.put(db, pid, "运行-"+ticket[:12]+".txt", (label+"\n"+output).encode(), "sandbox")
             finish(db, j, "failed" if code else "done", "exit" if code else "", fid=fid)
         else:
             mem["steps"].append({"action": "vm", "exit": code, "output": output[:2000], "name": vm["name"]})
@@ -187,14 +260,16 @@ async def execute(worker, owner, t, payload):
         return
     try:
         async with asyncio.timeout(130):
-            code, output = await sandbox(*config, t["machine"], payload["files"])
+            target, secret, docs = config
+            files = payload["files"]+[dict(name=r["path"], text=r["body"]) for r in docs]
+            result = await sandbox(target, secret, t["machine"], files)
     except (TimeoutError, Error):
         raise
     except Exception:
         raise Error("sandbox", 502) from None
     if t["sid"]:
         await asyncio.to_thread(worker.verify, owner, t, False)
-    await asyncio.to_thread(record_vm, worker.path, owner, t, code, output)
+    await asyncio.to_thread(record_vm, worker.path, owner, t, *result)
 
 
 # Only regular source files. Never stage repository automation or hidden configuration.
@@ -261,8 +336,10 @@ def read(client, ref, path):
 def push(client, draft, text):
     branch, base, tree = head(client)
     check(base == draft["base"] and branch == draft["branch"], "changed", 409)
-    change = {"path": draft["path"], "type": "blob", "mode": draft["mode"], "content": text}
-    tree = sha(request(client, "git/trees", {"base_tree": tree, "tree": [change]})["sha"])
+    changes = [{"path": f["path"], "mode": f["mode"], "type": "blob", "content": text[f["path"]]}
+               for f in draft["entries"]] if "entries" in draft else [
+                   {"path": draft["path"], "type": "blob", "mode": draft["mode"], "content": text}]
+    tree = sha(request(client, "git/trees", {"base_tree": tree, "tree": changes})["sha"])
     title = "Workspace · "+draft["path"]
     commit = sha(request(client, "git/commits", {"message": title, "parents": [base], "tree": tree})["sha"])
     name = "workspace/"+draft["nonce"]
@@ -332,7 +409,7 @@ def github(path, data):
 
 def delivery_op(path, data):
     pid, op = ident(data["id"]), data["op"]
-    extra = {"repo_import": ("path",), "repo_diff": ("path", "file"), "repo_submit": ("nonce",),
+    extra = {"repo_pull": ("paths",), "repo_compare": ("paths",), "repo_import": ("path",), "repo_diff": ("path", "file"), "repo_submit": ("nonce",),
              "repo_status": (), "repo_deploy": ("ref",), "repo_ack": ("claim",)}
     check(op in extra)
     keys(data, "id", "op", "sid", "rev", *extra[op])
@@ -342,6 +419,8 @@ def delivery_op(path, data):
     claim, app = "", None
     with d.transaction(path) as (db, scope):
         check(d.project(db, scope, pid)["rev"] == rev, "changed", 409)
+        shelf = db.execute("SELECT archived FROM desk_views WHERE project=?", (pid,)).fetchone()
+        check(not shelf or not shelf[0], "archived", 409)
         version_id, repo, secret = credentials(path, db, pid, "github")
         if secret is None:
             from . import workspace_github_app as gh
@@ -361,11 +440,26 @@ def delivery_op(path, data):
             if op == "repo_submit":
                 draft = json.loads(saved["preview"] or "{}")
                 check(draft and draft["nonce"] == ident(data["nonce"]) and draft["rev"] == rev, "changed", 409)
-                content = d.file(db, pid, draft["file"])["body"].decode()
+                if "entries" in draft:
+                    content = {r["path"]: tree.read(db, pid, r["path"])["body"] for r in draft["entries"]}
+                    check(all(tree.digest(content[r["path"]]) == r["digest"] for r in draft["entries"]),
+                          "tree_conflict", 409)
+                else:
+                    content = d.file(db, pid, draft["file"])["body"].decode()
             else:
                 check(not pr.get("deployment") and sha(data["ref"]), "changed", 409)
             claim = d.new_id()
             db.execute("UPDATE desk_delivery SET claim=?,preview='' WHERE project=?", (claim, pid))
+        if op in ("repo_pull", "repo_compare"):
+            d.available(db, pid)
+            paths = data["paths"]
+            check(isinstance(paths, list) and 1 <= len(paths) <= 8 and len(set(paths)) == len(paths))
+            paths = [tree.path(repo_path(k)) for k in paths]
+            check(sum(k.count("/")+2 for k in paths) <= 40, "repo_large", 413)
+            if op == "repo_compare":
+                content = {k: tree.read(db, pid, k)["body"] for k in paths}
+            else:
+                check(all(not tree.get(db, pid, k) for k in paths), "duplicate", 409)
         if op in ("repo_diff", "repo_import"):
             dest = repo_path(data["path"])
             if op == "repo_diff":
@@ -403,8 +497,11 @@ def delivery_op(path, data):
         elif op == "repo_submit":
             pr = push(client, draft, content)
         else:
-            branch, base, tree = head(client)
-            before, mode, exists = read(client, tree, dest)
+            branch, base, ref = head(client)
+            if op in ("repo_pull", "repo_compare"):
+                remote = {k: read(client, ref, k) for k in paths}
+            else:
+                before, mode, exists = read(client, ref, dest)
     with d.transaction(path) as (db, scope):
         p = d.project(db, scope, pid)
         check(version(db, pid, "github") == version_id and delivery(db, pid)["claim"] == claim, "changed", 409)
@@ -415,6 +512,25 @@ def delivery_op(path, data):
             d.touch(db, pid)
         else:
             check(p["rev"] == rev, "changed", 409)
+            if op == "repo_pull":
+                d.available(db, pid)
+                for k, (before, mode, exists) in remote.items():
+                    check(exists, "missing", 404)
+                    tree.change(db, pid, k, "", before)
+                return d.snapshot(db, scope, data["sid"], pid)
+            if op == "repo_compare":
+                entries, diffs = [], []
+                for k, (before, mode, exists) in remote.items():
+                    if exists and before == content[k]:
+                        continue
+                    diffs.append(tree.diff(k, before, content[k]) or ("新建空文件 · "+k+"\n"))
+                    entries.append(dict(path=k, mode=mode, digest=tree.digest(content[k])))
+                check(entries, "unchanged", 409)
+                view = dict(nonce=d.new_id(), base=base, branch=branch, rev=rev, entries=entries,
+                            path="%s files" % len(entries))
+                db.execute("""INSERT INTO desk_delivery VALUES(?,?,'','')
+                        ON CONFLICT(project) DO UPDATE SET preview=excluded.preview""", (pid, a.encode(view)))
+                return {**view, "diff": "".join(diffs)}
             if op == "repo_diff":
                 check(not exists or before != content, "unchanged", 409)
                 diff = "".join(line if line.endswith("\n") else line+"\n\\ No newline at end of file\n"
