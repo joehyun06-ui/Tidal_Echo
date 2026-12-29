@@ -284,6 +284,8 @@ def deliver(path, body):
         chat_choices.on_delivery(db, path, sid, t["run_id"])
         from . import web_kitchen
         web_kitchen.on_wake(db, path, sid, t["run_id"], mid)
+        from . import web_postcards
+        web_postcards.on_wake(db, sid, t["run_id"], "codex")
         db.execute("UPDATE web_codex_wake_runs SET message_id=? WHERE run=?", (mid, t["run_id"]))
         return mid, {
             "id": mid,

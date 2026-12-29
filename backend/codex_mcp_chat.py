@@ -149,6 +149,9 @@ class Manager:
         if self.context and getattr(self.context, 'ferry', None):
             guide += ('【夜航船】按要求先用 guiting_plugin_list 查看 night_ferry，再用 guiting_plugin_call 读取、'
                       '交稿或回复航海日志。交稿后同一通道自动配图和复核，无需重复提交。')
+        if self.context and getattr(self.context, 'postcards', None):
+            guide += ('【时间之外】明确要寄旅行信、寄明信片、询问投递或接着聊已拆的信时，用 guiting_plugin_list '
+                      '查看 guiting_postcards 再用 guiting_plugin_call。未拆不剧透，不替用户拆信。')
         if self.context and getattr(self.context, 'drawing', None):
             guide += ('【文具盒】请你画画、画成蜡笔或钢笔淡彩、画明信片时，用 guiting_plugin_list 看 guiting_draw，'
                       '再用 guiting_plugin_call 调用它。自行构图，可用自由笔触。两种都要就选 both。'
@@ -354,7 +357,7 @@ class Manager:
                     return output(value, value.get('status')=='success')
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
-                if name in (mcp.pencil_case.NAME, mcp.web_workspace.NAME, mcp.web_dossier.NAME, mcp.inline_cards.NAME, homecall_tool.NAME, web_wardrobe.NAME, web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
+                if name in (mcp.postcard_tool.NAME, mcp.pencil_case.NAME, mcp.web_workspace.NAME, mcp.web_dossier.NAME, mcp.inline_cards.NAME, homecall_tool.NAME, web_wardrobe.NAME, web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
                     value = json.loads(await self.context.invoke(name, arguments, native_job=job))
                     return output(value, value.get("status") == "success")
                 if name in (web_circle.NAME, web_journal.NAME, web_stopover.NAME):

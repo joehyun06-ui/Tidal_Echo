@@ -570,6 +570,8 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
             from backend import web_kitchen
             web_kitchen.on_wake(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"), cur.lastrowid)
+            from backend import web_postcards
+            web_postcards.on_wake(conn, sid, meta.get("autonomous_wake_run_id"), "api")
         if ticket is not None:
             from backend import web_handoff
             try:
@@ -1959,10 +1961,14 @@ async def lifespan(app: FastAPI):
         worker_task = asyncio.create_task(worker.run_forever())
         worker_task.add_done_callback(_telegram_worker_done)
         app.state.telegram_worker_task = worker_task
+    from backend import postcard_worker
+    post_notices = asyncio.create_task(postcard_worker.notifications(DB_PATH, push_to_all))
     try:
         yield
     finally:
         app.state.shutting_down = True
+        post_notices.cancel()
+        await asyncio.gather(post_notices, return_exceptions=True)
         await push_delivery.close()
         shadow_task = getattr(app.state, "memory_formation_shadow_task", None)
         if shadow_task is not None:

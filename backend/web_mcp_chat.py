@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
-from . import inline_cards, pencil_case, web_workspace
+from . import inline_cards, pencil_case, postcard_tool, web_workspace
 from . import engawa, web_mcp_settings as settings, web_moment_tool as moment, web_skill_tool as skills
 from . import homecall_tool, night_ferry_tool, tasogare_tool, web_circle, web_dossier, web_journal, web_kitchen, web_stopover, web_wardrobe, web_watch, web_mcp_credentials as credentials
 from . import web_mcp_inspection as wire
@@ -272,6 +272,7 @@ def prepare(path, sid, mid, *, store=None):
     result.homecall = homecall_tool.Tool(internal) if result.journal else None
     result.cards = inline_cards.Tool(internal) if result.journal else None
     result.drawing = pencil_case.bind(internal)
+    result.postcards = postcard_tool.Tool(internal) if result.journal else None
     result.wardrobe = web_wardrobe.Tool(internal) if result.journal else None
     result.stopover = web_stopover.Tool(internal) if result.journal else None
     result.dusk = tasogare_tool.bind(internal) if result.journal else None
@@ -331,7 +332,7 @@ class Context:
         self.workspace = None
         self.dossier = None
         self.cards = None
-        self.drawing = None
+        self.drawing = self.postcards = None
 
     def definitions(self):
         return [{'name': name, 'description': value['plugin']['name'] + ': ' + value['tool']['description'],
@@ -343,6 +344,7 @@ class Context:
                      [tasogare_tool.definition()] if self.dusk else []) + (
                      [night_ferry_tool.definition()] if self.ferry else []) + (
                      [homecall_tool.definition()] if self.homecall else []) + (
+                     [postcard_tool.definition()] if self.postcards else []) + (
                      [pencil_case.definition()] if self.drawing else []) + (
                      [inline_cards.definition()] if self.cards else []) + (
                      [web_wardrobe.definition()] if self.wardrobe else []) + (
@@ -356,6 +358,10 @@ class Context:
 
     async def invoke(self, name, arguments, *, native_job=None):
         from .web_remark_tool import NAME
+        if name == postcard_tool.NAME:
+            if not self.postcards:
+                raise McpError('tool_not_selected')
+            return packed(await asyncio.to_thread(self.postcards.invoke, arguments, native_job))
         if name == pencil_case.NAME:
             if not self.drawing:
                 raise McpError('tool_not_selected')

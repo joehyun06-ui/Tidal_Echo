@@ -14,6 +14,8 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
     web_model_routes.install_loop(app, legacy, integration)
     web_world_routes.install_loop(app, legacy, integration, runtime=runtime, api=api)
     if getattr(legacy, "RELAY_DB", None):
+        from . import postcard_worker
+        postcard_worker.install_loop(app, legacy, integration, runtime, api)
         from . import marginalia_coach
         marginalia_coach.install_loop(app, legacy, integration, runtime, api)
         from . import dossier_research
@@ -132,6 +134,8 @@ def install_relay(relay):
         inline_cards.install(relay)
         from . import web_memo
         web_memo.install(relay)
+        from . import web_postcards
+        web_postcards.install(relay)
         from . import web_marginalia
         web_marginalia.install(relay)
         from . import web_kitchen
