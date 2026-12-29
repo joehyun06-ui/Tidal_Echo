@@ -16,6 +16,8 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
     if getattr(legacy, "RELAY_DB", None):
         from . import dossier_research
         dossier_research.install_loop(app, legacy, integration, runtime, api)
+        from . import workspace_worker
+        workspace_worker.install_loop(app, legacy, integration, runtime, api)
     if runtime is not None and getattr(legacy, "RELAY_DB", None):
         from . import tasogare_worker
         tasogare_worker.install_loop(app, legacy, integration, runtime, api)
@@ -132,6 +134,8 @@ def install_relay(relay):
         web_kitchen.install(relay)
         from . import web_dossier
         web_dossier.install(relay)
+        from . import web_workspace
+        web_workspace.install(relay)
         from . import web_stopover
         web_stopover.install(relay)
         from . import web_wardrobe
