@@ -79,7 +79,7 @@ def install_loop(app, legacy, integration, runtime, *, api_runtime=None):
                 from .channel_store import connect
                 with closing(connect(relay_db)) as conn:
                     if controls is not api_runtime:
-                        rejected = integration.unqueued_image(conn, session_id, payload.get("generation"))
+                        rejected = integration.unqueued_input(conn, session_id, payload.get("generation"))
                         if rejected:
                             payload = {**payload, "generation": rejected, "snapshot": None}
                     if not payload.get("generation"):

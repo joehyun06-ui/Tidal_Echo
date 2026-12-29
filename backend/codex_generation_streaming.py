@@ -44,6 +44,14 @@ class GenerationControls:
     def __init__(self, path, protocol, progress):
         self.path, self.protocol, self.progress = path, protocol, progress
         self.stops = OrderedDict()
+        self.stop_ack = {}
+
+    def _retryable(self, job):
+        # A GET may enable a fresh manual interrupt, never send one. An
+        # outstanding RPC, a different binding or a terminal job cannot qualify.
+        previous = self.stop_ack.get(job["generation_id"])
+        return bool(previous and previous[:2] == (job["thread_id"], job["turn_id"])
+                    and time.monotonic() - previous[2] >= 15)
 
     def status(self, api_session, generation_id=None):
         job = find_job(self.path, api_session, generation_id)
@@ -53,17 +61,21 @@ class GenerationControls:
         terminal = status in {"completed", "failed"}
         if terminal:
             self.stops.pop(job["generation_id"], None)
+            self.stop_ack.pop(job["generation_id"], None)
             status = "interrupted" if job.get("error_category") == "codex_turn_interrupted" else status
-        elif status == "in_progress":
-            status = self.stops.get(job["generation_id"], "running")
+        elif status in {"in_progress", "dispatch_uncertain"}:
+            status = self.stops.get(job["generation_id"], "running" if status == "in_progress" else status)
+            if status == "stopping" and self._retryable(job):
+                status = "stop_uncertain"
         elif status in {"processing", "thread_dispatching", "turn_dispatching"}:
             status = "starting"
         generation = {
             "id": job["generation_id"], "status": status, "terminal": terminal,
             "canonical_message_id": job["canonical_message_id"],
             "assistant_message_id": job.get("assistant_message_id"),
-            "can_stop": not terminal and job["generation_id"] not in self.stops
-                and (job["status"] == "queued" or (job["status"] == "in_progress" and bool(job.get("turn_id")))),
+            "can_stop": not terminal and (job["generation_id"] not in self.stops or self._retryable(job))
+                and (job["status"] == "queued" or (job["status"] in {"in_progress", "dispatch_uncertain"}
+                     and bool(job.get("thread_id") and job.get("turn_id")))),
             "updated_at": job["updated_at"],
         }
         from .web_public_process import timing
@@ -154,21 +166,31 @@ class GenerationControls:
             job = find_job(self.path, api_session, generation_id)
             if job["status"] == "failed":
                 return self.status(api_session, generation_id)
-        if generation_id in self.stops:
+        if generation_id in self.stops and not self._retryable(job):
             return self.status(api_session, generation_id)
-        if job["status"] != "in_progress" or not job.get("thread_id") or not job.get("turn_id"):
+        if job["status"] not in {"in_progress", "dispatch_uncertain"} or not job.get("thread_id") or not job.get("turn_id"):
             raise GenerationControlError("generation_not_interruptible")
+        self.stop_ack.pop(generation_id, None)
         self.stops[generation_id] = "stopping"
         if getattr(self, 'chat_mcp', None):
-            self.chat_mcp.stop(api_session, generation_id)
+            try:
+                self.chat_mcp.stop(api_session, generation_id)
+            except Exception:
+                # A tool receipt write must not prevent the exact turn interrupt.
+                pass
         while len(self.stops) > 32:
-            self.stops.popitem(last=False)
+            old, _ = self.stops.popitem(last=False)
+            self.stop_ack.pop(old, None)
         try:
             # The generation facade owns this exact turn. P1's control gate must
             # not reject it just because that same generation is currently active.
-            await self.protocol.interrupt(thread_id=job["thread_id"], turn_id=job["turn_id"])
+            async with asyncio.timeout(10):
+                await self.protocol.interrupt(thread_id=job["thread_id"], turn_id=job["turn_id"])
         except Exception:
             self.stops[generation_id] = "stop_uncertain"
+        finally:
+            if generation_id in self.stops:
+                self.stop_ack[generation_id] = (job["thread_id"], job["turn_id"], time.monotonic())
         # An empty RPC result only acknowledges the request; terminal status is
         # read from the worker receipt after turn/completed (including races).
         return self.status(api_session, generation_id)
@@ -248,10 +270,17 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
         # a compaction with turn/start or a control operation.
         while True:
             # Don't claim a durable foreground job in the middle of an ephemeral wake.
-            async with self.wake_slot:
-                worked = await self.compactions.run_once()
-                if not worked:
-                    worked = await self.worker.run_once()
+            try:
+                async with self.wake_slot:
+                    worked = await self.compactions.run_once()
+                    if not worked:
+                        worked = await self.worker.run_once()
+            except Exception:
+                # Continue via the durable claim/reconciliation rules. Never
+                # re-dispatch an existing turn or swallow task cancellation.
+                print("[codex-generation] worker_cycle=failed next=durable_recovery", flush=True)
+                await asyncio.sleep(3)
+                continue
             if not worked:
                 await asyncio.sleep(self.config.poll_interval_seconds)
 

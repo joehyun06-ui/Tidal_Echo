@@ -285,10 +285,10 @@ class CodexCanaryLoopIntegration:
                 session_id,
             )
 
-    def unqueued_image(self, conn, sid, latest):
+    def unqueued_input(self, conn, sid, latest):
         """Resolve the relay's human-only ACK without dispatching or changing history."""
         from . import codex_generation_store as store
-        from .codex_generation_images import image_handoff_deadline
+        from .codex_generation_images import web_handoff_deadline
 
         if latest and not latest["terminal"]:
             return None
@@ -301,11 +301,15 @@ class CodexCanaryLoopIntegration:
         ).fetchone()
         if not row or row["direction"] != "in" or row["kind"] != "user":
             return None
-        cutoff = image_handoff_deadline(row["ts"], json.loads(row["meta"]))
+        meta = json.loads(row["meta"])
+        image = bool(meta.get("attachments"))
+        if not image and getattr(self.runtime.controller, "upload_dir", None) is None:
+            return None  # legacy text ingestion has no atomic admission cutoff
+        cutoff = web_handoff_deadline(row["ts"], meta)
         if cutoff is None:
             return None
         mid = row["id"]
-        if (sid, mid) not in self._rejected_inputs and dt.datetime.now(dt.timezone.utc) < cutoff:
+        if dt.datetime.now(dt.timezone.utc) < cutoff and (not image or (sid, mid) not in self._rejected_inputs):
             return None
         # A pre-deadline INSERT might still be committing. Take the same
         # writer lock before checking for absence. No history or job writes.
@@ -314,7 +318,8 @@ class CodexCanaryLoopIntegration:
             if jobs.execute("SELECT 1 FROM codex_generation_jobs WHERE canonical_message_id=?", (mid,)).fetchone():
                 return None
         return {"id": f"codex-gen-{mid}", "canonical_message_id": mid, "assistant_message_id": None,
-                "status": "failed", "error": "codex_image_not_queued", "terminal": True, "can_stop": False}
+                "status": "failed", "error": "codex_image_not_queued" if image else "codex_text_not_queued",
+                "terminal": True, "can_stop": False}
 
     async def handle_ingest(self, body: Mapping[str, object]):
         if not isinstance(body, dict):

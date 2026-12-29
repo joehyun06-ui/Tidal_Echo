@@ -16,7 +16,7 @@ from typing import Mapping
 from . import codex_canary_ingress
 from . import codex_generation_provider_binding as provider_binding
 from . import codex_generation_store as store
-from .codex_generation_images import ImageMessageInput, admission_deadline, load_image_web_message
+from .codex_generation_images import admission_deadline, load_image_web_message
 from .codex_generation_protocol import CodexGenerationProtocol, input_digest
 
 
@@ -143,6 +143,7 @@ class CodexCanaryController:
         try:
             codex_canary_ingress.require_continuity_empty(continuity_status)
             deadline = None
+            text_receipt = False
             if self.upload_dir is not None:
                 canonical_input = load_image_web_message(
                     self.relay_db, canonical_message_id=canonical_message_id,
@@ -150,8 +151,8 @@ class CodexCanaryController:
                     expected_text=ingress_text, include_context=True, allow_recording=True,
                 )
                 digest = input_digest(canonical_input)
-                if isinstance(canonical_input, ImageMessageInput):
-                    deadline = admission_deadline(self.relay_db, canonical_message_id, api_session)
+                deadline = admission_deadline(self.relay_db, canonical_message_id, api_session)
+                text_receipt = deadline is not None and isinstance(canonical_input, str)
             else:
                 digest = input_digest(ingress_text)
                 canonical_text = codex_canary_ingress.load_text_only_web_message(
@@ -172,6 +173,7 @@ class CodexCanaryController:
                 client_message_id=client_message_id,
                 callback_identity=callback_identity,
                 admit_before=deadline,
+                text_receipt=text_receipt,
             )
         except CodexCanaryControllerError:
             raise

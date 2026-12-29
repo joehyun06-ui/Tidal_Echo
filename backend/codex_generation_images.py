@@ -69,8 +69,32 @@ def image_handoff_deadline(saved_at, meta):
         return None
 
 
+def web_handoff_deadline(saved_at, meta):
+    """Bound the local ACK -> enqueue gap, never the duration of generation.
+
+    Plain text uses the real Web send receipt, not a synthetic/history row.
+    Images keep their original admission contract.
+    """
+    if meta.get("attachments"):
+        return image_handoff_deadline(saved_at, meta)
+    if (meta.get("channel") != "web" or meta.get("source") != "relay"
+            or meta.get("provider", "codex") != "codex" or meta.get("api_generation_id")
+            or meta.get("web_deleted") is not None or meta.get("version_copy")
+            or meta.get("branch_origin") or meta.get("codex_recording")
+            or not meta.get("client_request_id")):
+        return None
+    from .web_send_receipt import request_meta
+    from fastapi import HTTPException
+    try:
+        request_meta(meta)
+        stamp = dt.datetime.fromisoformat(saved_at)
+        return stamp + IMAGE_HANDOFF_WINDOW if stamp.utcoffset() is not None else None
+    except (HTTPException, TypeError, ValueError, OverflowError):
+        return None
+
+
 def admission_deadline(relay_db, mid, sid):
-    """Only called for a canonical image after the usual input checks."""
+    """Read the accepted Web input's server clock after canonical validation."""
     with closing(_connect_read_only(relay_db)) as conn:
         row = conn.execute("SELECT ts,meta FROM messages WHERE id=?", (mid,)).fetchone()
     if not row:
@@ -78,7 +102,7 @@ def admission_deadline(relay_db, mid, sid):
     meta = json.loads(row["meta"])
     if meta.get("api_session") != sid or meta.get("web_deleted") is not None:
         raise CodexCanaryIngressError("codex_canary_input_contract_changed")
-    return image_handoff_deadline(row["ts"], meta)
+    return web_handoff_deadline(row["ts"], meta)
 
 
 def _mime(data: bytes) -> str:

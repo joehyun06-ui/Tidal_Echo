@@ -212,6 +212,34 @@ class CodexImageInputTest(unittest.IsolatedAsyncioTestCase):
             with sqlite3.connect(self.relay) as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 3)
 
+    async def test_web_text_ack_without_job_recovers_after_cutoff_and_blocks_late_enqueue(self):
+        sid = "api-canary"
+        self.integration.legacy.check_internal_auth = lambda request: None
+        app = FastAPI()
+        install_loop(app, self.integration.legacy, self.integration, self.runtime)
+        request_id = 'a56b1a82-5e21-4e55-b192-b6c9dd9a9942'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://loop') as client:
+            async def state():
+                result = await client.get('/loop/sessions/api-canary/generation')
+                self.assertEqual(result.status_code, 200)
+                return result.json()['generation']
+            self.save("hello", [], client_request_id=request_id)
+            self.stamp(1, 45)
+            self.assertIsNone(await state())
+            self.stamp(1, 1320)
+            stalled = await state()
+            self.assertEqual((stalled["id"], stalled["error"], stalled["terminal"]),
+                             ("codex-gen-1", "codex_text_not_queued", True))
+            with self.assertRaisesRegex(CodexCanaryLoopIntegrationError, 'codex_text_not_queued'):
+                await self.integration.handle_ingest({'id':1,'session_id':sid,'text':'hello'})
+            self.assertFalse(await self.runtime.worker.run_once())
+            self.save("next", [], mid=2, client_request_id='b56b1a82-5e21-4e55-b192-b6c9dd9a9942')
+            self.stamp(2, 1)
+            await self.integration.handle_ingest({'id':2,'session_id':sid,'text':'next'})
+            self.stamp(2, 1320)
+            self.assertEqual((await state())["status"], "queued")
+            self.assertEqual(self.calls, [])
+
     async def test_no_cutoff_for_text_copies_or_unrelated_inputs(self):
         from backend.codex_generation_images import image_handoff_deadline
         meta = dict(channel='web', source='relay', client_request_id='prompt', attachments=[self.attachment])

@@ -115,6 +115,30 @@ class GenerationControlsTest(unittest.IsolatedAsyncioTestCase):
         await self.controls.stop("a", "codex-gen-1")
         self.assertEqual(self.protocol.interrupt.await_count, 1)
 
+    async def test_aged_ack_allows_explicit_same_turn_retry_only(self):
+        self.running()
+        gid = "codex-gen-1"
+        await self.controls.stop("a", gid)
+        self.assertFalse(self.controls.status("a")["generation"]["can_stop"])
+        thread, turn, ack = self.controls.stop_ack[gid]
+        self.controls.stop_ack[gid] = (thread, "different", ack-20)
+        self.assertFalse(self.controls.status("a")["generation"]["can_stop"])
+        self.controls.stop_ack[gid] = (thread, turn, ack-20)
+        g = self.controls.status("a")["generation"]
+        self.assertEqual((g["status"], g["can_stop"]), ("stop_uncertain", True))
+        self.assertEqual(self.protocol.interrupt.await_count, 1)
+        await self.controls.stop("a", gid)
+        self.protocol.interrupt.assert_awaited_with(thread_id="thr-1", turn_id="turn-1")
+        self.assertEqual(self.protocol.interrupt.await_count, 2)
+        self.assertFalse(self.controls.status("a")["generation"]["can_stop"])
+
+    async def test_uncertain_dispatch_with_bound_turn_accepts_exact_stop(self):
+        self.running()
+        store.mark_dispatch_uncertain(self.path, job_id=self.job["id"])
+        self.assertTrue(self.controls.status("a")["generation"]["can_stop"])
+        await self.controls.stop("a", "codex-gen-1")
+        self.protocol.interrupt.assert_awaited_once_with(thread_id="thr-1", turn_id="turn-1")
+
     async def test_completion_wins_stop_race_and_old_stop_never_targets_next_job(self):
         self.running()
         async def finish(**_):
@@ -167,6 +191,20 @@ class InterruptedReplyTest(unittest.IsolatedAsyncioTestCase):
 class StreamingRuntimeTest(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = GenerationControlsTest.asyncSetUp
     running = GenerationControlsTest.running
+
+    async def test_worker_continues_after_processing_error_and_respects_cancellation(self):
+        from unittest.mock import patch
+        runner = SimpleNamespace(
+            wake_slot=asyncio.Lock(),
+            compactions=SimpleNamespace(run_once=AsyncMock(return_value=False)),
+            worker=SimpleNamespace(run_once=AsyncMock(side_effect=[RuntimeError(), asyncio.CancelledError()])),
+        )
+        with patch("backend.codex_generation_streaming.asyncio.sleep", new_callable=AsyncMock) as delay:
+            with self.assertRaises(asyncio.CancelledError):
+                await StreamingCodexGenerationRuntime._worker_loop(runner)
+            delay.assert_awaited_once_with(3)
+        self.assertEqual(runner.worker.run_once.await_count, 2)
+        self.assertFalse(runner.wake_slot.locked())
 
     async def test_many_progress_notifications_do_not_evict_terminal_or_block_reader(self):
         root = Path(self.temp.name)
