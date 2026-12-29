@@ -1,6 +1,10 @@
 """Workspace plugin and GitHub boundaries. Only the bundled child process performs I/O."""
 import json
+import os
+import sys
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
@@ -47,6 +51,16 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(j["state"], "paused", j)
         self.assertEqual(j["approval"]["arguments"], {"text": "春天"})
         return dict(ticket=self.ticket, nonce=j["approval"]["nonce"], target="", provider="")
+
+    async def test_local_tool_uses_interpreter_libraries_only(self):
+        from backend import web_mcp_transports as transport
+        await self.setup_plugin()
+        with patch.dict(os.environ, {"RELAY_SECRET": "test-only", "LD_LIBRARY_PATH": "/example"}), \
+             patch.object(transport.subprocess, "Popen") as launch:
+            proc = transport.Stdio(self.plugin, time.monotonic()+10)
+            proc.close()
+            expected = {"LD_LIBRARY_PATH": str(Path(sys.base_prefix) / "lib")} if sys.platform.startswith("linux") else {}
+            self.assertEqual(launch.call_args.kwargs["env"], expected)
 
     async def test_manual_real_stdio_replay_and_isolation(self):
         await self.setup_plugin()

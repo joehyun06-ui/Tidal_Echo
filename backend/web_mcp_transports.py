@@ -37,9 +37,13 @@ class Stdio:
         self.workdir = tempfile.TemporaryDirectory()
         try:
             program = Path(__file__).resolve().with_name('guiting_text_stdio.py')
-            # Never interpolate command, argv, cwd or environment from a plugin.
+            # The setup-python interpreter in a container may require its own libpython.
+            # Never inherit PATH, authentication or loader settings from the relay or plugin.
+            env = {}
+            if sys.platform.startswith('linux'):
+                env['LD_LIBRARY_PATH'] = str(Path(sys.base_prefix) / 'lib')
             self.process = subprocess.Popen(
-                [sys.executable, '-I', '-B', '-S', '-u', str(program)], env={}, cwd=self.workdir.name,
+                [sys.executable, '-I', '-B', '-S', '-u', str(program)], env=env, cwd=self.workdir.name,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except BaseException:
             self.workdir.cleanup()
