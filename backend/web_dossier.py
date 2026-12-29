@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException
 from . import web_journal as journal
 from . import web_relationship as relationship
 from .dossier_catalog import CASES
+from . import dossier_research as research
 from .web_worlds import Error, check, keys, number
 
 NAME = "guiting_dossier"
@@ -43,7 +44,7 @@ def transaction(path):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         scope = relationship.freeze(db)["relationship_id"]
-        for statement in SCHEMA:
+        for statement in SCHEMA + research.SCHEMA:
             db.execute(statement)
         db.execute("INSERT OR IGNORE INTO dossier_shelf VALUES(?,0,NULL,0)", (scope,))
         yield db, scope
@@ -58,8 +59,7 @@ def progress(db, scope):
     return {r["ref"]: r for r in db.execute("SELECT * FROM dossier_progress WHERE scope=?", (scope,))}
 
 
-def visible(ref, count):
-    case = CASES[ref]
+def visible(case, count):
     check(1 <= count <= len(case["leaves"]), "changed", 409)
     return [{"title": h, "text": t, "person": p, "clue": c}
             for h, t, p, c in case["leaves"][:count]]
@@ -69,7 +69,7 @@ def ready(row):
     return bool(row["token"] and row["config"] and row["verified"])
 
 
-def snapshot(db, scope):
+def snapshot(db, scope, path):
     from . import web_elevenlabs as voice
     s, rows = shelf(db, scope), progress(db, scope)
     active = s["active"]
@@ -78,11 +78,17 @@ def snapshot(db, scope):
                   {"id": ref, "title": c["title"], "place": c["place"],
                    "count": len(c["leaves"]), "read": rows[ref]["unlocked"] if ref in rows else 0}
                   for ref, c in CASES.items()]}
+    result["research"] = research.public_job(db, scope)
+    for row in db.execute("SELECT ref,title,place FROM dossier_masters WHERE scope=? ORDER BY rowid DESC", (scope,)):
+        ref = row["ref"]
+        result["cases"].append({"id": ref, "title": row["title"], "place": row["place"], "count": 4,
+                                "read": rows[ref]["unlocked"] if ref in rows else 0})
     if active:
+        case = research.master(db, scope, active, path)
         n = rows[active]["unlocked"]
-        result.update(pages=visible(active, n), note=rows[active]["note"])
-        if n == len(CASES[active]["leaves"]):
-            result["sources"] = CASES[active]["sources"]
+        result.update(pages=visible(case, n), note=rows[active]["note"])
+        if n == len(case["leaves"]):
+            result["sources"] = case["sources"]
     return result
 
 
@@ -96,10 +102,14 @@ def owner(path, d):
     with transaction(path) as (db, scope):
         if op == "read":
             keys(d, "op")
-            return snapshot(db, scope)
+            return snapshot(db, scope, path)
+        if op in ("research", "cancel"):
+            research.queue(db, scope, d)
+            return snapshot(db, scope, path)
         s = shelf(db, scope)
         ref = d["id"]
-        check(isinstance(ref, str) and ref in CASES)
+        check(isinstance(ref, str))
+        case = research.master(db, scope, ref, path)
         if op == "open":
             keys(d, "op", "rev", "id")
             check(number(d["rev"]) == s["rev"], "changed", 409)
@@ -110,7 +120,7 @@ def owner(path, d):
             if op in ("next", "reveal"):
                 keys(d, "op", "rev", "id")
                 n = progress(db, scope)[ref]["unlocked"] + 1
-                total = len(CASES[ref]["leaves"])
+                total = len(case["leaves"])
                 check(n <= total and (op == "reveal") == (n == total), "sealed", 409)
                 db.execute("UPDATE dossier_progress SET unlocked=? WHERE scope=? AND ref=?", (n, scope, ref))
             elif op == "note":
@@ -127,7 +137,7 @@ def owner(path, d):
             else:
                 raise Error()
         db.execute("UPDATE dossier_shelf SET rev=rev+1 WHERE scope=?", (scope,))
-        return snapshot(db, scope)
+        return snapshot(db, scope, path)
 
 
 def reserve(path, d):
@@ -143,7 +153,7 @@ def reserve(path, d):
         row = voice.state(db)
         check(ready(row), "voice_required", 409)
         cfg = voice.speaking_profile(json.loads(row["config"]), "zh")
-        script = CASES[ref]["leaves"][page - 1][1]
+        script = research.master(db, scope, ref, path)["leaves"][page - 1][1]
         fingerprint = hashlib.sha256((json.dumps(cfg, sort_keys=True) + script).encode()).hexdigest()
         pos = (scope, ref, page)
         clip = db.execute("SELECT * FROM dossier_clips WHERE scope=? AND ref=? AND page=?", pos).fetchone()
@@ -236,6 +246,6 @@ class Tool(journal.Tool):
             s = shelf(db, scope)
             check(s and s["active"], "empty", 404)
             ref = s["active"]
-            pages = visible(ref, progress(db, scope)[ref]["unlocked"])
+            pages = visible(research.master(db, scope, ref, b.store.path), progress(db, scope)[ref]["unlocked"])
             return {"status": "success", "data_only": True, "pages": pages,
                     "instruction": "只讨论这些资料，不猜测下文，不检索或揭晓谜底。"}

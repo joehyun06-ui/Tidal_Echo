@@ -13,6 +13,9 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
     from . import web_model_routes, web_world_routes
     web_model_routes.install_loop(app, legacy, integration)
     web_world_routes.install_loop(app, legacy, integration, runtime=runtime, api=api)
+    if getattr(legacy, "RELAY_DB", None):
+        from . import dossier_research
+        dossier_research.install_loop(app, legacy, integration, runtime, api)
     if runtime is not None and getattr(legacy, "RELAY_DB", None):
         from . import tasogare_worker
         tasogare_worker.install_loop(app, legacy, integration, runtime, api)
