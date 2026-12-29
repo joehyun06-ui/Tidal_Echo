@@ -79,6 +79,18 @@ def install_loop(app, legacy, integration, *, runtime=None, api=None):
 
 
 def install_relay(relay):
+    @relay.app.api_route("/app/still-true", methods=["GET", "POST"])
+    async def still_true_settings(request: Request):
+        relay.check_auth(request)
+        if request.query_params or not request.headers.get("authorization", "").startswith("Bearer "):
+            raise HTTPException(401, detail="unauthorized")
+
+        async def operation():
+            from .still_true.store import manage
+            changes = await body_of(request, 90000) if request.method == "POST" else None
+            return await asyncio.to_thread(manage, relay.DB_PATH, changes)
+        return await run(operation)
+
     @relay.app.api_route("/app/au/words", methods=["GET", "POST"])
     async def word_pools(request: Request):
         relay.check_auth(request)

@@ -258,7 +258,7 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
                 # Only a terminal message may submit a diary. A misplaced
                 # frame must never become tool history or a plugin action.
                 if (project(all_text)[0] != all_text or private_arguments(output, inline.guard)
-                        or any(private_arguments(args, inline.guard) for _, _, args in calls)):
+                        or any(private_arguments(args, inline.tool_guard) for _, _, args in calls)):
                     raise McpError('invalid_model_tools')
             if before_call:
                 before_call()

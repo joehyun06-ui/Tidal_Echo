@@ -2844,6 +2844,13 @@ async def app_send(request: Request):
     if "pending_windows" in body:
         from backend.pending_thoughts import narrow
         receipt_meta["pending_eligible"] = await asyncio.to_thread(narrow, DB_PATH, api_session, body["pending_windows"])
+    if (body.get("still_true") is True and api_session and text and receipt_meta.get("client_request_id")
+            and not attachments and not any(k in body for k in ("call", "handoff", "song_gift"))
+            and receipt_meta.get("pending_eligible") is not False
+            and request.headers.get("authorization", "").startswith("Bearer ") and not request.query_params
+            and brain_target() == "loop" and globals().get("_WEB_SESSION_CONTEXT_INSTALLED")):
+        from backend.still_true.store import admit as still_admit
+        receipt_meta["still_allowed"] = await asyncio.to_thread(still_admit, DB_PATH, api_session, body.get("pending_windows"))
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="empty text")
     msg = await dispatch_human_message(

@@ -168,9 +168,11 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
         codex_mcp_chat.install(self.runtime)
 
-        async def dispatch(text, *, time_sense=None):
+        async def dispatch(text, *, time_sense=None, still_allowed=None):
             snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore", text=text)
             meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
+            if still_allowed is not None:
+                meta["still_allowed"] = still_allowed
             with sqlite3.connect(self.relay) as db:
                 if time_sense:
                     from backend.web_model_routing import attach
