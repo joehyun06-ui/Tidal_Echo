@@ -991,7 +991,8 @@ async def _complete_provider(
 async def run_model(messages: list[dict[str, str]], *, stream_id: str = "", session_id: str = "",
                     emit_stream: bool = False, allow_fallback: bool = True,
                     temperature: float | None = None, max_tokens: int | None = None,
-                    progress_sink=None, on_route=None, rewrite: bool = False, selected_route=None) -> dict[str, Any]:
+                    progress_sink=None, on_route=None, rewrite: bool = False, selected_route=None,
+                    workspace_quota: bool = False) -> dict[str, Any]:
     tried: list[str] = []
 
     async def execute() -> dict[str, Any]:
@@ -1027,6 +1028,9 @@ async def run_model(messages: list[dict[str, str]], *, stream_id: str = "", sess
                     exc.provider_error_code,
                     exc.provider_error_type,
                 )
+                if (workspace_quota and not allow_fallback and not emit_stream and exc.provider_http_status == 429
+                        and exc.provider_error_code in ("rate_limit_exceeded", "insufficient_quota", "usage_limit_exceeded")):
+                    return {"outcome": "rate_limited"}
                 outcome = "explicit_failed" if exc.outcome == "safe_to_fallback" else exc.outcome
                 return {"outcome": outcome, "error": exc.category, "tried": tried}
             except Exception:

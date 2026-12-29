@@ -23,6 +23,8 @@ SCHEMA = (
 )
 
 GUIDE = {
+    "html": {"suffix": ".html", "rules": "单文件内联 CSS 和 JS，离线运行。用 window.desk.read() 读状态，"
+             "await desk.save(value) 存 JSON，await desk.send(text) 申请回传中庭，监听 desk-reply 事件的 detail。"},
     "app": {"suffix": ".app.json", "example": {"title": "小旅行", "pages": [
         {"title": "行李", "items": [{"kind": "multi", "label": "带上", "options": ["车票", "护照"]}]},
         {"title": "预算", "items": [{"kind": "range", "label": "天数", "min": 1, "max": 30, "start": 3},

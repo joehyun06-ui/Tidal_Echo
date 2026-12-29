@@ -63,6 +63,12 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
                 reader.turn = turn.turn_id
                 reader.ready.set()
             result = await done
+            error = result.get("error")
+            if (request_id.startswith("desk-agent-") and result.get("id") == turn.turn_id
+                    and result.get("status") == "failed" and isinstance(error, dict)
+                    and error.get("codexErrorInfo") in ("usageLimitExceeded", "rateLimitExceeded")
+                    and not final):
+                return {"outcome": "rate_limited"}
             if result.get("id") != turn.turn_id or result.get("status") != "completed" or result.get("error"):
                 raise ForkError("rewrite_output_incomplete", 422)
             text = final_answer_from_turn(result)

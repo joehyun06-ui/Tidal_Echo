@@ -7,7 +7,7 @@ import sqlite3
 import zipfile
 from contextlib import asynccontextmanager, closing, suppress
 
-from . import web_workspace as desk
+from . import web_workspace as desk, workspace_agent as agent
 from .web_worlds import check, Error, ident, keys, bound
 from .web_session_fork import ForkError
 
@@ -20,7 +20,10 @@ def command(db, project, data, common):
     pid, op, ticket = project["id"], data["op"], ident(data["ticket"])
     if op == "start":
         pair = data.get("kind") == "pair"
-        keys(data, *common, "ticket", "kind", "provider", "prompt", "files", *(("reviewer",) if pair else ()))
+        extra = ("reviewer",) if pair else ()
+        if data.get("kind") in agent.KINDS:
+            extra = ("budget", "file", "packages") if data["kind"] == "vm" else ("budget",)
+        keys(data, *common, "ticket", "kind", "provider", "prompt", "files", *extra)
         desk.available(db, pid)
         choice, kind, provider = data["files"], data["kind"], data["provider"]
         check(isinstance(choice, list) and len(choice) <= 32 and len(set(choice)) == len(choice))
@@ -30,8 +33,10 @@ def command(db, project, data, common):
         sid = ""
         if kind == "bundle":
             check(items and not prompt and provider == "")
+        elif kind == "vm":
+            check(provider == "" and prompt)
         else:
-            check(kind in ("draft", "pair") and prompt and provider in ("api", "codex"))
+            check(kind in ("draft", "pair", "agent", "consult") and prompt and provider in ("api", "codex"))
             sid = desk.sid_of(data["sid"])
             check(not bound(db, sid), "session", 409)
             if pair:
@@ -49,6 +54,8 @@ def command(db, project, data, common):
             (SELECT rowid FROM desk_jobs WHERE project=? ORDER BY rowid DESC LIMIT -1 OFFSET 23)""", (pid,))
         db.execute("""INSERT INTO desk_jobs VALUES(?,?,?,?,?,?,?,'queued',0,?,NULL,'','',0)""",
                    (pid, ticket, kind, sid, provider, prompt, json.dumps(choice), desk.now()))
+        if kind in agent.KINDS:
+            agent.start(db, pid, ticket, data)
         if pair:
             db.execute("INSERT INTO desk_reviews VALUES(?,?,?,NULL)",
                        (ticket, reviewer, "api" if provider == "codex" else "codex"))
@@ -71,6 +78,8 @@ def command(db, project, data, common):
         state = "pausing" if state == "running" else "paused"
     else:
         check(op == "resume" and state == "paused", "changed", 409)
+        if j["kind"] in agent.KINDS:
+            check(not agent.flow(db, ticket)["pending"], "approval", 409)
         state = "saving" if j["draft"] is not None else "queued"
     db.execute("UPDATE desk_jobs SET state=?,updated=? WHERE ticket=?", (state, desk.now(), ticket))
 
@@ -78,6 +87,8 @@ def command(db, project, data, common):
 def finish(db, j, state, reason="", fid=""):
     db.execute("""UPDATE desk_jobs SET state=?,updated=?,draft=NULL,reason=?,output=?,unread=?
                   WHERE ticket=?""", (state, desk.now(), reason, fid, int(state != "cancelled"), j["ticket"]))
+    if j["kind"] in agent.KINDS:
+        db.execute("UPDATE desk_flow SET pending='',memory='{}',wake=0 WHERE ticket=?", (j["ticket"],))
     if j["kind"] == "pair":
         db.execute("DELETE FROM desk_reviews WHERE ticket=?", (j["ticket"],))
     desk.touch(db, j["project"])
@@ -97,10 +108,13 @@ def bundle(items):
 
 def ready(path):
     with closing(sqlite3.connect(path, timeout=3)) as db:
-        return (db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_jobs'").fetchone()
-                and db.execute("""SELECT 1 FROM desk_jobs WHERE state IN ('queued','checking','saving')
-                    OR (state IN ('running','pausing') AND updated<?) LIMIT 1""",
-                               (desk.now()-TIMEOUT,)).fetchone())
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_jobs'").fetchone():
+            return False
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_flow'").fetchone():
+            return True  # one-time schema migration
+        return db.execute("""SELECT 1 FROM desk_jobs WHERE
+            (state IN ('queued','checking','saving') AND ticket NOT IN (SELECT ticket FROM desk_flow WHERE wake>?))
+            OR (state IN ('running','pausing') AND updated<?) LIMIT 1""", (desk.now(), desk.now()-TIMEOUT)).fetchone()
 
 
 def step(path):
@@ -108,9 +122,10 @@ def step(path):
         return
     with desk.transaction(path) as (db, scope):
         j = db.execute("""SELECT j.* FROM desk_jobs j JOIN desk_projects p ON j.project=p.id WHERE p.scope=?
+            AND j.ticket NOT IN (SELECT ticket FROM desk_flow WHERE wake>?)
             AND (j.state IN ('queued','checking','saving') OR
             (j.state IN ('running','pausing') AND j.updated<?)) ORDER BY j.updated,j.rowid LIMIT 1""",
-                       (scope, desk.now()-TIMEOUT)).fetchone()
+                       (scope, desk.now(), desk.now()-TIMEOUT)).fetchone()
         if j is None:
             return
         try:
@@ -138,10 +153,12 @@ def step(path):
                            (bundle(items), desk.now(), ticket))
                 return
             p = desk.project(db, scope, pid)
-            check(not bound(db, j["sid"]), "session", 409)
+            check(not j["sid"] or not bound(db, j["sid"]), "session", 409)
             payload = {"task": j["prompt"], "brief": p["brief"],
                        "files": [{"name": f["name"], "text": f["body"].decode()} for f in items]}
             task = dict(j)
+            if j["kind"] in agent.KINDS:
+                agent.context(db, j, task, payload, items)
             if j["kind"] == "pair":
                 r = db.execute("SELECT * FROM desk_reviews WHERE ticket=?", (ticket,)).fetchone()
                 check(r and not bound(db, r["reviewer"]), "session", 409)
@@ -229,6 +246,9 @@ class Worker:
         if not item:
             return
         owner, task, data = item
+        if task["kind"] in agent.KINDS:
+            await agent.run(self, owner, task, json.loads(data))
+            return
         sid, rid = task["sid"], "desk-" + task["ticket"]
         prompt = PROMPT
         if task.get("reviewing"):

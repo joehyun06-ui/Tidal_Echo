@@ -25,3 +25,7 @@ Pillow==12.3.0
 
 # Local generation of Bilibili sign-in QR images.
 segno==1.6.6
+
+# Workspace runtime and disposable microVM execution
+quickjs-ng==0.18.0.2
+render==1.5.0
