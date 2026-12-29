@@ -52,6 +52,8 @@ def connect(path, db, p, data, common):
     check(kind in ("render", "github") and isinstance(target, str) and isinstance(secret, str))
     if kind == "github":
         check(not delivery(db, pid)["claim"], "repo_pending", 409)
+        from .workspace_github_app import PLUGIN
+        db.execute("DELETE FROM desk_mcp WHERE project=? AND plugin=?", (pid, PLUGIN))
         db.execute("DELETE FROM desk_delivery WHERE project=?", (pid,))
     db.execute("DELETE FROM desk_connection WHERE project=? AND kind=?", (pid, kind))
     if target or secret:
@@ -75,6 +77,8 @@ def credentials(path, db, pid, kind):
     from .web_mcp_credentials import cipher
     v = version(db, pid, kind)
     row = db.execute("SELECT target,secret FROM desk_connection WHERE project=? AND kind=?", (pid, kind)).fetchone()
+    if kind == "github" and row["secret"] is None:
+        return v, row["target"], None
     try:
         return v, row["target"], cipher(str(path)+".desk").decrypt(row["secret"]).decode()
     except Exception:
@@ -209,6 +213,8 @@ def request(client, route, body=None, *, missing=False):
     with client.stream("GET" if body is None else "POST", route, json=body) as r:
         if missing and r.status_code == 404:
             return None
+        if r.status_code == 403 and "/check-runs?" in route and not r.headers.get("retry-after") and r.headers.get("x-ratelimit-remaining") != "0":
+            raise Error("checks_access", 403)
         check(200 <= r.status_code < 300, "repo_access", 502)
         data = bytearray()
         for chunk in r.iter_bytes():
@@ -269,7 +275,25 @@ def push(client, draft, text):
 
 def checks(client, ref):
     prefix = "commits/"+sha(ref)
-    runs = request(client, prefix+"/check-runs?per_page=100&filter=latest")
+    try:
+        runs = request(client, prefix+"/check-runs?per_page=100&filter=latest")
+    except Error as exc:
+        if exc.code != "checks_access":
+            raise
+        # Fine-grained PATs cannot read Checks. Actions is partial evidence only.
+        labels = [["Checks", "权限不足 · 连接 GitHub App 查看完整检查"]]
+        try:
+            jobs = request(client, "actions/runs?head_sha="+ref+"&per_page=100")["workflow_runs"]
+            labels += [["Actions · "+str(x["name"])[:100], x["conclusion"] or x["status"]]
+                       for x in jobs if x["head_sha"] == ref]
+        except Error:
+            labels.append(["Actions", "无法读取工作流"])
+        try:
+            states = request(client, prefix+"/status?per_page=100")["statuses"]
+            labels += [[str(x["context"])[:100], x["state"]] for x in states]
+        except Error:
+            labels.append(["提交状态", "无法读取"])
+        return labels, False
     statuses = request(client, prefix+"/status?per_page=100")
     jobs = runs["check_runs"]
     states = statuses["statuses"]
@@ -315,10 +339,14 @@ def delivery_op(path, data):
     rev = number(data["rev"])
     if data["sid"]:
         d.sid_of(data["sid"])
-    claim = ""
+    claim, app = "", None
     with d.transaction(path) as (db, scope):
         check(d.project(db, scope, pid)["rev"] == rev, "changed", 409)
         version_id, repo, secret = credentials(path, db, pid, "github")
+        if secret is None:
+            from . import workspace_github_app as gh
+            app = gh.app_row(db, scope)
+            check(app, "github_app", 409)
         saved = delivery(db, pid)
         pr = json.loads(saved["receipt"] or "{}")
         if op == "repo_ack":
@@ -346,12 +374,26 @@ def delivery_op(path, data):
                 content = item["body"].decode()
             else:
                 d.available(db, pid)
+    if secret is None:
+        try:
+            secret = gh.issue(path, app, repo, op)
+        except Error:
+            if claim:
+                with d.transaction(path) as (db, scope):
+                    db.execute("UPDATE desk_delivery SET claim='' WHERE project=? AND claim=?", (pid, claim))
+            raise
+        with d.transaction(path) as (db, scope):
+            check(version(db, pid, "github") == version_id and delivery(db, pid)["claim"] == claim,
+                  "changed", 409)
     # Never hold an SQLite lock across network calls or follow redirects with credentials.
     with httpx.Client(base_url="https://api.github.com/repos/"+repo+"/", follow_redirects=False,
                       headers={"Authorization": "Bearer "+secret, "Accept": "application/vnd.github+json"},
                       timeout=12, trust_env=False) as client:
         if op == "repo_status":
-            return status(client, pr)
+            state = status(client, pr)
+            if app and not app["deploy"]:
+                state.update(can_deploy=False)
+            return state
         if op == "repo_deploy":
             current = status(client, pr)
             check(current["ready"] and current["ref"] == data["ref"], "repo_checks", 409)

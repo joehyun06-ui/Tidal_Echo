@@ -44,13 +44,14 @@ def now():
 
 @contextmanager
 def transaction(path):
-    from . import workspace_studio, workspace_agent, workspace_cloud
+    from . import workspace_studio, workspace_agent, workspace_cloud, workspace_mcp, workspace_github_app
     with closing(sqlite3.connect(path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         scope = web_relationship.freeze(db)["relationship_id"]
-        for statement in SCHEMA + workspace_studio.SCHEMA + workspace_agent.SCHEMA + workspace_cloud.SCHEMA:
+        for statement in (SCHEMA + workspace_studio.SCHEMA + workspace_agent.SCHEMA + workspace_cloud.SCHEMA
+                          + workspace_mcp.SCHEMA + workspace_github_app.SCHEMA):
             db.execute(statement)
         yield db, scope
         db.commit()
@@ -154,6 +155,9 @@ def snapshot(db, scope, sid, pid=""):
               "token": link["token"] if link else ""}
     if pid:
         p = dict(project(db, scope, pid))
+        from . import workspace_github_app, workspace_mcp
+        workspace_github_app.snapshot(db, p)
+        workspace_mcp.snapshot(db, p)
         p.pop("scope")
         p["files"] = files(db, pid)
         p["grants"] = db.execute("SELECT count(*) FROM desk_access WHERE project=?", (pid,)).fetchone()[0]
@@ -196,6 +200,12 @@ def owner(path, data):
         ident(pid)
     if isinstance(op, str) and op.startswith("repo_"):
         return workspace_cloud.github(path, data)
+    if isinstance(op, str) and op.startswith("mcp_"):
+        from . import workspace_mcp
+        return workspace_mcp.execute(path, data)
+    if isinstance(op, str) and op.startswith("gh_"):
+        from . import workspace_github_app
+        return workspace_github_app.execute(path, data)
     if op == "run":
         return workspace_studio.run(path, data)
     with transaction(path) as (db, scope):

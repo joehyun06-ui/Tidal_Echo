@@ -119,6 +119,10 @@ def save(path,body):
             raise SettingsError('mcp_revision_conflict',409)
         from .web_mcp_credentials import invalidate
         invalidate(conn,plugins)
+        # Removing or replacing a plugin also retires prior project selections.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_mcp'").fetchone():
+            changed = [(old['id'],) for old in current['plugins'] if old not in plugins]
+            conn.executemany("UPDATE desk_mcp SET stamp='' WHERE plugin=?", changed)
         conn.execute('INSERT INTO web_mcp_settings VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,plugins=excluded.plugins,updated_at=excluded.updated_at',
                      (current['revision']+1,serialized,datetime.now(timezone.utc).isoformat()))
         conn.commit()
