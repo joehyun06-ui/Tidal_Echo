@@ -12,7 +12,10 @@ from . import web_mcp_settings as settings, web_mcp_credentials as vault
 from . import web_mcp_inspection as wire, web_mcp_permissions as policy
 from .web_worlds import Error, check, keys, number, ident
 
+from . import project_capabilities as caps
+
 SCHEMA = (
+    caps.SCHEMA,
     """CREATE TABLE IF NOT EXISTS desk_mcp(
        project TEXT REFERENCES desk_projects(id) ON DELETE CASCADE, plugin TEXT, label TEXT,
        stamp TEXT, tools TEXT, PRIMARY KEY(project,plugin))""",
@@ -64,6 +67,9 @@ def rows(db, pid):
 
 def snapshot(db, p):
     selected = rows(db, p["id"])
+    cap = caps.policy(db, p["id"])
+    if cap:
+        p["managedTools"] = bool(cap[0])
     p["mcp"] = []
     if selected:
         active = sources(db, p["id"])
@@ -85,8 +91,11 @@ def category(plugin, tool, arguments=None):
     return policy.category(plugin, tool, arguments)
 
 
-def catalog(db, pid):
+def catalog(db, pid, review=False):
     result = {}
+    p = caps.policy(db, pid)
+    if p and not p[0] and not review:
+        return result
     bindings = rows(db, pid)
     if not bindings:
         return result
@@ -100,7 +109,7 @@ def catalog(db, pid):
             if action:
                 uid = fingerprint([key, tool["name"]])[:24]
                 result[uid] = dict(plugin=key, label=row["label"], tool=tool, category=action,
-                                   target=policy.target(plugin), stamp=row["stamp"])
+                                   target=policy.target(plugin), stamp=row["stamp"], epoch=p[3] if p else "")
     return result
 
 
@@ -253,7 +262,7 @@ def execute_agent(worker, owner, task):
 
 def execute(path, data):
     op, pid = data["op"], data["id"]
-    extra = {"mcp_list": (), "mcp_inspect": ("plugin",), "mcp_set": ("plugin", "stamp", "tools"),
+    extra = {"mcp_policy": ("enabled", "short", "skills"), "mcp_list": (), "mcp_inspect": ("plugin",), "mcp_set": ("plugin", "stamp", "tools"),
              "mcp_preview": ("uid", "arguments"), "mcp_call": ("nonce",)}
     check(op in extra)
     keys(data, *COMMON, *extra[op])
@@ -272,7 +281,11 @@ def execute(path, data):
                        for k, v in sources_now.items()]
             plugins += [dict(id=k, name=v["label"], target="", saved=True, stale=True)
                         for k, v in selected.items() if k not in sources_now]
-            return dict(plugins=plugins, tools=[describe(k, v) for k, v in catalog(db, pid).items()])
+            return dict(plugins=plugins, capabilities=caps.view(db, pid),
+                        tools=[describe(k, v) for k, v in catalog(db, pid, review=True).items()])
+        if op == "mcp_policy":
+            caps.save(db, pid, data)
+            return d.snapshot(db, scope, data["sid"], pid)
         if op == "mcp_preview":
             db.execute("DELETE FROM desk_mcp_review WHERE expires<=?", (d.now(),))
             req = proposal(db, pid, data["uid"], data["arguments"])
@@ -292,6 +305,7 @@ def execute(path, data):
             if op == "mcp_set" and data["tools"] == []:
                 check(key in selected, "changed", 409)
                 db.execute("DELETE FROM desk_mcp WHERE project=? AND plugin=?", (pid, key))
+                caps.rotate(db, pid)
                 d.touch(db, pid)
                 return d.snapshot(db, scope, data["sid"], pid)
             check(key in sources_now, "mcp_changed", 409)
@@ -324,6 +338,7 @@ def execute(path, data):
               and all(name in tools for name in names), "mcp_changed", 409)
         chosen = agent.encode([tools[name] for name in names])
         db.execute("INSERT OR REPLACE INTO desk_mcp VALUES(?,?,?,?,?)", (pid, key, plugin["name"], stamp, chosen))
+        caps.rotate(db, pid)
         total = db.execute("SELECT sum(json_array_length(tools)),sum(length(tools)) FROM desk_mcp WHERE project=?",
                            (pid,)).fetchone()
         check(total[0] <= 32 and total[1] <= 64000, "mcp_limit", 409)

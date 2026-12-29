@@ -301,6 +301,10 @@ def selection(conn, text, sid=None):
         return [], {}
     rows = conn.execute(f"""SELECT {FIELDS},used,{rule_fields(conn)} FROM web_core_documents
         WHERE live=1 AND enabled=1 ORDER BY CASE kind WHEN 'prompt' THEN 0 WHEN 'profile' THEN 1 ELSE 2 END,title COLLATE NOCASE,id""").fetchall()
+    from . import project_capabilities
+    revisions = project_capabilities.allowed(conn, sid)
+    if revisions is not None:
+        rows = [r for r in rows if r["kind"] != "skill" or r["rev"] in revisions]
     cmd = selected_skill(text)
     if cmd and any(r["kind"] == "skill" and r["title"].casefold() == cmd for r in rows):
         text = COMMAND.sub("", text.lstrip(), count=1)

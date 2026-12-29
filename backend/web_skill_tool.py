@@ -26,6 +26,13 @@ def _turn(conn, sid, mid):
     refs = snap.get("core_refs")
     if isinstance(refs, dict) and "available" in refs:
         core._revisions(refs)
+        from . import project_capabilities as caps
+        p = caps.link(conn, sid, mid)
+        if p:
+            if not p[0]:
+                return None
+            refs = dict(refs, available=[r for r in refs["available"] if r in json.loads(p[2])],
+                        project_epoch=(p[3], p[5]))
         return refs
     return None
 
