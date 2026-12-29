@@ -566,6 +566,26 @@ def claim_recovery_job(
     return dict(claimed)
 
 
+def fail_before_dispatch(path, job, *, category, preparing=True) -> bool:
+    """Compete with the dispatch transaction, never with an issued turn.
+
+    An explicit stop follows a queued job across a claim. A local watchdog
+    only owns its own processing attempt, never a later lease.
+    """
+    manual = category == "codex_turn_interrupted"
+    with closing(connect(path)) as conn:
+        updated = conn.execute(
+            """UPDATE codex_generation_jobs
+               SET status='failed',error_category=?,lease_until=NULL,updated_at=?
+               WHERE id=? AND api_session=? AND generation_id=? AND turn_id IS NULL
+                 AND ((status='queued' AND ?)
+                      OR (status='processing' AND ? AND (? OR attempt_count=?)))""",
+            (_safe_error_category(category), now_iso(), job["id"], job["api_session"],
+             job["generation_id"], manual, preparing, manual, job["attempt_count"]),
+        )
+        return updated.rowcount == 1
+
+
 def begin_thread_dispatch(
     path: str | os.PathLike[str],
     *,

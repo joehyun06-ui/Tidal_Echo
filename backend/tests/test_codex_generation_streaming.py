@@ -106,6 +106,77 @@ class GenerationControlsTest(unittest.IsolatedAsyncioTestCase):
             await self.controls.stop("a", "codex-gen-1")
         self.protocol.interrupt.assert_not_awaited()
 
+    async def start_preparation(self, *, timeout=30):
+        from backend.codex_mcp_chat import McpCodexWorker
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def begin(job):
+            started.set()
+            await release.wait()
+
+        worker = object.__new__(McpCodexWorker)
+        worker.store_path = self.path
+        worker.chat_mcp = SimpleNamespace(begin=AsyncMock(side_effect=begin), finish=AsyncMock())
+        worker.prepare_timeout = timeout
+        self.controls.prepare_worker = worker
+        job = store.claim_next_job(self.path)
+        task = asyncio.create_task(worker._process(job))
+        await asyncio.wait_for(started.wait(), 1)
+        return job, worker, task
+
+    async def test_preparation_stop_releases_worker_and_blocks_dispatch_after_restart(self):
+        job, worker, task = await self.start_preparation()
+        self.assertTrue(self.controls.status("a")["generation"]["can_stop"])
+        worker.cancel_preparation("b", job["generation_id"])
+        worker.cancel_preparation("a", "codex-gen-2")
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        result = await self.controls.stop("a", job["generation_id"])
+        self.assertEqual(result["generation"]["status"], "interrupted")
+        await asyncio.wait_for(task, 1)
+        worker.chat_mcp.finish.assert_awaited_once()
+        self.assertIsNone(worker._preparation)
+        with self.assertRaisesRegex(store.CodexGenerationStoreError, "state_conflict"):
+            store.begin_turn_dispatch(self.path, job_id=job["id"])
+        store.initialize(self.path)
+        self.assertIsNone(store.claim_next_job(self.path))
+        self.protocol.interrupt.assert_not_awaited()
+
+    async def test_stalled_preparation_times_out_once(self):
+        job, worker, task = await self.start_preparation(timeout=.03)
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(store.get_job(self.path, job["id"])["error_category"], "codex_prepare_timeout")
+        self.assertIsNone(store.claim_next_job(self.path))
+        worker.chat_mcp.finish.assert_awaited_once()
+        self.protocol.interrupt.assert_not_awaited()
+
+    async def test_preparation_timer_never_interrupts_dispatch_or_running_turn(self):
+        job, worker, task = await self.start_preparation(timeout=.05)
+        cwd = str(Path(self.temp.name) / "workspace")
+        store.begin_thread_dispatch(self.path, job_id=job["id"], thread_attempt_id="attempt-1", cwd=cwd)
+        store.bind_session_thread(self.path, job_id=job["id"], thread_attempt_id="attempt-1", thread_id="thr-1", cwd=cwd)
+        self.assertTrue(self.controls.status("a")["generation"]["can_stop"])
+        store.begin_turn_dispatch(self.path, job_id=job["id"])
+        self.assertFalse(store.fail_before_dispatch(self.path, job, category="codex_turn_interrupted"))
+        with self.assertRaisesRegex(GenerationControlError, "not_interruptible"):
+            await self.controls.stop("a", job["generation_id"])
+        store.record_turn_started(self.path, job_id=job["id"], turn_id="turn-1")
+        await asyncio.sleep(.08)
+        self.assertFalse(task.done())
+        self.assertEqual(self.controls.status("a")["generation"]["status"], "running")
+        self.protocol.interrupt.assert_not_awaited()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        worker.chat_mcp.finish.assert_awaited_once()
+
+    async def test_expired_lease_cannot_time_out_a_new_attempt(self):
+        job = store.claim_next_job(self.path)
+        self.assertFalse(store.fail_before_dispatch(self.path, self.job, category="codex_prepare_timeout"))
+        self.assertEqual(store.get_job(self.path, job["id"])["status"], "processing")
+        self.assertTrue(store.fail_before_dispatch(self.path, self.job, category="codex_turn_interrupted"))
+        self.assertEqual(self.controls.status("a")["generation"]["status"], "interrupted")
+
     async def test_unknown_interrupt_ack_never_reports_stopped_or_retries(self):
         self.running()
         self.protocol.interrupt.side_effect = TimeoutError()

@@ -393,6 +393,17 @@ class Manager:
 
 
 class McpCodexWorker(ResubscribingCodexGenerationWorker):
+    # Shorter than a claim lease. A real turn keeps its normal, separate
+    # timeout, including the wait for a tool approval.
+    prepare_timeout = 120
+    _preparation = None
+
+    def cancel_preparation(self, sid, generation_id):
+        # Called on the worker's loop only after a durable pre-dispatch stop.
+        pending = self._preparation
+        if pending and pending[:2] == (sid, generation_id):
+            pending[2].reschedule(asyncio.get_running_loop().time())
+
     def _load_persona(self, session):
         from .web_elsewhere import PERSONA
         original = super()._load_persona(session)
@@ -495,15 +506,46 @@ class McpCodexWorker(ResubscribingCodexGenerationWorker):
         await super()._dispatch_turn(job_id, session, text, persona)
 
     async def _process(self, job):
+        loop = asyncio.get_running_loop()
+        scope = asyncio.timeout(None)
+
+        def expire():
+            nonlocal timer
+            if jobs.fail_before_dispatch(self.store_path, job, category="codex_prepare_timeout"):
+                print("[codex-generation] preparation=timeout", flush=True)
+                scope.reschedule(loop.time())
+            else:
+                # A new thread can still return to preparation. Never cancel
+                # turn/start, an issued turn, or a different attempt.
+                current = jobs.get_job(self.store_path, job['id'])
+                if current and current['status'] == 'thread_dispatching':
+                    timer = loop.call_later(3, expire)
+
+        timer = loop.call_later(self.prepare_timeout, expire)
         try:
-            try:
-                await self.chat_mcp.begin(job)
-            except Exception:
-                jobs.mark_failed(self.store_path, job_id=int(job['id']), category='codex_mcp_unavailable')
-                return
-            await super()._process(job)
+            async with scope:
+                self._preparation = (job["api_session"], job["generation_id"], scope)
+                try:
+                    await self.chat_mcp.begin(job)
+                except Exception:
+                    jobs.fail_before_dispatch(self.store_path, job, category='codex_mcp_unavailable')
+                    return
+                await super()._process(job)
+        except Exception as error:
+            # An outer shutdown is a CancelledError and must propagate. Our
+            # scoped timeout already has a durable outcome. Other errors after
+            # dispatch must still go through normal turn reconciliation.
+            if not (isinstance(error, TimeoutError) and scope.expired()):
+                if not jobs.fail_before_dispatch(self.store_path, job, category="codex_prepare_failed"):
+                    raise
+                print("[codex-generation] preparation=failed", flush=True)
         finally:
+            self._preparation = None
+            timer.cancel()
             await self.chat_mcp.finish()
+            if job.get("attempt_count", 0) > 1:
+                from .codex_generation_observability import log_latest_job_snapshot
+                log_latest_job_snapshot(self.store_path)
 
 
 def install(runtime):

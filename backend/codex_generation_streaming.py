@@ -45,6 +45,13 @@ class GenerationControls:
         self.path, self.protocol, self.progress = path, protocol, progress
         self.stops = OrderedDict()
         self.stop_ack = {}
+        self.prepare_worker = None
+
+    def _before_dispatch(self, job):
+        return not job.get("turn_id") and (
+            job["status"] == "queued" or
+            (job["status"] == "processing" and self.prepare_worker is not None)
+        )
 
     def _retryable(self, job):
         # A GET may enable a fresh manual interrupt, never send one. An
@@ -74,7 +81,7 @@ class GenerationControls:
             "canonical_message_id": job["canonical_message_id"],
             "assistant_message_id": job.get("assistant_message_id"),
             "can_stop": not terminal and (job["generation_id"] not in self.stops or self._retryable(job))
-                and (job["status"] == "queued" or (job["status"] in {"in_progress", "dispatch_uncertain"}
+                and (self._before_dispatch(job) or (job["status"] in {"in_progress", "dispatch_uncertain"}
                      and bool(job.get("thread_id") and job.get("turn_id")))),
             "updated_at": job["updated_at"],
         }
@@ -155,16 +162,14 @@ class GenerationControls:
         job = find_job(self.path, api_session, generation_id)
         if job["status"] in {"completed", "failed"}:
             return self.status(api_session, generation_id)
-        # CAS: a queued job may be claimed between the read and this transaction.
-        if job["status"] == "queued":
-            with closing(store.connect(self.path)) as conn:
-                conn.execute(
-                    "UPDATE codex_generation_jobs SET status='failed',error_category='codex_turn_interrupted',"
-                    "lease_until=NULL,updated_at=? WHERE id=? AND status='queued'",
-                    (store.now_iso(), job["id"]),
-                )
+        if self._before_dispatch(job):
+            # Only release local work after we have won against turn/start.
+            stopped = store.fail_before_dispatch(
+                self.path, job, category="codex_turn_interrupted", preparing=self.prepare_worker is not None)
+            if stopped and self.prepare_worker is not None:
+                self.prepare_worker.cancel_preparation(api_session, generation_id)
             job = find_job(self.path, api_session, generation_id)
-            if job["status"] == "failed":
+            if job["status"] in {"failed", "completed"}:
                 return self.status(api_session, generation_id)
         if generation_id in self.stops and not self._retryable(job):
             return self.status(api_session, generation_id)
@@ -227,6 +232,7 @@ class StreamingCodexGenerationRuntime(ResubscribingCodexGenerationRuntime):
         from .codex_mcp_chat import install
         install(self)
         self.controls.chat_mcp = self.chat_mcp
+        self.controls.prepare_worker = self.worker
 
     def _on_progress(self, method, params):
         self.progress.receive(method, params)
