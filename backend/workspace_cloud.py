@@ -263,6 +263,10 @@ async def execute(worker, owner, t, payload):
     try:
         async with asyncio.timeout(130):
             target, secret, docs = config
+            if "flat" in t["machine"]:
+                review = [(e["path"], e["digest"]) for e in t["machine"]["flat"]]
+                check([(f["name"], tree.digest(f["text"])) for f in payload["files"]] == review,
+                      "tree_conflict", 409)
             files = payload["files"]+[dict(name=r["path"], text=r["body"]) for r in docs]
             result = await sandbox(target, secret, t["machine"], files)
     except (TimeoutError, Error):

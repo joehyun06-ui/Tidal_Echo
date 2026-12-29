@@ -361,12 +361,13 @@ class Manager:
                     return output(value, value.get('status')=='success')
                 if not self.context:
                     raise mcp.McpError('tool_not_selected')
-                if name in (mcp.postcard_tool.NAME, mcp.pencil_case.NAME, mcp.web_workspace.NAME, mcp.web_dossier.NAME, mcp.inline_cards.NAME, homecall_tool.NAME, web_wardrobe.NAME, web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
+                if name in (mcp.postcard_tool.NAME, mcp.pencil_case.NAME, mcp.web_dossier.NAME, mcp.inline_cards.NAME, homecall_tool.NAME, web_wardrobe.NAME, web_kitchen.NAME, web_watch.NAME, night_ferry.NAME, tasogare_tool.NAME):
                     value = json.loads(await self.context.invoke(name, arguments, native_job=job))
                     return output(value, value.get("status") == "success")
-                if name in (web_circle.NAME, web_journal.NAME, web_stopover.NAME):
+                if name in (web_circle.NAME, web_journal.NAME, web_stopover.NAME, mcp.web_workspace.NAME):
                     result = json.loads(await self.context.invoke(name, arguments, native_job=job))
-                    preview = result.pop('preview', None)
+                    preview = (result.pop('preview', None) if name != mcp.web_workspace.NAME or
+                               arguments.get("action") == "photo" else None)
                     response = output(result, result.get('status') == 'success')
                     if preview:
                         response['contentItems'].append({'type': 'inputImage',

@@ -127,7 +127,7 @@ def sid_of(sid):
 
 def access(db, scope, sid):
     if sid:
-        return db.execute("SELECT project,token,after_mid FROM desk_access WHERE scope=? AND session_id=?",
+        return db.execute("SELECT session_id,project,token,after_mid FROM desk_access WHERE scope=? AND session_id=?",
                           (scope, sid_of(sid))).fetchone()
 
 
@@ -148,7 +148,7 @@ def grant(db, scope, pid, sid, token, enabled):
         db.execute("DELETE FROM desk_access WHERE scope=? AND session_id=?", (scope, sid))
 
 
-def snapshot(db, scope, sid, pid=""):
+def snapshot(db, scope, sid, pid="", ticket=""):
     link = access(db, scope, sid)
     rows = db.execute("""SELECT p.id,p.title,p.updated,p.rev,
         (SELECT count(*) FROM desk_files WHERE project=p.id) AS count,
@@ -181,7 +181,7 @@ def snapshot(db, scope, sid, pid=""):
         workspace_cloud.snapshot(db, p)
         if link and link["project"] == pid and not w.bound(db, sid):
             from . import workspace_chat
-            result["chat"] = workspace_chat.summary(db, link, p, full=True)
+            result["chat"] = workspace_chat.summary(db, link, p, full=True, ticket=ticket)
         result["current"] = p
     return result
 
@@ -235,7 +235,9 @@ def owner(path, data):
         return workspace_studio.run(path, data)
     with transaction(path) as (db, scope):
         if op == "read":
-            keys(data, "op", "sid", "id")
+            keys(data, "op", "sid", "id", *(["ticket"] if "ticket" in data else []))
+            if "ticket" in data:
+                ident(data["ticket"])
         elif op == "create":
             keys(data, "op", "sid", "id", "title", "brief")
             check(not pid)
@@ -258,6 +260,9 @@ def owner(path, data):
                 return {"name": item["name"], "text": item["body"].decode(), "rev": p["rev"]}
             common = ("op", "sid", "id", "rev")
             check(number(data["rev"]) == p["rev"], "changed", 409)
+            if op in ("approve", "steer", "resume"):
+                from . import workspace_chat
+                workspace_chat.check_resume(db, scope, data)
             if op.startswith("hall_"):
                 from . import workspace_rooms
                 return workspace_rooms.owner(db, scope, p, data)
@@ -309,7 +314,7 @@ def owner(path, data):
                     pid = ""
                 else:
                     raise Error()
-        return snapshot(db, scope, sid, pid)
+        return snapshot(db, scope, sid, pid, data.get("ticket", "") if op == "read" else "")
 
 
 def install(relay):
@@ -391,6 +396,8 @@ class Tool(journal.Tool):
             action = args["action"]
             result = {"status": "success", "data_only": True}
             dev = getattr(self, "development", False)
+            if dev and action in workspace_chat.RUN and not self.runtime:
+                return {"status": "error", "error": "connect", "reason": "未连接独立沙箱，可申请离线文本脚本。"}
             if dev and (action in workspace_chat.BASE or (self.runtime and action in workspace_chat.RUN)):
                 return {**result, **workspace_chat.request(db, b, link, ask, args, job is not None)}
             check(re.search("工作区|工作空间|项目|workspace", ask, re.I)
@@ -408,13 +415,17 @@ class Tool(journal.Tool):
                 cfg = workspace_agent.settings(db, pid)
                 catalog = list(workspace_agent.tools_for(db, pid, cfg, []))
                 if dev:
-                    allowed = set(workspace_chat.selected(db, self.token))
-                    result.update(tree=[r for r in workspace_tree.catalog(db, pid) if r["path"] in allowed],
-                                  sandbox=self.runtime)
+                    result.update(workspace_chat.catalog(db, pid, workspace_chat.selected(db, self.token)),
+                                  sandbox=self.runtime, offline=True,
+                                  runtime_hint="可申请隔离执行" if self.runtime else "未配置 Render，仅支持离线文本脚本")
+                    return {**result, "title": p["title"], "brief": p["brief"], "rules": cfg["rules"],
+                            "chat_tools": definition(self)["parameters"]["properties"]["action"]["enum"]}
                 return {**result, "title": p["title"], "brief": p["brief"], "files": files(db, pid),
                         "rules": cfg["rules"], "workbench_tools": catalog}
             if action == "read":
                 keys(args, "action", "file", "offset")
+                if dev:
+                    workspace_chat.permit(workspace_chat.selected(db, self.token), [args["file"]])
                 row = file(db, pid, args["file"])
                 check(not row["name"].endswith(".zip"))
                 data = row["body"].decode()
@@ -440,7 +451,9 @@ class Tool(journal.Tool):
                 workspace_chat.available(db, self.token, b.mid, rev)
             fid = put(db, pid, name, text(args["text"], 16000).encode(), "chat")
             if dev:
-                workspace_chat.record(db, pid, self.token, b.mid, rev+1, "saved", dict(name=name, output=fid))
+                workspace_chat.include(db, self.token, "files", fid)
+                workspace_chat.record(db, pid, self.token, b.mid, rev+1, "saved", dict(name=name, output=fid),
+                                      workspace_chat.origin(journal.current_input(db, b.sid, b.mid)))
             return {**result, "file": fid, "name": name}
 
     def execute_recipe(self, args, job):
@@ -459,12 +472,30 @@ class Tool(journal.Tool):
                    (getattr(self, "development", False) and re.search("工具|脚本|文件", ask))) and
                   re.search("运行|执行|跑一下|run", ask, re.I)
                   and not re.search("不要|别|禁止|不许|不用|不必|暂不|don't|do not", ask, re.I), "ask_first", 403)
+            if getattr(self, "development", False):
+                check(isinstance(args["files"], list))
+                workspace_chat.permit(workspace_chat.selected(db, self.token), [args["file"], *args["files"]])
             available(db, link["project"])
             return project(db, scope, link["project"])
 
         with journal.session(b.store.path, b, job) as (db, scope):
             p = permit(db, scope)
             payload = studio.inputs(db, p["id"], args["file"], args["files"])
+            if getattr(self, "development", False):
+                import ast
+                try:
+                    module = ast.parse(payload["source"])
+                    names = [n.args[0].value for n in ast.walk(module) if isinstance(n, ast.Call)
+                             and isinstance(n.func, ast.Name) and n.func.id == "emit" and n.args
+                             and isinstance(n.args[0], ast.Constant)]
+                except (SyntaxError, RecursionError):
+                    names = []
+                check(len(names) == 1 and isinstance(names[0], str), "artifacts", 409)
+                link = access(db, scope, b.sid)
+                ask = journal.current_input(db, b.sid, b.mid)[2]
+                proposal = dict(action="recipe", name=names[0], source=payload["source"],
+                                files=args["files"], tree=[], sync=[])
+                return {"status": "success", **workspace_chat.request(db, b, link, ask, proposal, job is not None)}
         result = studio.execute(payload)
         if "failure" in result:
             return {"status": "error", **result}
@@ -474,11 +505,5 @@ class Tool(journal.Tool):
                 reserve(db, "desk-run-" + str(b.mid))
             except ForkError:
                 raise Error("already_saved", 409) from None
-            dev = getattr(self, "development", False)
-            if dev:
-                workspace_chat.available(db, self.token, b.mid, p["rev"])
             saved = studio.store(db, p["id"], result)
-            if dev:
-                workspace_chat.record(db, p["id"], self.token, b.mid, p["rev"]+1, "saved",
-                                      dict(name=saved["name"], output=saved["file"]))
             return {"status": "success", **saved}

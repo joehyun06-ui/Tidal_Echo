@@ -45,9 +45,10 @@ ws_diff 预览修改。写工程文件须等用户核对。shell_exec 申请一�
 schedule_reminder 用分钟数申请项目提醒，不自动调用模型。
 GitHub App 仓库读取后可用 finish 保存文件，提交和部署在开发台核对。不要重发结果不明的请求。
 Python 和 Node.js 用 vm 提交脚本并申请独立沙箱测试，依赖用空格分隔的精确版本。
-不虚构运行结果。遇到困难可用 answer 说明，不得声称已完成未做的事。不要输出隐藏推理。
+缺少决定任务方向的信息时，用 ask 的 text 提问并等待用户回答。\n不虚构运行结果。遇到困难可用 answer 说明，不得声称已完成未做的事。不要输出隐藏推理。
 """
 ACTIONS = {
+    "ask": ("暂停并请用户补充信息", ["text"]),
     "plan": ("公开的简短步骤", ["text"]),
     "test": ("执行受限脚本并返回测试反馈", ["source"]),
     "run": ("调用已授权的项目工具或工具库副本", ["name"]),
@@ -235,14 +236,18 @@ def owner(db, p, data, common):
             LEFT JOIN desk_posts x ON x.seq=b.seq WHERE b.project=? AND coalesce(x.room,'')=?)""", (pid, room))
         db.execute("DELETE FROM desk_cursors WHERE project=? AND room=?", (pid, room))
     else:
-        keys(data, *common, "ticket", "nonce", "target", "provider")
+        keys(data, *common, "ticket", "nonce", "target", "provider", *(["answer"] if "answer" in data else []))
         ticket = ident(data["ticket"])
         j = db.execute("SELECT * FROM desk_jobs WHERE ticket=? AND project=?", (ticket, pid)).fetchone()
         f = flow(db, ticket)
         check(j and j["state"] == "paused" and f["pending"] and f["nonce"] == ident(data["nonce"]),
               "changed", 409)
         pending, mem = json.loads(f["pending"]), json.loads(f["memory"])
-        if pending["action"] == "handoff":
+        if pending["action"] == "ask":
+            answer = d.text(data.get("answer", ""), 1200).strip()
+            check(answer and not data["target"] and not data["provider"], "empty")
+            mem["steps"].append({"question": pending["text"], "user_reply": answer})
+        elif pending["action"] == "handoff":
             sid = d.sid_of(data["target"])
             check(sid != j["sid"] and data["provider"] == ("api" if j["provider"] == "codex" else "codex")
                   and not bound(db, sid), "session", 409)
@@ -278,7 +283,7 @@ def owner(db, p, data, common):
                    (encode(mem), d.new_id(), ticket))
         db.execute("UPDATE desk_jobs SET state='queued',reason='',unread=0,updated=? WHERE ticket=?",
                    (d.now(), ticket))
-        label = {"handoff": "已批准交接", "vm": "已批准沙箱测试", "mcp": "已批准本次插件调用",
+        label = {"ask": "已补充回答", "handoff": "已批准交接", "vm": "已批准沙箱测试", "mcp": "已批准本次插件调用",
                  "change": "已保存工程修改", "alarm": "已设置项目提醒"}
         post(db, pid, ticket, "me", "approval", label[pending["action"]])
     d.touch(db, pid)
@@ -321,7 +326,8 @@ def context(db, j, task, payload, items):
     if "approved_mcp" in mem:
         return
     if "vm" in mem:
-        check(mem["vm"]["config"] == cloud.version(db, pid, "render"), "config_changed", 409)
+        if not mem["vm"].get("recipe"):
+            check(mem["vm"]["config"] == cloud.version(db, pid, "render"), "config_changed", 409)
         task["machine"] = mem["vm"]
         return
     payload.update(rules=mem["rules"], history=mem["recent"], profile=mem.get("profile", ""))
@@ -431,6 +437,10 @@ def apply(db, scope, t, action, args, output):
             db.execute("""INSERT INTO desk_web VALUES(?,0,'null',?)
                        ON CONFLICT(file) DO UPDATE SET reply=excluded.reply""", (app["file"], message))
         return {"finish": True, "text": message}
+    if action == "ask":
+        check(t["cap"] > t["used"], "budget")
+        pause(db, t, "approval", {"action": "ask", "text": message})
+        return {"pending": True, "text": message}
     if action in ("plan", "answer"):
         return {"finish": action == "answer", "text": message}
     if action == "note":
@@ -659,6 +669,10 @@ async def run(worker, owner, t, payload):
             await asyncio.to_thread(workspace_mcp.execute_agent, worker, owner, t)
             return
         if "machine" in t:
+            if t["machine"].get("recipe"):
+                from . import workspace_chat
+                await asyncio.to_thread(workspace_chat.run_recipe, path, owner, t)
+                return
             await cloud.execute(worker, owner, t, payload)
             return
         consult = t["kind"] == "consult"

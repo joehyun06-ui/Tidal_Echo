@@ -27,7 +27,7 @@ class Chat(unittest.IsolatedAsyncioTestCase):
             await self.connect()
         for name in ("src/input.csv", "private.py"):
             await self.post("tree_write", path=name, digest="", body="initial")
-        self.token = (await self.post("chat_share", token="", tree=["src/input.csv"]))["token"]
+        self.token = (await self.post("chat_share", token="", files=[self.fid], tree=["src/input.csv"]))["token"]
         self.turn(message)
         self.ctx = mcp.prepare(self.path, "a", 1)
 
@@ -117,8 +117,10 @@ class Chat(unittest.IsolatedAsyncioTestCase):
         await self.call("ws_write", path="out.txt", digest="", body="1")
         with patch.object(d, "now", return_value=d.now()+1801000):
             self.assertEqual(await self.decide(409), "expired")
+        ticket = (await self.status())["ticket"]
         self.turn("修改项目文件并运行测试", private=True)
-        await self.decide(409)
+        self.assertNotIn("ticket", await self.status())
+        await self.post("chat_decide", 409, token=self.token, ticket=ticket, approved=True)
 
     async def test_codex_plugin_list_and_denial(self):
         await self.setup_chat(render=True)
@@ -164,6 +166,48 @@ class Chat(unittest.IsolatedAsyncioTestCase):
         await self.decide(op="chat_sync")
         self.assertEqual((await self.post("tree_read", path="src/input.csv"))["body"], "edited")
         await self.decide(409, op="chat_sync")
+
+    async def test_flat_vm_output_keeps_original_until_writeback(self):
+        await self.setup_chat(render=True)
+        opts = dict(source="print(1)", name="main.py", packages="", files=[self.fid],
+                    tree=[], outputs=[], sync=["计划.md"])
+        self.assertTrue((await self.call("vm", **opts))["pending"])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as bundle:
+            bundle.writestr("artifacts/计划.md", "edited")
+        await self.decide()
+        with patch.object(cloud, "sandbox", new_callable=AsyncMock, return_value=(0, "ok", buf.getvalue())):
+            for _ in range(3):
+                await self.worker.tick()
+        state = (await self.post("read"))["chat"]
+        self.assertEqual(state["changes"][0]["file"], self.fid)
+        self.assertEqual(await self.post("download", file=self.fid), "一\n二".encode())
+        await self.decide(op="chat_sync")
+        self.assertEqual(await self.post("download", file=self.fid), b"edited")
+
+    async def test_old_tree_only_grant_and_unconfigured_runtime(self):
+        await self.setup_chat()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE desk_chat_scope SET paths=?", (json.dumps(["src/input.csv"]),))
+        self.assertFalse((await self.call("inspect"))["files"])
+        self.assertEqual((await self.call("read", file=self.fid, offset=0))["error"], "tree_denied")
+        self.assertEqual((await self.call("ws_ls"))["data"][0]["path"], "src/input.csv")
+        self.assertIn("error", await self.call("vm", source="", tree=[], files=[]))
+
+    async def test_authorized_tool_needs_approval_before_execution(self):
+        await self.create()
+        fid = await self.save("词表.txt", "tide\nshore\ntide")
+        tool = await self.save("去重.tool.txt", lab.SOURCE)
+        self.token = (await self.post("chat_share", files=[fid, tool], token="", tree=[]))["token"]
+        self.turn("请运行项目工具给词表去重")
+        self.ctx = mcp.prepare(self.path, "a", 1)
+        self.assertTrue((await self.call("run", file=tool, files=[fid]))["pending"])
+        pending = await self.post("read")
+        self.assertEqual(pending["chat"]["request"]["machine"]["source"], lab.SOURCE)
+        self.assertFalse(pending["current"]["jobs"])
+        await self.decide(approved=False)
+        await self.worker.tick()
+        self.assertEqual(len((await self.post("read"))["current"]["files"]), 2)
 
     async def test_revoke_blocks_queued_command(self):
         await self.setup_chat(render=True)
