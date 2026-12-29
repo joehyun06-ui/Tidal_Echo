@@ -287,9 +287,10 @@ class Store:
             return False
 
     def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None, diary=None):
+        from . import pencil_case
         if status not in TERMINAL or not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiGenerationError("generation_response_invalid", 502)
-        with self.db() as conn:
+        with pencil_case.delivery() as attach_drawing, self.db() as conn:
             row = conn.execute("SELECT * FROM api_web_generations WHERE session_id=? AND message_id=?", (sid, mid)).fetchone()
             if not row or row["status"] in TERMINAL:
                 return
@@ -326,11 +327,14 @@ class Store:
                     meta["public_process"] = facts
                     if unknown:
                         facts["upstream_unknown"] = True
+                attach_drawing(conn, meta, quiet or row["status"] != "running")
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
                 from .inline_cards import publish
                 publish(conn, reply_id, meta, quiet)
                 from .thought_store import seal
                 seal(conn, reply_id, meta)
+            else:
+                pencil_case.discard(conn, sid, mid, f"api-gen-{mid}")
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
 
             if diary and reply_id and row["status"] == "running" and status == "completed":

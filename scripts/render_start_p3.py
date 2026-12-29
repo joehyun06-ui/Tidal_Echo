@@ -164,6 +164,9 @@ def main() -> int:
     from backend import engawa
     os.environ.setdefault("GUITING_ENGAWA_ENABLED", "1")
     engawa.preflight()
+    if os.getenv("RENDER_SERVICE_ID"):
+        from backend import pencil_runtime
+        pencil_runtime.preflight()
     original = render_start.child_commands
 
     def selected(config, executable=None):

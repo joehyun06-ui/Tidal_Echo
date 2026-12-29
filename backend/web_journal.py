@@ -60,14 +60,23 @@ def now():
     return datetime.now(TZ)
 
 
-def current_input(db, sid, mid):
+def current_input(db, sid, mid, *, allow_photo=False):
     # Match the canonical user turn, including the device's private-window signal.
     frozen = rel.turn(db, sid, mid)
     if not frozen or frozen != rel.read(db):
         return None
     row = db.execute("SELECT text,meta FROM messages WHERE id=?", (mid,)).fetchone()
     meta = json.loads(row["meta"])
-    if not handoff.ordinary(meta) or meta.get("pending_eligible") is False or not meta.get("client_request_id"):
+    # Only the drawing tool may also compose from an already delivered photo.
+    # No uploader, path or pixel data is passed to the drawing worker.
+    guard = meta
+    if allow_photo and meta.get("attachments"):
+        photos = meta["attachments"]
+        if (not isinstance(photos, list) or len(photos) > 4
+                or not all(isinstance(a, dict) and a.get("kind") == "image" for a in photos)):
+            return None
+        guard = {**meta, "attachments": []}
+    if not handoff.ordinary(guard) or meta.get("pending_eligible") is False or not meta.get("client_request_id"):
         return None
     if any(meta.get(k) for k in ("autonomous", "branch_origin", "handoff", "_gt_ticket", "_call", "synthetic")):
         return None

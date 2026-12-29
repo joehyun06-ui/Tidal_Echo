@@ -146,7 +146,8 @@ def complete_codex_web_generation(
         meta["usage"] = usage
 
     try:
-        with closing(_connect(path, timeout_seconds)) as conn:
+        from . import pencil_case
+        with pencil_case.delivery() as attach_drawing, closing(_connect(path, timeout_seconds)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             source_meta = _validate_source_message(conn, reply_to, api_session)
             rows = conn.execute(
@@ -205,6 +206,7 @@ def complete_codex_web_generation(
             facts = snapshot(conn, "codex", api_session, int(reply_to), source_meta, details=turn_timing)
             if facts:
                 meta["public_process"] = facts
+            attach_drawing(conn, meta, quiet)
             encoded = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             cur = conn.execute(
                 "INSERT INTO messages (ts,direction,kind,text,meta) VALUES(?,?,?,?,?)",
