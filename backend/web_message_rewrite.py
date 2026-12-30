@@ -133,7 +133,10 @@ async def preview(legacy, authority, lock, sid, body, *, collector=None, native=
                     from .web_codex_rewrite import generate
                     result = await generate(native, sid, command["request_id"], PROMPT, messages[1]["content"])
                 else:
-                    result = await legacy.run_model(messages, session_id=sid, allow_fallback=False, max_tokens=2000, rewrite=True)
+                    from .api_stations import window_route
+                    route = window_route(legacy, sid, "write")
+                    result = await legacy.run_model(messages, session_id=sid, allow_fallback=False, max_tokens=2000,
+                                                    rewrite=True, **({"selected_route": route} if route else {}))
     except TimeoutError:
         raise ForkError("rewrite_generation_uncertain", 504) from None
     if result.get("outcome") != "success":

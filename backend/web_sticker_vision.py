@@ -172,7 +172,9 @@ async def suggest(legacy, authority, lock, runtime, collector, body):
         if provider == "codex":
             need(runtime is not None and runtime.generation_enabled, "vision_unavailable")
         else:
-            chain = legacy.main_chain()
+            from .api_stations import window_route
+            selected = window_route(legacy, sid, "image")
+            chain = [selected] if selected else legacy.main_chain()
             need(chain and chain[0].get("key") and chain[0].get("model"), "vision_unavailable")
         try:
             rewrite.check_idle(conn, sid)

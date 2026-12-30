@@ -177,6 +177,11 @@ def estimate(normalized, price):
     if price.get('write_in_input_rate') is True:
         ordinary = m['cache_miss']; writes = 0
     units = {'input': ordinary, 'output': m['output'], 'cache_read': m['cache_read'], 'cache_write': writes}
+    station = price.get('price_id') == 'station'
+    if station and 'cache_read' not in rates:
+        # The user elected to bill reads at the ordinary input rate. Leave usage untouched.
+        units['input'] = subtract(m['input'], writes)
+        units['cache_read'] = 0
     raw = normalized['raw'] or {}
     if normalized['dialect'] == 'anthropic_messages':
         split = raw.get('cache_creation')
@@ -184,7 +189,7 @@ def estimate(normalized, price):
         details = raw.get('input_tokens_details' if normalized['dialect']=='openai_responses' else 'prompt_tokens_details')
         split = details.get('cache_write_tokens_details') if isinstance(details,dict) else None
     keys = {'write_5m': 'ephemeral_5m_input_tokens', 'write_1h': 'ephemeral_1h_input_tokens'} if normalized['dialect'] == 'anthropic_messages' else {'write_30m': 'ttl_30m_tokens', 'write_12h': 'ttl_12h_tokens'}
-    if writes is not None and writes > 0 and isinstance(split, dict):
+    if not station and writes is not None and writes > 0 and isinstance(split, dict):
         pieces = {name: count(split.get(key)) for name, key in keys.items()}
         if add(*pieces.values()) != writes: return {**unavailable, 'currency': currency}
         units.pop('cache_write'); units.update(pieces)

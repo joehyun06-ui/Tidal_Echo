@@ -481,21 +481,32 @@ def _parse_model_decision(raw: object, *, require_message: bool = False, allow_g
     return WakeDecision(action, message, minutes, "本轮保持安静。" if gift else did, gift, focus)
 
 
+async def _station_options(context):
+    if sid := context.get("_station_sid"):
+        from examples import api_loop
+        from backend.api_stations import window_route
+        route = await asyncio.to_thread(window_route, api_loop, sid)
+        if route:
+            return {"selected_route": route}
+    return {}
+
+
 async def _invoke_model(
     messages: list[dict[str, str]],
     config: WakeWorkerConfig,
-    *, engawa_active=None,
+    *, engawa_active=None, selected_route=None,
 ) -> tuple[object, str]:
     from examples import api_loop
 
     if callable(engawa_active):
         from backend.engawa_wake import decide_api
-        out = await decide_api(api_loop, messages, config, engawa_active)
+        out = await decide_api(api_loop, messages, config, engawa_active, selected_route=selected_route)
     else:
         out = await api_loop.run_model(
             messages,
             emit_stream=False,
-            allow_fallback=True,
+            allow_fallback=selected_route is None,
+            **({"selected_route": selected_route} if selected_route else {}),
             temperature=config.temperature,
             max_tokens=config.max_tokens,
         )
@@ -520,7 +531,8 @@ async def _decide(
     require_message = _contact_required(context)
     messages = _build_model_messages(context, config, state)
     active = context.get("_engawa_active")
-    raw, model = await _invoke_model(messages, config, **({"engawa_active":active} if callable(active) else {}))
+    options = await _station_options(context)
+    raw, model = await _invoke_model(messages, config, **options, **({"engawa_active":active} if callable(active) else {}))
     try:
         return _parse_model_decision(raw, require_message=require_message,
                                      allow_gift=callable(context.get("_nest_save")),
@@ -538,7 +550,7 @@ async def _decide(
             "不要解释规则，不要使用固定话术，也不要推断童童的心理状态。"
         ),
     })
-    raw, retry_model = await _invoke_model(messages, config)
+    raw, retry_model = await _invoke_model(messages, config, **options)
     decision = _parse_model_decision(raw, require_message=True, attention=context.get("_attention"))
     return decision, retry_model or model
 
@@ -608,7 +620,8 @@ async def _finish_focus(prepared, decision, run_id, config):
                     out = await api_loop.run_model(
                         [{"role":"system","content":api_loop.PERSONA+"\n"+instruction},
                          {"role":"user","content":material}], emit_stream=False,
-                        allow_fallback=False, max_tokens=config.max_tokens, temperature=config.temperature)
+                        allow_fallback=False, max_tokens=config.max_tokens, temperature=config.temperature,
+                        **(await _station_options(prepared)))
                     if out.get("outcome") != "success":
                         raise RuntimeError("model_failed")
                     return out["text"]

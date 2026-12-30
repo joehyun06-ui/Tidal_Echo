@@ -339,6 +339,13 @@ class Store:
                         facts["upstream_unknown"] = True
                 attach_drawing(conn, meta, quiet or row["status"] != "running")
                 reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
+                if status == "completed" and not unknown:
+                    from . import api_stations, usage_ledger
+                    try:
+                        api_stations.tally(conn, meta["api"])
+                    except (sqlite3.Error, ValueError, TypeError, ArithmeticError, usage_ledger.LedgerError):
+                        # Statistics must never discard an already generated reply.
+                        pass
                 from .inline_cards import publish
                 publish(conn, reply_id, meta, quiet)
                 from .thought_store import seal
@@ -540,7 +547,8 @@ class ApiWebRuntime:
                 return
             from .web_model_routing import api_route, RoutingError
             try:
-                selected = api_route(self.legacy, sid, mid)
+                from . import api_stations
+                selected = api_stations.default_pricing(self.legacy, api_route(self.legacy, sid, mid))
             except RoutingError:
                 self.store.finish(sid, mid, status="failed", error="api_route_changed")
                 return
@@ -626,6 +634,7 @@ class ApiWebRuntime:
                         api.update(await asyncio.to_thread(reply_accounting, self.usage_collector, sid, gid, receipts))
                     if out.get("cache_complete") is False:
                         api["cache_complete"] = False
+                    api_stations.annotate(api, selected, receipts)
                     answer = (out.get("text") or '') if success else partial
                     if success:
                         answer = await asyncio.to_thread(inline.finish, answer) if inline else public_reply(answer)

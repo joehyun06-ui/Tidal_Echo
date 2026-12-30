@@ -11,6 +11,10 @@ from starlette.concurrency import run_in_threadpool
 
 ERRORS = {
     "provider_settings_invalid": 400,
+    "station_changed": 409,
+    "station_name_taken": 409,
+    "station_bound": 409,
+    "station_limit": 409,
     "provider_key_required": 400,
     "provider_settings_unavailable": 503,
     "provider_auth_rejected": 400,
@@ -80,8 +84,8 @@ def save_api_config(legacy, body):
     return {"ok": True, **api_config(legacy)}
 
 
-async def api_models(legacy):
-    routes = legacy.main_chain()
+async def api_models(legacy, route=None):
+    routes = [route] if route is not None else legacy.main_chain()
     if len(routes) != 1 or not routes[0].get("key"):
         fail("provider_settings_unavailable")
     route = routes[0]
@@ -137,6 +141,35 @@ async def read_body(request):
 
 
 def install_loop(app, legacy):
+    @app.api_route("/loop/provider/api/stations", methods=["GET", "POST"])
+    async def stations(request: Request):
+        from . import api_stations, web_model_routing
+        legacy.check_internal_auth(request)
+        body = await read_body(request) if request.method == "POST" else None
+        if request.method == "POST" and not isinstance(body, dict):
+            fail("provider_settings_invalid")
+        try:
+            if body and body.get("action") == "preview_models":
+                if set(body) != {"action", "url", "key"}:
+                    fail("provider_settings_invalid")
+                route = api_stations.preview(body["url"], body["key"])
+            elif body and body.get("action") == "models":
+                if (set(body) != {"action", "id", "revision"} or not isinstance(body["id"], str)
+                        or type(body["revision"]) is not int):
+                    fail("provider_settings_invalid")
+                route = await run_in_threadpool(api_stations.route_for, legacy, body["id"], body["revision"])
+            else:
+                return await run_in_threadpool(api_stations.manage, legacy, body)
+            result = await api_models(legacy, route)
+            return {"models": [m for m in result["models"]
+                    if web_model_routing.valid_model(m) and route["key"] not in m]}
+        except HTTPException:
+            raise
+        except web_model_routing.RoutingError:
+            fail("station_changed")
+        except Exception:
+            fail("provider_settings_unavailable")
+
     @app.get("/loop/provider/api/config")
     async def get_config(request: Request):
         legacy.check_internal_auth(request)
@@ -171,6 +204,16 @@ async def proxy(relay, path, method="GET", body=None):
 
 
 def install_relay(app, relay):
+    @app.api_route("/app/provider/api/stations", methods=["GET", "POST"])
+    async def stations(request: Request):
+        from fastapi.responses import JSONResponse
+        relay.check_auth(request)
+        body = await read_body(request) if request.method == "POST" else None
+        if request.method == "POST" and not isinstance(body, dict):
+            fail("provider_settings_invalid")
+        result = await proxy(relay, "/loop/provider/api/stations", request.method, body)
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/app/provider/api/config")
     async def get_config(request: Request):
         relay.check_auth(request)

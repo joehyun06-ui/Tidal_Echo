@@ -102,12 +102,29 @@ def _read(conn, sid):
 
 
 def settings(path, sid, provider, model, binding, *, effort=None, write=None):
-    basis = fingerprint(sid, provider, binding, model, effort)
+    from . import api_stations
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         root, rev, policy, old_binding, _ = _read(db, sid)
+        stations = api_stations.choices(db, model, binding) if provider == "api" else []
+        basis = fingerprint(sid, provider, binding, model, effort, stations)
+        selected = api_stations.station_id(old_binding) if stations else None
         if write:
             body, efforts = write
+            if stations:
+                selected = body.get("station_id", selected)
+            elif "station_id" in body:
+                raise RoutingError()
+        extra = {}
+        if stations:
+            option = next((v for v in stations if v["id"] == selected), None)
+            if not option or (write and option.get("available") is False):
+                raise RoutingError("model_route_changed", 409)
+            if selected != api_stations.DEFAULT:
+                model = option["model"]
+                binding = api_stations.PREFIX + selected
+            extra = dict(station_id=selected, stations=stations)
+        if write:
             if body["basis"] != basis or body["revision"] != rev or body["root_id"] != root:
                 raise RoutingError("model_route_changed", 409)
             policy = validate(body["policy"])
@@ -120,7 +137,7 @@ def settings(path, sid, provider, model, binding, *, effort=None, write=None):
             old_binding = binding
         return dict(ok=True, contract_version=1, api_session=sid, root_id=root, provider=provider,
                     revision=rev, policy=policy, basis=basis, default_model=model,
-                    stale=bool(targets(policy) and old_binding != binding))
+                    stale=bool(targets(policy) and old_binding != binding), **extra)
 
 
 def attach(conn, sid, text, meta, provider):
@@ -136,6 +153,12 @@ def attach(conn, sid, text, meta, provider):
         raise RoutingError("model_route_transaction_required", 503)
     root, revision, policy, binding, efforts = _read(conn, sid)
     reason, model = resolve(policy, text, meta.get("attachments"))
+    station = None
+    if provider == "api":
+        from .api_stations import snapshot
+        station = snapshot(conn, binding)
+        if station:
+            model = model or station["model"]
     if not model:
         return meta
     if reason == "once":
@@ -146,6 +169,8 @@ def attach(conn, sid, text, meta, provider):
         if changed.rowcount != 1:
             raise RoutingError("model_route_changed", 409)
     route = dict(provider=provider, model=model, reason=reason, revision=revision, binding=binding)
+    if station:
+        route.update(station_id=station["id"], station_revision=station["revision"])
     if provider == "codex":
         route["effort"] = efforts[model]
     return {**meta, KEY: route}
@@ -175,7 +200,8 @@ def selection(conn, sid, mid):
         return None
     route = json.loads(row[0])
     if (not isinstance(route, dict) or not valid_model(route.get("model"))
-            or route.get("reason") not in (*TASKS, "once", "locked")
+            or route.get("reason") not in (*TASKS, "once", "locked", "default")
+            or (route.get("reason") == "default" and not route.get("station_id"))
             or route.get("provider") not in ("api", "codex")):
         raise RoutingError()
     return route
@@ -190,6 +216,12 @@ def api_route(legacy, sid, mid):
     choice = job_choice(legacy.RELAY_DB, sid, mid)
     if not choice:
         return None
+    if choice.get("station_id"):
+        from . import api_stations
+        if (choice["provider"] != "api" or choice.get("binding") != api_stations.PREFIX + choice["station_id"]
+                or type(choice.get("station_revision")) is not int):
+            raise RoutingError("model_route_changed", 409)
+        return api_stations.route_for(legacy, choice["station_id"], choice["station_revision"], choice["model"])
     chain = legacy.main_chain()
     if (choice["provider"] != "api" or len(chain) != 1 or not chain[0].get("key")
             or endpoint(chain[0]) != choice["binding"]):

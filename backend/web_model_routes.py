@@ -23,6 +23,9 @@ def _current(legacy, integration, sid):
     if row["provider"] == "api":
         chain = legacy.main_chain()
         if len(chain) != 1 or not chain[0].get("key") or not chain[0].get("url"):
+            from .api_stations import has_named
+            if has_named(legacy):
+                return "api", "未配置", None, None
             raise routing.RoutingError("model_connection_unavailable", 409)
         model, binding, effort = chain[0].get("model"), routing.endpoint(chain[0]), None
     else:
@@ -44,8 +47,10 @@ async def operation(legacy, integration, sid, body=None, *, write=False):
             view = routing.settings(legacy.RELAY_DB, sid, provider, default, binding, effort=effort)
         if not write:
             return view
-        if (not isinstance(body, dict) or set(body) != {"basis", "revision", "root_id", "policy"}
-                or type(body["revision"]) is not int):
+        fields = {"basis", "revision", "root_id", "policy"}
+        if provider == "api" and isinstance(body, dict) and "station_id" in body:
+            fields.add("station_id")
+        if (not isinstance(body, dict) or set(body) != fields or type(body["revision"]) is not int):
             raise routing.RoutingError()
         if any(body[k] != view[k] for k in ("revision", "root_id", "basis")):
             raise routing.RoutingError("model_route_changed", 409)

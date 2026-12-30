@@ -322,6 +322,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         result.pop("_nest_save", None)
         result.pop("_codex_decide", None)
         result.pop("_engawa_active", None)
+        result.pop("_station_sid", None)
         if pref["mode"] == "codex":
             try:
                 floor = int(result.get("min_contact_idle_seconds") or 0)
@@ -351,6 +352,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "no_canonical_user_context")
             return {"ok": True, "status": "silent", "reason": "no_canonical_user_context"}
         active_sid = context.get("api_session")
+        result["_station_sid"] = active_sid
         if active_sid and context.get("recent_messages") and context["recent_messages"][-1]["role"] == "user":
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             return {"status":"busy"}

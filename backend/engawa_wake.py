@@ -123,7 +123,7 @@ class _QuietProvider:
         return self.legacy._responses_body(route, messages, stream=False, max_tokens=self.config.max_tokens)
 
 
-async def decide_api(legacy, messages, config, active):
+async def decide_api(legacy, messages, config, active, *, selected_route=None):
     from . import api_mcp_model, usage_ledger_capture
 
     provider = _QuietProvider(legacy, config)
@@ -135,7 +135,7 @@ async def decide_api(legacy, messages, config, active):
 
     with usage_ledger_capture.request_deadline(legacy.LOOP_MODEL_TOTAL_TIMEOUT_SECONDS):
         async with asyncio.timeout(legacy.LOOP_MODEL_TOTAL_TIMEOUT_SECONDS):
-            for route in legacy.main_chain():
+            for route in ([selected_route] if selected_route else legacy.main_chain()):
                 if not await asyncio.to_thread(active):
                     raise RuntimeError("model_failed")
                 out = await api_mcp_model.run(

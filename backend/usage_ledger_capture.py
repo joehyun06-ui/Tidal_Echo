@@ -104,6 +104,17 @@ class ApiCollector:
 
     def begin(self, route, protocol, sid, turn):
         profile = self._profiles.get((route.get('url', '').rstrip('/'), route.get('model'), protocol))
+        station = route.get("station_id")
+        if station:
+            # Named connections can share a host/model but use separate accounts and rates.
+            dialect = "openai_responses" if protocol == "responses" else "openai_chat"
+            if station == "default" and profile is not None:
+                profile = RouteProfile(**{**profile.__dict__, "price": route["station_price"],
+                                          "revision": "station-" + str(route["station_revision"])})
+            else:
+                profile = RouteProfile(route["url"], route["model"], protocol, station,
+                                       dialect, "station-" + str(route["station_revision"]),
+                                       price=route.get("station_price"))
         if profile is None:
             self.unmatched += 1
             self.note('route_unmatched',session_id=sid)
