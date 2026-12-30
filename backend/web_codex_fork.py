@@ -533,6 +533,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             if binding.startswith("wake:"):
                                 meta.update(autonomous=True,wake_provider="codex")
                             source_meta = json.loads(row["meta"])
+                            if source_meta.get("web_recalled") is True:
+                                meta["web_recalled"] = True
                             if voice.is_voice(row, source_meta):
                                 meta.update(voice_metadata.get(row["id"]) or voice.copy_metadata(source_meta, None))
                             attachments = source_meta.get("attachments")

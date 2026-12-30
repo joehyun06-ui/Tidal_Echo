@@ -327,6 +327,10 @@ def purge_messages(
         rows = _target_messages(conn, session_id)
         ids = [int(row["id"]) for row in rows]
         candidates, draft_uploads = _branch_uploads(conn, session_id, rows, live_targets)
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_message_recalls'").fetchone():
+            for entry in conn.execute("SELECT uploads FROM web_message_recalls WHERE session_id=?", (session_id,)):
+                candidates.update(json.loads(entry[0]))
+            conn.execute("DELETE FROM web_message_recalls WHERE session_id=?", (session_id,))
         referenced = _referenced_message_ids(conn, ids)
         physically_deleted = [message_id for message_id in ids if message_id not in referenced]
         redacted = [message_id for message_id in ids if message_id in referenced]

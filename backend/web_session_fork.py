@@ -147,6 +147,8 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
                     text, ts = rewritten_reply["text"], new["created_at"]
                     meta = {"api_session": target, "source": "web_rewrite",
                             "version_key": rewritten_reply["version_key"], "version_usage": None}
+                if original.get("web_recalled") is True:
+                    meta["web_recalled"] = True
                 if isinstance(original.get("attachments"), list):
                     meta["attachments"] = original["attachments"]
                 copied = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",

@@ -508,6 +508,20 @@ async def app_message_delete_plan(session_id: str, message_id: int, request: Req
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/app/sessions/{session_id}/messages/{message_id}/recall")
+async def app_recall_message(session_id: str, message_id: int, request: Request):
+    path = _message_delete_path(session_id, message_id, request)
+    from .provider_settings import read_body
+    body = await read_body(request)
+    if not isinstance(body, dict) or set(body) != {"confirm"} or body["confirm"] is not True:
+        raise HTTPException(status_code=400, detail="message_delete_invalid")
+    result = await _message_delete_proxy(f"{path}/recall", method="POST", body=body)
+    if result != dict(ok=True, api_session=session_id, message_id=message_id, recalled=True):
+        raise HTTPException(status_code=502, detail="message_delete_unavailable")
+    await relay_app.broadcast(relay_app.app_subs, {"type":"message_recalled", **result})
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/app/sessions/{session_id}/messages/{message_id}/delete")
 async def app_delete_message(session_id: str, message_id: int, request: Request):
     path = _message_delete_path(session_id, message_id, request)

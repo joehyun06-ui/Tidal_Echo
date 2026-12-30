@@ -125,6 +125,24 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
     if rewrite_runtime is not None:
         from . import web_message_deletion as deletion
 
+        @app.post("/loop/sessions/{session_id}/messages/{message_id}/recall")
+        async def recall_message(session_id: str, message_id: int, request: Request):
+            from .web_message_recall import recall
+            legacy.check_internal_auth(request)
+            body = await legacy.read_internal_json(request)
+            async with fork_lock:
+                def apply():
+                    return recall(authority, legacy.RELAY_DB, session_id, message_id, body,
+                                  store_path=runtime.config.store_path if runtime else None)
+                provider = version_call(lambda: authority.provider_for_session(session_id))
+                if provider == "codex" and runtime is not None:
+                    try:
+                        async with runtime.foundation.activity_gate.control():
+                            return version_call(apply)
+                    except CodexGenerationError:
+                        return JSONResponse({"ok": False, "error": "message_delete_busy"}, status_code=409)
+                return version_call(apply)
+
         @app.get("/loop/sessions/{session_id}/messages/{message_id}/delete-plan")
         async def deletion_plan(session_id: str, message_id: int, request: Request):
             legacy.check_internal_auth(request)

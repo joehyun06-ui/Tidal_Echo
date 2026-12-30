@@ -3155,11 +3155,14 @@ async def app_history(request: Request, since: int = 0, limit: int = 200, sessio
                 AND {VISIBLE} ORDER BY id ASC LIMIT ?""", (since, sid, min(limit, 500))
         ).fetchall())
         deletion = state(conn, sid)
+        from .web_message_recall import ids as recalled_ids
+        recalled = recalled_ids(conn, sid)
         from .chat_choices import history_status
         choices = history_status(conn, sid)
         from .web_public_process import trace_outcomes
         trace_outcomes(conn, sid, rows)
-    return {"messages": [app_payload(m) for m in rows], **choices, **({"message_deletion": deletion} if deletion else {})}
+    return {"messages": [app_payload(m) for m in rows], **choices, **({"message_recalls": recalled} if recalled else {}),
+            **({"message_deletion": deletion} if deletion else {})}
 
 
 @app.get("/app/stream")

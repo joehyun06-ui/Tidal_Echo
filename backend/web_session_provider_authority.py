@@ -161,6 +161,7 @@ class WebSessionProviderAuthority:
             "since_id": _safe_since_id(item.get("since_id")),
             "created_at": _safe_created_at(item.get("created_at")),
             "pinned": bool(item.get("pinned", False)),
+            **({"archived": True} if item.get("archived") is True else {}),
             "provider": provider,
         }
 
@@ -335,7 +336,9 @@ class WebSessionProviderAuthority:
             raise WebSessionProviderAuthorityError("web_session_patch_invalid")
         if "provider" in body:
             raise WebSessionProviderAuthorityError("web_session_provider_immutable")
-        if set(body) - {"title", "pinned", "active"}:
+        if "archived" in body and (type(body["archived"]) is not bool or len(body) != 1):
+            raise WebSessionProviderAuthorityError("web_session_patch_invalid")
+        if set(body) - {"title", "pinned", "active", "archived"}:
             raise WebSessionProviderAuthorityError("web_session_patch_invalid")
         rows = self.session_rows()
         found = False
@@ -343,6 +346,9 @@ class WebSessionProviderAuthority:
             if item["id"] != session_id:
                 continue
             found = True
+            # An archive changes only list membership. Never retire a Codex thread.
+            if "archived" in body:
+                item["archived"] = body["archived"]
             if "title" in body:
                 item["title"] = _safe_title(body.get("title"), item["title"])
             if "pinned" in body:

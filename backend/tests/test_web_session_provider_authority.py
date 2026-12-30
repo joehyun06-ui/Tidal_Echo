@@ -34,6 +34,29 @@ class FakeLegacy:
 
 
 class WebSessionProviderAuthorityTest(unittest.TestCase):
+    def test_archive_is_reversible_and_never_changes_provider_or_activation(self):
+        legacy = FakeLegacy({"active_session":"c", "sessions":[
+            {"id":"a", "provider":"api", "title":"a", "pinned":True},
+            {"id":"c", "provider":"codex", "title":"c"}]})
+        authority = WebSessionProviderAuthority(legacy)
+        for sid in ("a","c"):
+            authority.patch_session(sid, {"archived":True})
+            authority.patch_session(sid, {"title":"renamed"})
+        fresh = WebSessionProviderAuthority(legacy)
+        self.assertEqual(fresh.active_session_id(), "c")
+        self.assertTrue(all(row.get("archived") for row in fresh.session_rows()))
+        self.assertTrue(fresh.row_for_session("a")["pinned"])
+        self.assertEqual(fresh.provider_for_session("c"), "codex")
+        for value in (None, 0, 1, "false", []):
+            with self.assertRaises(WebSessionProviderAuthorityError):
+                fresh.patch_session("a", {"archived":value})
+        with self.assertRaises(WebSessionProviderAuthorityError):
+            fresh.patch_session("a", {"archived":False,"active":True})
+        fresh.patch_session("a", {"archived":False})
+        self.assertFalse(fresh.row_for_session("a").get("archived",False))
+        self.assertTrue(fresh.row_for_session("c")["archived"])
+        self.assertEqual(fresh.active_session_id(), "c")
+
     def test_pre_p3_rows_default_to_api_without_title_or_pin_inference(self):
         legacy = FakeLegacy({
             "sessions": [{
