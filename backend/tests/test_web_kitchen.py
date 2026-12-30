@@ -260,7 +260,8 @@ class Kitchen(unittest.IsolatedAsyncioTestCase):
         def wake():
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                k.on_wake(db, self.path, "a", "run", 7)
+                from backend import chat_choices
+                chat_choices.on_delivery(db, self.path, "a", "run", 7, "api")
 
         self.write("order", dish="番茄炒蛋")
         wake()
@@ -268,6 +269,9 @@ class Kitchen(unittest.IsolatedAsyncioTestCase):
         self.write("configure", auto=True)
         wake()
         job = self.read()["history"][0]
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT action,anchor,provider FROM gt_wake_activity").fetchone()
+            self.assertEqual(row, ("kitchen", 7, "api"))
         self.assertEqual((job["by"], job["mid"], job["dish"]), ("ai", 7, "番茄炒蛋"))
         self.time += timedelta(hours=1)
         self.write("order", dish="番茄炒蛋")

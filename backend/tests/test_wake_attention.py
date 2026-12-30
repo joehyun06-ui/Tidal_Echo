@@ -172,8 +172,14 @@ class Api(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["ai_reason"], KEEP["text"])
         await self.run_wake("repeat")
         self.assertNotIn("珍藏最近一次对话", str(self.model.await_args))
+        self.assertIn("珍藏了对话泡泡",str(self.model.await_args))
+        self.assertNotIn(KEEP["text"],str(self.model.await_args))
         self.assertEqual(len(self.q("list", cursor="")["items"]), 1)
         self.assertNotIn(KEEP["text"], str(self.bridge.await_args_list))
+        switch(self.path, False, 1)
+        switch(self.path, True, 2)
+        await self.say("现在呢")
+        self.assertNotIn("珍藏了对话泡泡", str(self.calls[-1]))
 
     async def test_private_parent_excluded_single_use_event(self):
         switch(self.path)
@@ -272,6 +278,53 @@ class Api(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             attention.take_invitation(t)
         self.assertFalse(attention.due(self.path, attention.time.time() + 400, 120, 0))
+
+    async def test_sent_text_once_in_api_wake_and_later_chat_until_deleted(self):
+        await self.say("我先去上课")
+        with wake.connection(self.path, True) as db:
+            meta = dict(api_session="s", autonomous=True, source="autonomous_wake", autonomous_wake_run_id="sent")
+            mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)",
+                             (datetime.now(UTC).isoformat(), native.HELLO, json.dumps(meta))).lastrowid
+        await self.run_wake("after-sent")
+        prompt = str(self.model.await_args.args[0])
+        self.assertEqual(prompt.count(native.HELLO), 1)
+        self.assertIn("我主动发出的原话", prompt)
+        self.assertNotIn(native.HELLO, str(self.bridge.await_args_list))
+        await self.say("回来啦")
+        await self.say("上次醒来你说了什么？")
+        self.assertIn(native.HELLO, str(self.calls[-1]))
+        with wake.connection(self.path, True) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_deleted',1) WHERE id=?", (mid,))
+        await self.say("再说呢")
+        self.assertNotIn(native.HELLO, str(self.calls[-1]))
+
+    async def test_local_recall_returns_to_chat_and_next_wake_only_after_confirmed_actions(self):
+        from backend import web_nest
+        web_nest.save(self.path,dict(op="giving",value=True,rev=0))
+        await self.say("去看星星")
+        self.response = native.QUIET
+        self.ack["duplicate"] = True
+        await self.run_wake("duplicate-note")
+        self.ack.pop("duplicate")
+        self.assertFalse(web_nest.read(self.path,"note","")["items"])
+        await self.run_wake("actual-note")
+        self.assertNotIn("我最近的自唤醒记录",str(self.model.await_args))
+        self.response = QUIET
+        await self.run_wake("later")
+        prompt = str(self.model.await_args.args[0])
+        self.assertIn("在信箱留了纸条",prompt)
+        self.assertNotIn(native.NOTE,prompt)
+        self.assertNotIn("not shared",prompt)
+        await self.say("隔壁",sid="other")
+        self.assertNotIn("在信箱留了纸条",str(self.calls[-1]))
+        await self.say("你刚才醒来做了什么")
+        self.assertIn("在信箱留了纸条",str(self.calls[-1]))
+        self.assertNotIn(native.NOTE,str(self.calls[-1]))
+        self.assertNotIn("在信箱留了纸条",str(self.events)+str(self.bridge.await_args_list))
+        note,=web_nest.read(self.path,"note","")["items"]
+        web_nest.save(self.path,dict(op="delete",id=note["id"],rev=note["rev"]))
+        await self.say("又来啦")
+        self.assertNotIn("在信箱留了纸条",str(self.calls[-1]))
 
     async def test_target_and_privacy_boundary(self):
         switch(self.path)

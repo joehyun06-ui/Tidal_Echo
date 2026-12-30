@@ -374,7 +374,9 @@ def _build_model_messages(
     if context.get("_input_hint"):
         freedom += "\n" + context["_input_hint"]
     previous = ""
-    if not attention and not context.get("_native") and state.did not in (
+    if context.get("_wake_recall"):
+        messages.append({"role": "user", "content": context["_wake_recall"]})
+    if "_wake_recall" not in context and not attention and not context.get("_native") and state.did not in (
             "上轮已主动联系。", "上轮保持安静。", "本轮已结束。", "本轮保持安静。", sinus_wake.DEFAULT_DID):
         previous = "上次的简短记录（仅作背景）：" + state.did
     messages.append({

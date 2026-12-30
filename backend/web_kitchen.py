@@ -741,5 +741,6 @@ def on_wake(db, path, sid, run, mid):
             )
         s["wake"] = day
         save(db, scope, s, "supper")
+        return True
     except (sqlite3.Error, Error, KeyError, ValueError, TypeError, OSError):
         return

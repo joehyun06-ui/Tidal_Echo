@@ -349,6 +349,25 @@ class TestWake(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), 5)
             self.assertEqual(len(list(web_codex_fork.history_units(rows, bindings))), 2)
 
+    async def test_wake_and_later_native_turns_see_verified_speech(self):
+        nest.save(self.relay, {"op":"giving","rev":0,"value":True})
+        await self.run_wake()
+        self.output = QUIET
+        await self.run_wake("after-message")
+        ctx = str(self.requests[-1]["input"])
+        self.assertIn("我最近的自唤醒记录",ctx)
+        self.assertEqual(ctx.count(HELLO),1)
+        await self.send("回来啦")
+        await self.send("醒来时发的那句是什么？")
+        ctx = str(self.requests[-1]["input"])
+        self.assertIn("我主动发出的原话",ctx)
+        self.assertIn(HELLO,ctx)
+        self.assertIn("在信箱留了纸条",ctx)
+        for secret in (NOTE,"OTHER-PROVIDER-HISTORY","召回本会话","next_wakeup_minutes"):
+            self.assertNotIn(secret,ctx)
+        self.assertEqual(len(self.outgoing()),1)
+        self.relay_app.push_to_all.assert_awaited_once()
+
     async def test_pause_interrupts_generation_and_releases_slot(self):
         cancelled = asyncio.Event()
 

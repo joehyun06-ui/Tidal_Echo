@@ -571,11 +571,7 @@ def save_message(direction: str, kind: str, text: str, meta: dict) -> dict:
             from backend import web_overnight
             web_overnight.accept(conn, meta.get("api_session"), cur.lastrowid, pickup)
         if direction == "out" and meta.get("source") == "autonomous_wake":
-            chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"))
-            from backend import web_kitchen
-            web_kitchen.on_wake(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"), cur.lastrowid)
-            from backend import web_postcards
-            web_postcards.on_wake(conn, sid, meta.get("autonomous_wake_run_id"), "api")
+            chat_choices.on_delivery(conn, DB_PATH, sid, meta.get("autonomous_wake_run_id"), cur.lastrowid, "api")
         if ticket is not None:
             from backend import web_handoff
             try:

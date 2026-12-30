@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import autonomous_wake_session_guard, codex_wake, wake_attention
+from backend import autonomous_wake_session_guard, codex_wake, wake_attention, wake_recall
 
 import autonomous_wake_worker as worker
 
@@ -314,6 +314,8 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             return result
         for field in ("_attention", "_open_native", "_native", "_native_surf", "_zone", "_current"):
             result.pop(field,None)
+        # Never accept recall or a previous provider's free-form summary from the bridge.
+        result["_wake_recall"] = ""
         result.pop("_life_hint", None)
         result.pop("_input_hint", None)
         result.pop("_follow", None)
@@ -332,11 +334,12 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             from backend import web_nest_gifts
             if not worker._contact_required(result):
                 offer = await asyncio.to_thread(web_nest_gifts.offer, path, pref["sid"],
-                                                run_id=run_id, last_event=t["last"])
+                                                run_id=run_id, last_event=t["last"], provider="codex")
                 if offer:
                     result["_nest_save"] = lambda item: codex_wake.save_note(path,t,offer,item)
             attention = await asyncio.to_thread(wake_attention.offer,path,pref["sid"],"codex",last=t["last"])
             if attention:
+                attention.receipt_run = run_id
                 result["_attention"] = attention
                 _inflight[run_id] = attention
             result["_codex_decide"] = lambda state: codex_wake.request_decision(client,t,state,result,worker)
@@ -355,6 +358,9 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             await _mark_bridge_failed(client, config, run_id, "recent_user_activity")
             return {"status":"silent"}
         if active_sid and context.get("shareable"):
+            result["_wake_recall"] = await asyncio.to_thread(
+                wake_recall.recall, path, active_sid, "api", last=context.get("last_event"),
+                recent=context["recent_messages"][-16:], zone=context.get("zone"))
             result["_life_hint"] = await asyncio.to_thread(chat_choices.clocks.wake, path, active_sid, "api", run_id)
             result["_input_hint"] = await asyncio.to_thread(chat_choices.rhythm.hint, path, active_sid, run_id)
             result["_follow"] = await asyncio.to_thread(chat_choices.plan, path, active_sid, context.get("last_event"), run_id)
@@ -391,6 +397,7 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
         if active_sid and context.get("shareable") and context["idle_seconds"] >= floor:
             attention = await asyncio.to_thread(wake_attention.offer,path,active_sid,"api",last=context["last_event"])
             if attention:
+                attention.receipt_run = run_id
                 result["_attention"] = attention
                 _inflight[run_id] = attention
         from backend import engawa, daybook
@@ -403,7 +410,8 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
                         and daybook.grant(path) == grant and _run_target.get(run_id) == pref and codex_wake.target(path) == pref
                         and now.get("shareable") and now["api_session"] == context["api_session"]
                         and now.get("last_event") == context["last_event"])
-            result["_engawa_active"] = current
+            result["_engawa_active"] = wake_recall.Visit(
+                current, path, active_sid, "api", run_id, context["last_event"], grant)
         if (context.get("shareable") and context.get("api_session") and context["idle_seconds"] >= floor
                 and not worker._contact_required(result)):
             from backend import web_nest_gifts
@@ -428,7 +436,16 @@ async def _canonical_delivery_bridge(client, config, body: dict[str, Any]):
             if op == "silent" and not await _still_idle(run_id):
                 await _mark_bridge_failed(client,config,run_id,"recent_user_activity")
                 raise RuntimeError("recent_user_activity")
-            return await _original_bridge(client, config, body)
+            path = _relay_database_path() if op == "silent" else None
+            ack = await _original_bridge(client, config, body)
+            if (path and isinstance(ack, dict) and ack.get("ok") is True and not ack.get("duplicate")
+                    and ack.get("status") in (None,"silent")):
+                t = _native.get(run_id)
+                sid, anchor = ((t["pref"]["sid"],t["last"]) if t else _last_event.get(run_id,(None,None)))
+                if sid:
+                    await asyncio.to_thread(wake_recall.completed, path, sid,
+                                            "codex" if t else "api", run_id, anchor, "quiet")
+            return ack
         finally:
             _clear_run(run_id)
 

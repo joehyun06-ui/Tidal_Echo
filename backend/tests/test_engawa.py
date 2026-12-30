@@ -471,6 +471,7 @@ class Codex(unittest.IsolatedAsyncioTestCase):
             await self.send("今夜天空怎么样")
             self.assertEqual(len(self.requests), 6)
             self.assertNotIn("moon_phase", str(self.requests[3]))
+            self.assertIn("看了今夜的天空", str(self.requests[3]))
             self.assertIn(e.NAME, self.requests[-2]["input"][-1]["output"])
             self.assertIn("moon_phase", self.requests[-1]["input"][-1]["output"])
             self.assertEqual(server.await_count, 2)

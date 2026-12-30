@@ -371,6 +371,12 @@ class Reader:
         self.closed = False
         self.busy = False
 
+    async def _remember_wake(self, action):
+        if self.wake:
+            from .wake_recall import Visit
+            if isinstance(self.active, Visit):
+                await asyncio.to_thread(self.active.read, action)
+
     def _arguments(self, action, choice):
         if action in ("shelf", "shelf_suggest") and choice in ("", *TAGS):
             return {"tag": choice}
@@ -501,6 +507,7 @@ class Reader:
                 saved = await asyncio.to_thread(tide_surf.save, folder, key, text)
                 if not saved or not await authorized():
                     return _failure("not_saved")
+                await self._remember_wake(action)
                 return {"ok": True, "status": "success", "saved": True}
             self.last_visit = None
             if social:
@@ -583,6 +590,8 @@ class Reader:
                     await asyncio.to_thread(daybook.visited, action, projected, self.wake, self.path)
                 if not await authorized():
                     return _failure("expired")
+                if not action.endswith(("_add", "_remove")) or projected.get("saved") is True:
+                    await self._remember_wake(action)
             return projected
         except Exception:  # noqa: BLE001 - isolate MCP and grant-check failures at the tool boundary
             # Never pass addresses, internal paths, stack traces or provider diagnostics on.

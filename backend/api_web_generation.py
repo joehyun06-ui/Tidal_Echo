@@ -131,6 +131,11 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
             messages.insert(1, {"role": "user", "content": fixed})
         else:
             tail = fixed + "\n" + tail
+    if not world:
+        from .wake_recall import recall
+        recap = recall(legacy.RELAY_DB, sid, "api", mid=mid, recent=messages)
+        if recap:
+            tail = (tail + "\n" + recap).strip()
     if tail:
         messages.insert(len(messages) - 1, {"role": "user", "content": tail})
     if world:

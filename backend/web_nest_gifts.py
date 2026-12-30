@@ -36,6 +36,8 @@ class Offer:
     key: str
     last_event: int | None
     expires: float
+    wake_run: str | None = None
+    provider: str = "api"
 
     @property
     def wake(self):
@@ -75,7 +77,7 @@ def anchor(db, sid, mid, native, last_event, reply=None):
     return scope, digest, meta
 
 
-def offer(path, sid, mid=None, native=None, *, run_id=None, last_event=None, nonce=None):
+def offer(path, sid, mid=None, native=None, *, run_id=None, last_event=None, nonce=None, provider="api"):
     """An in-memory permission bound to one real, unedited Web input and opt-in revision."""
     try:
         with closing(sqlite3.connect(path, timeout=.3)) as db:
@@ -106,7 +108,7 @@ def offer(path, sid, mid=None, native=None, *, run_id=None, last_event=None, non
             if db.execute("SELECT 1 FROM web_nest WHERE id=?", (key,)).fetchone():
                 return
             return Offer(path, sid, mid, native, nonce or secrets.token_hex(8), pref["rev"],
-                         scope, digest, key, last_event, time.time()+1800)
+                         scope, digest, key, last_event, time.time()+1800, run_id, provider)
     except Exception:
         return None
 
@@ -152,6 +154,9 @@ def insert(db, ticket, item, reply):
     if cur.rowcount == 1:
         from . import daybook
         daybook.receipt(db, ticket.path, "note", wake=ticket.wake)
+        if ticket.wake:
+            from . import wake_recall
+            wake_recall.record(db, ticket.sid, ticket.provider, ticket.wake_run, ticket.last_event, "note", ticket.key)
     return cur.rowcount == 1
 
 

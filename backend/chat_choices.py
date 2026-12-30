@@ -275,10 +275,18 @@ def ready(path,sid,run_id):
         return valid(db,sid,run_id)
 
 
-def on_delivery(db, path, sid, run):
+def on_delivery(db, path, sid, run, mid, provider):
+    """Both providers attach optional wake actions to the actual outgoing message."""
+    from . import wake_recall, web_kitchen, web_postcards
     if windows.exists(db,"gt_follow_runs") and db.execute(
             "SELECT 1 FROM gt_follow_runs WHERE run=? AND sid=?", (run,sid)).fetchone():
         daybook.receipt(db, path, "return", wake=True)
+        wake_recall.record(db, sid, provider, run, mid, "return")
+    if web_kitchen.on_wake(db, path, sid, run, mid):
+        wake_recall.record(db, sid, provider, run, mid, "kitchen")
+    trip = web_postcards.on_wake(db, sid, run, provider)
+    if trip:
+        wake_recall.record(db, sid, provider, run, mid, "trip", trip)
 
 
 def install(relay):

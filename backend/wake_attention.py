@@ -60,6 +60,8 @@ def settings(db, data=None):
         if not enabled:
             db.execute("DELETE FROM gt_wake_cues")
             db.execute("DELETE FROM gt_wake_events")
+            if daybook.exists(db, "gt_wake_activity"):
+                db.execute("DELETE FROM gt_wake_activity WHERE action IN ('keep','comment','preface')")
     return {"attention": bool(enabled), "attention_rev": rev}
 
 
@@ -241,6 +243,11 @@ class Context:
     invitation: tuple | None = None
     keep: tuple | None = None
     zone: str = ""
+    receipt_run: str = ""
+
+    def activity(self, db, action, bid):
+        from .wake_recall import record
+        record(db, self.sid, self.lane[1], self.receipt_run, self.last, action, bid)
 
     @property
     def sid(self):
@@ -408,6 +415,7 @@ class Context:
                 db.execute("INSERT INTO gt_bubble_actions VALUES(?,?)", (self.lane[0], self.mid))
                 bubbles.save(db, bubbles.secret(self.path, db), item)
                 daybook.receipt(db, self.path, "bubble", wake=True)
+                self.activity(db, "keep", item["id"])
             if "update" in data:
                 self.write(db, data["update"])
 
@@ -528,7 +536,9 @@ def respond(t, q, text):
         else:
             b.update(theirs=plain(text, 1000), touched=bubbles.now())
         bubbles.save(db, key, b)
-        daybook.receipt(db, t.path, "comment" if q["parent"] else "preface", wake=True)
+        action = "comment" if q["parent"] else "preface"
+        daybook.receipt(db, t.path, action, wake=True)
+        t.activity(db, action, q["id"])
 
 
 async def open_once(t, generate):

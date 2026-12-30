@@ -223,6 +223,8 @@ def delete(conn, sid):
     invalidate(conn, sid)
     from . import web_companion
     web_companion.forget(conn, sid)
+    from . import wake_recall
+    wake_recall.forget(conn, sid)
     from . import web_blackbox
     web_blackbox.invalidate(conn, sid, delete=True)
     from .web_context_budget import delete as delete_observation

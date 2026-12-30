@@ -109,7 +109,7 @@ def on_wake(db, sid, run_id, provider):
                 (pref[0],),
             ).fetchone()
         ):
-            queue(db, pref[0], "wake:" + str(run_id), sid, provider, origin="wake")
+            return queue(db, pref[0], "wake:" + str(run_id), sid, provider, origin="wake")
     except Exception:
         db.execute("ROLLBACK TO postcard_wake")
     finally:
