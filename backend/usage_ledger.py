@@ -67,38 +67,13 @@ def raw_json(value):
     return data
 
 
-def normalize(raw, dialect, *, usage_baseline=None):
+def normalize(raw, dialect, *, usage_baseline=None, input_mode="auto"):
     if dialect not in DIALECTS or raw is not None and not isinstance(raw, dict): raise LedgerError('ledger_usage_invalid')
     raw_json(raw)
     u = raw or {}; m = dict.fromkeys(METRICS); issues = []; paths = {}
-    def field(name, *path):
-        m[name] = pick(u, *path)
-        if m[name] is not None: paths[name] = '.'.join(path)
-    if dialect in {'openai_responses', 'openai_chat', 'deepseek_chat'}:
-        chat = dialect != 'openai_responses'
-        inp, out = ('prompt_tokens', 'completion_tokens') if chat else ('input_tokens', 'output_tokens')
-        field('input', inp); field('output', out); field('total', 'total_tokens')
-        field('cache_read', inp+'_details', 'cached_tokens')
-        field('cache_write', inp+'_details', 'cache_write_tokens')
-        field('reasoning', out+'_details', 'reasoning_tokens')
-        if dialect == 'deepseek_chat':
-            hit = pick(u, 'prompt_cache_hit_tokens')
-            if hit is not None:
-                if m['cache_read'] is not None and hit != m['cache_read']: issues.append('cache_read_conflict'); m['cache_read'] = None
-                else: m['cache_read'] = hit; paths['cache_read'] = 'prompt_cache_hit_tokens'
-            field('cache_miss', 'prompt_cache_miss_tokens')
-            if m['input'] is not None and m['cache_read'] is not None and m['cache_miss'] is not None and add(m['cache_read'], m['cache_miss']) != m['input']:
-                issues.append('cache_partition_conflict'); m['cache_read'] = m['cache_miss'] = None
-        if m['cache_miss'] is None and 'cache_partition_conflict' not in issues:
-            m['cache_miss'] = subtract(m['input'], m['cache_read'])
-            if m['cache_miss'] is not None: paths['cache_miss'] = 'derived:input-cache_read'
-        m['ordinary_input'] = subtract(m['input'], m['cache_read'], m['cache_write'])
-    elif dialect == 'anthropic_messages':
-        field('ordinary_input', 'input_tokens'); field('output', 'output_tokens')
-        field('cache_read', 'cache_read_input_tokens'); field('cache_write', 'cache_creation_input_tokens')
-        m['input'] = add(m['ordinary_input'], m['cache_read'], m['cache_write'])
-        m['cache_miss'] = add(m['ordinary_input'], m['cache_write'])
-        paths['input'] = 'derived:input_tokens+cache_read_input_tokens+cache_creation_input_tokens'
+    if dialect in {'openai_responses', 'openai_chat', 'deepseek_chat', 'anthropic_messages'}:
+        from .relay_usage import project
+        project(u, dialect, input_mode, m, paths, issues)
     elif dialect == 'codex':
         fields = [('input', 'inputTokens'), ('output', 'outputTokens'), ('total', 'totalTokens'), ('reasoning', 'reasoningOutputTokens')]
         if 'last' in u or 'total' in u:
@@ -118,7 +93,10 @@ def normalize(raw, dialect, *, usage_baseline=None):
                         m[name] = subtract(pick(total,key),pick(baseline,key))
                         if m[name] is not None: paths[name] = 'derived:total.'+key+'-baseline.'+key
         else:
-            for name,key in fields: field(name,key)
+            for name, key in fields:
+                m[name] = pick(u, key)
+                if m[name] is not None:
+                    paths[name] = key
         # Subscription counters never become API cache metrics or API expenses.
     if m['total'] is None:
         m['total'] = add(m['input'], m['output'])
@@ -132,7 +110,7 @@ def normalize(raw, dialect, *, usage_baseline=None):
             issues.append(name+'_conflict'); m[name] = None
     if m['cache_read'] is not None and m['cache_write'] is not None and m['input'] is not None and m['cache_read']+m['cache_write'] > m['input']:
         issues.append('cache_partition_conflict'); m['cache_read'] = m['cache_write'] = m['cache_miss'] = m['ordinary_input'] = None
-    rate = m['cache_read']/m['input'] if m['cache_read'] is not None and m['input'] else None
+    rate = m['cache_read']/m['input'] if not issues and m['cache_read'] is not None and m['input'] else None
     return {'metrics': m, 'paths': paths, 'issues': issues, 'cache_hit_rate': rate,
             'cache_applicable': dialect != 'codex', 'raw': raw, 'dialect': dialect}
 
@@ -166,10 +144,15 @@ def estimate(normalized, price):
     """Explicit per-request price snapshot; never guess a model's current price."""
     unavailable = {'amount': None, 'savings': None, 'currency': None, 'basis': 'unavailable', 'scope': 'token_only'}
     if normalized['dialect'] == 'codex' or not isinstance(price, dict): return unavailable
-    if set(price)-{'currency','per_million','write_in_input_rate','price_id','effective_at'}: raise LedgerError('ledger_price_invalid')
+    if set(price)-{'currency','per_million','write_in_input_rate','price_id','effective_at','input_mode','per_call'}: raise LedgerError('ledger_price_invalid')
     if 'write_in_input_rate' in price and type(price['write_in_input_rate']) is not bool: raise LedgerError('ledger_price_invalid')
     currency = price.get('currency')
     if not isinstance(currency, str) or not re.fullmatch('[A-Z]{3}', currency): raise LedgerError('ledger_price_invalid')
+    if 'per_call' in price:
+        if number(price['per_call']) is None or price.get('per_million'):
+            raise LedgerError('ledger_price_invalid')
+        return {'amount': price['per_call'], 'currency': currency, 'savings': None,
+                'basis': 'estimated_price_snapshot', 'scope': 'per_call'}
     rates = price.get('per_million')
     if not isinstance(rates, dict) or set(rates)-{'input', 'output', 'cache_read', 'cache_write', 'write_30m', 'write_12h', 'write_5m', 'write_1h'} or any(number(v) is None for v in rates.values()): raise LedgerError('ledger_price_invalid')
     if not {'input','output'} <= set(rates): return {**unavailable,'currency':currency}
@@ -361,13 +344,19 @@ class Ledger:
         if status is not None and (type(status) is not int or not 100 <= status <= 599): raise LedgerError('ledger_record_invalid')
         fingerprint = value.get('prefix_fingerprint')
         if fingerprint is not None and (not isinstance(fingerprint, str) or not re.fullmatch('[a-f0-9]{64}', fingerprint)): raise LedgerError('ledger_record_invalid')
-        normalized = normalize(value.get('raw_usage'), dialect, usage_baseline=value.get('usage_baseline'))
+        price = value.get('price')
+        normalized = normalize(value.get('raw_usage'), dialect, usage_baseline=value.get('usage_baseline'),
+                               input_mode=price.get('input_mode', 'auto') if isinstance(price, dict) else 'auto')
         validate_context(value.get('context'))
         if value.get('policy') is not None: validate_policy(value['policy'])
         for name in ('cache_policy','config_revision'):
             if value.get(name) is not None: identifier(value[name])
         money = estimate(normalized, value.get('price'))
-        if not value['usage_complete'] or normalized['issues']: money.update(amount=None,savings=None,basis='unavailable')
+        incomplete = not value['usage_complete'] or bool(normalized['issues'])
+        if incomplete:
+            normalized['cache_hit_rate'] = None
+        if value['status'] != 'completed' or (incomplete and money['scope'] != 'per_call'):
+            money.update(amount=None,basis='unavailable')
         payload = {**value, 'at': timestamp(value.get('at')), 'normalized': normalized, 'cost': money}
         if mode == 'api' and (bill := charge(value.get('raw_usage'))):
             payload['bill'] = bill
@@ -539,7 +528,7 @@ def metric_sum(records, field):
 def summarize(records):
     codex = bool(records) and all(r['mode']=='codex' for r in records)
     metrics = {key: metric_sum(records,key) for key in METRICS}
-    pair = [r for r in records if r['normalized']['cache_hit_rate'] is not None]
+    pair = [r for r in records if r['usage_complete'] and not r['normalized']['issues'] and r['normalized']['cache_hit_rate'] is not None]
     denom = sum(r['normalized']['metrics']['input'] for r in pair)
     rate = sum(r['normalized']['metrics']['cache_read'] for r in pair)/denom if denom else None
     currencies = sorted({r['cost']['currency'] for r in records if r['cost']['currency']})
@@ -552,7 +541,7 @@ def summarize(records):
             precision.prec=60
             costs.append({'currency':currency,'amount':str(sum(Decimal(r['cost']['amount']) for r in known)) if known else None,
                           'savings':str(sum(Decimal(r['cost']['savings']) for r in savings)) if savings else None,
-                          'complete':bool(known) and len(known)==len(bucket) and all(r['cost']['currency'] is not None for r in records),'priced_requests':len(known),'requests':len(bucket),'basis':'estimated_price_snapshot','scope':'token_only'})
+                          'complete':bool(known) and len(known)==len(bucket) and all(r['cost']['currency'] is not None for r in records),'priced_requests':len(known),'requests':len(bucket),'basis':'estimated_price_snapshot','scope':'requests' if any(r['cost']['scope']=='per_call' for r in bucket) else 'token_only'})
     latency = [r['latency_ms'] for r in records if r.get('latency_ms') is not None]
     known_status = [r for r in records if r['status']!='unknown']
     return {'requests':len(records),'observed_turns':len({(r['session_id'],r['turn_id']) for r in records}),

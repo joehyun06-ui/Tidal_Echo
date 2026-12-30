@@ -70,6 +70,9 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
     streaming = bool(legacy.STREAM_OUTPUT)
     body = legacy._responses_body(route, messages, stream=streaming) if responses else legacy._chat_completion_body(route, messages, stream=streaming)
     if definitions:
+        # Canonicalize only the outbound definitions, never the authorized catalog or call order.
+        definitions = sorted(definitions, key=lambda item: item["name"])
+        definitions = json.loads(json.dumps(definitions, sort_keys=True, ensure_ascii=False))
         body['tools'] = [{'type': 'function', **d} if responses else {'type': 'function', 'function': d} for d in definitions]
         body['parallel_tool_calls'] = False
     if responses:
@@ -96,7 +99,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                         if len(raw) > MAX_RESPONSE:
                             raise McpError('model_response_too_large')
                     data = json.loads(raw)
-                    usage_ledger_capture.reported_model(data.get('model'))
+                    usage_ledger_capture.reported_model(data.get('model'), data.get('model_version'))
                     usage = data.get('usage') or {}
                     usage_ledger_capture.usage(data.get('usage'))
                     if responses:
@@ -136,7 +139,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 await emit(event.get('delta'))
                             elif kind == 'response.completed':
                                 data = event.get('response', {})
-                                usage_ledger_capture.reported_model(data.get('model'))
+                                usage_ledger_capture.reported_model(data.get('model'), data.get('model_version'))
                                 if data.get('status') not in (None, 'completed'):
                                     raise McpError('incomplete_model_response')
                                 output, usage = data.get('output', []), data.get('usage') or {}
@@ -150,7 +153,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 if isinstance(data, dict): usage_ledger_capture.usage(data.get('usage'))
                                 raise McpError('incomplete_model_response')
                         else:
-                            usage_ledger_capture.reported_model(event.get('model'))
+                            usage_ledger_capture.reported_model(event.get('model'), event.get('model_version'))
                             usage_ledger_capture.usage(event.get('usage'))
                             if isinstance(event.get('usage'), dict):
                                 usage = event['usage']
@@ -236,7 +239,7 @@ async def run(legacy, route, messages, context, sink, *, before_call=None, inlin
             text, round_usage, output, calls = await round_trip(legacy, route, history, available, emit, responses=responses)
             if round_usage:
                 reports += 1
-            if "cached_input_tokens" not in usage_fields(round_usage):
+            if "cached_input_tokens" not in usage_fields(round_usage, price=route.get("station_price")):
                 cache_complete = False
             add_usage(usage, round_usage)
             if not calls:

@@ -86,18 +86,24 @@ def preview(url, key):
 
 
 def _prices(raw):
+    from .relay_usage import MODES
     _check(isinstance(raw, list) and len(raw) <= 40)
     result = {}
     for item in raw:
-        _check(isinstance(item, dict) and set(item) == {"model", "currency", "rates"})
+        _check(isinstance(item, dict) and set(item) - {"input_mode"} == {"model", "currency", "rates"})
+        mode = item.get("input_mode", "auto")
+        _check(mode in MODES)
         model, rates = item["model"], item["rates"]
         _check(routing.valid_model(model) and model not in result and item["currency"] in ("USD", "CNY", "EUR"))
-        _check(isinstance(rates, dict) and {"input", "output"} <= set(rates) <=
-               {"input", "output", "cache_read", "cache_write"})
+        _check(isinstance(rates, dict) and (set(rates) == {"per_call"} or not rates and mode != "auto"
+               or {"input", "output"} <= set(rates) <= {"input", "output", "cache_read", "cache_write"}))
         _check(all(isinstance(n, str) and re.fullmatch(r"\d{1,12}(?:\.\d{1,12})?", n)
                    and ledger.number(n) is not None for n in rates.values()))
-        result[model] = dict(currency=item["currency"], per_million=rates, price_id="station",
-                             write_in_input_rate="cache_write" not in rates)
+        result[model] = dict(currency=item["currency"], input_mode=mode, price_id="station")
+        if "per_call" in rates:
+            result[model].update(rates)
+        else:
+            result[model].update(per_million=rates, write_in_input_rate="cache_write" not in rates)
     return result
 
 
@@ -124,9 +130,13 @@ def _list(db, legacy):
     base.update(id=DEFAULT, name="默认站", url=default.get("url", ""), model=default.get("model", ""),
                 has_key=bool(default.get("key")), binding=binding)
     stations = [base, *rows.values()]
+    from .cache_monitor import groups
     for row in stations:
         sid = row["id"]
-        row["prices"] = [dict(model=m, currency=p["currency"], rates=p["per_million"])
+        scope = binding if sid == DEFAULT else routing.endpoint(row)
+        row["cache_groups"] = groups(db, sid, scope)
+        row["prices"] = [dict(model=m, currency=p["currency"], input_mode=p.get("input_mode", "auto"),
+                              rates={"per_call": p["per_call"]} if "per_call" in p else p["per_million"])
                          for m, p in json.loads(row["prices"]).items()]
         row.update(bound=_bound(db, sid), usage=_summary(db, sid))
     return dict(stations=stations, ok=True)
@@ -153,6 +163,10 @@ def manage(legacy, body=None):
         if op == "delete":
             _check(set(body) == {"action", "id", "revision"} and old and sid != DEFAULT)
             _check(not _bound(db, sid), "station_bound", 409)
+            if _exists(db, "web_cache_groups"):
+                db.execute("DELETE FROM web_cache_baselines WHERE group_id IN "
+                           "(SELECT group_id FROM web_cache_groups WHERE station=?)", (sid,))
+                db.execute("DELETE FROM web_cache_groups WHERE station=?", (sid,))
             db.execute("DELETE FROM web_api_stations WHERE id=?", (sid,))
             return _list(db, legacy)
         _check(op == "save")
@@ -247,37 +261,14 @@ def default_pricing(legacy, selected):
                 station_revision=row["revision"], station_price=price)
 
 
-def _normalized(api):
-    raw = api.get("usage")
-    if not isinstance(raw, dict):
-        raw = {}
-    dialect = ("deepseek_chat" if "prompt_cache_hit_tokens" in raw else
-               "openai_chat" if "prompt_tokens" in raw else
-               "anthropic_messages" if "cache_read_input_tokens" in raw else "openai_responses")
-    return ledger.normalize(raw, dialect)
-
-
-def annotate(api, route, receipts):
-    """Keep only public attribution. Never persist the selected route itself."""
-    route = route or {}
-    api.update(station_id=route.get("station_id", DEFAULT), station_name=route.get("station_name", "默认站"))
-    price = route.get("station_price")
-    if (not price or api.get("reply_cost") or receipts or not api.get("usage_complete")
-            or api.get("reported_model", api.get("model")) != route["model"]):
-        return
+def annotate(api, route, receipts, turn=None):
+    from .cache_monitor import Turn
     try:
-        norm = _normalized(api)
-        if norm["issues"]:
-            return
-        rates = price["per_million"]
-        if ("cache_read" in rates or "cache_write" in rates) and api.get("cache_complete") is False:
-            return
-        cost = ledger.estimate(norm, price)
-        if cost["amount"] is not None:
-            api["reply_cost"] = dict(basis="estimated_price_snapshot", scope="reply_tokens", requests=1,
-                                     priced=1, amounts=[dict(currency=cost["currency"], amount=format(Decimal(cost["amount"]), "f"))])
-    except (ValueError, ArithmeticError, TypeError, ledger.LedgerError):
-        pass
+        (turn or Turn({})).annotate(api, route, receipts)
+    except (ValueError, TypeError, ArithmeticError, RecursionError, ledger.LedgerError):
+        api["meter_v2"] = dict(state="review", issues=["invalid_report"], metrics={})
+        if api.get("reply_cost", {}).get("scope") != "reply_calls":
+            api.pop("reply_cost", None)
 
 
 def tally(db, api):
@@ -290,14 +281,14 @@ def tally(db, api):
     row = db.execute("SELECT summary FROM web_station_usage WHERE station=? AND model=?", (sid, model)).fetchone()
     value = json.loads(row[0]) if row else dict(model=model, replies=0, counted=0, tokens=0, priced=0, costs={})
     value["replies"] += 1
-    norm = _normalized(api)
-    total = norm["metrics"]["total"]
-    if api.get("usage_complete") and total is not None and not norm["issues"]:
+    meter = api.get("meter_v2", {})
+    total = meter.get("metrics", {}).get("total")
+    if api.get("usage_complete") and total is not None and not meter.get("issues"):
         value["counted"] += 1
         value["tokens"] += total
     cost = api.get("reply_cost")
     if (isinstance(cost, dict) and cost.get("priced") and cost["priced"] == cost.get("requests")
-            and api.get("usage_complete")):
+            and (api.get("usage_complete") or cost.get("scope") == "reply_calls")):
         with localcontext() as ctx:
             ctx.prec = 60
             for item in cost["amounts"]:

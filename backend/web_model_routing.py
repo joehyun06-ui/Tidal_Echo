@@ -88,6 +88,8 @@ def exists(conn):
 
 
 def delete(conn, sid):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_cache_baselines'").fetchone():
+        conn.execute("DELETE FROM web_cache_baselines WHERE session=?", (sid,))
     if exists(conn):
         conn.execute("DELETE FROM web_model_routes WHERE root_id=?", (sid,))
 

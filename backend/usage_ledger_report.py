@@ -30,12 +30,13 @@ class Summary:
         for k in METRICS:
             v=r['normalized']['metrics'][k]
             if v is not None:self.metrics[k][0]+=v;self.metrics[k][1]+=1
-        if r['normalized']['cache_hit_rate'] is not None:
+        if r['usage_complete'] and not r['normalized']['issues'] and r['normalized']['cache_hit_rate'] is not None:
             self.cache_n+=1;self.cache_in+=r['normalized']['metrics']['input'];self.cache_read+=r['normalized']['metrics']['cache_read']
         c=r['cost'];currency=c['currency']
         if currency:
             b=self.currency.setdefault(currency,{'n':0,'known':0,'saved':0,'amount':Decimal(0),'savings':Decimal(0)})
             b['n']+=1
+            if c.get('scope') == 'per_call':b['calls']=True
             with localcontext() as p:
                 p.prec=60
                 if c['amount'] is not None:b['known']+=1;b['amount']+=Decimal(c['amount'])
@@ -51,7 +52,7 @@ class Summary:
         return {'requests':self.n,'observed_turns':len(self.turns),
             'metrics':{k:{'value':count(v) if n else None,'reported_requests':n,'requests':self.n,'complete':bool(self.n) and n==self.n and self.complete and count(v) is not None} for k,(v,n) in self.metrics.items()},
             'cache_hit_rate':self.cache_read/self.cache_in if self.cache_in else None,'cache_rate_requests':self.cache_n,'cache_rate_complete':bool(self.cache_n) and self.cache_n==self.n and self.complete,
-            'costs':[{'currency':c,'amount':str(b['amount']) if b['known'] else None,'savings':str(b['savings']) if b['saved'] else None,'complete':bool(b['known']) and b['known']==b['n'] and not self.unknown_currency,'priced_requests':b['known'],'requests':b['n'],'basis':'estimated_price_snapshot','scope':'token_only'} for c,b in sorted(self.currency.items())],
+            'costs':[{'currency':c,'amount':str(b['amount']) if b['known'] else None,'savings':str(b['savings']) if b['saved'] else None,'complete':bool(b['known']) and b['known']==b['n'] and not self.unknown_currency,'priced_requests':b['known'],'requests':b['n'],'basis':'estimated_price_snapshot', 'scope':'requests' if b.get('calls') else 'token_only'} for c,b in sorted(self.currency.items())],
             'latency_ms':self.latency/self.latency_n if self.latency_n else None,'latency_requests':self.latency_n,
             'error_rate':self.errors/self.status_n if self.status_n else None,'status_requests':self.status_n,'status_complete':bool(self.n) and self.status_n==self.n,
             'timeouts':self.timeouts if self.status_n and not self.codex else None,'rate_limited':self.limited if self.status_n and not self.codex else None,'retries':self.retries if self.n and self.retry_known else None}

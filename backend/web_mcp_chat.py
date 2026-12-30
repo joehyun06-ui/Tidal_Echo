@@ -360,10 +360,11 @@ class Context:
                 'parameters': tool['inputSchema'], 'strict': False}
 
     def external(self):
-        full = [self.spec(name) for name in self.catalog]
+        names = sorted(self.catalog)
+        full = [self.spec(name) for name in names]
         if not self.short:
             return full
-        remaining = [name for name in self.catalog if name not in self.loaded]
+        remaining = [name for name in names if name not in self.loaded]
         if not remaining:
             return full
         lines = [name + ' ' + self.spec(name)['description'][:96] for name in remaining]

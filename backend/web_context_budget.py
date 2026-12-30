@@ -22,35 +22,32 @@ def counter(value):
     return value if type(value) is int and 0 <= value <= MAX_COUNTER else None
 
 
-def usage_fields(value, *, codex=False):
+def usage_fields(value, *, codex=False, meter=None, price=None):
     if not isinstance(value, dict):
         return {}
-    aliases = {
-        "input_tokens": ("inputTokens",) if codex else ("input_tokens", "prompt_tokens"),
-        "output_tokens": ("outputTokens",) if codex else ("output_tokens", "completion_tokens"),
-        "total_tokens": ("totalTokens",) if codex else ("total_tokens",),
-    }
+    if not codex:
+        from .cache_monitor import normalize
+        try:
+            data = meter if isinstance(meter, dict) else normalize(value, price)
+            m = data["metrics"]
+            result = {key + "_tokens": m[key] for key in ("input", "output", "total")
+                      if counter(m.get(key)) is not None}
+            if (not data.get("issues") and data.get("state") not in ("missing", "review")
+                    and counter(m.get("cache_read")) is not None and m.get("input")
+                    and m["cache_read"] <= m["input"]):
+                result["cached_input_tokens"] = m["cache_read"]
+            return result
+        except (TypeError, ValueError, KeyError, RecursionError):
+            return {}
     result = {}
-    for key, names in aliases.items():
-        number = counter(next((value[n] for n in names if n in value), None))
+    for key, name in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                      ("total_tokens", "totalTokens")):
+        number = counter(value.get(name))
         if number is not None:
             result[key] = number
-    # A cache read is a subset of input. Do not assume that an omitted or
-    # inconsistent counter means zero (or anything about subscription quota).
-    if "input_tokens" in result:
-        fields = ("cachedInputTokens",) if codex else ("prompt_cache_hit_tokens",)
-        hits = [counter(value[key]) for key in fields if key in value]
-        if not codex:
-            for key in ("input_tokens_details", "prompt_tokens_details"):
-                details = value.get(key)
-                if isinstance(details, dict) and "cached_tokens" in details:
-                    hits.append(counter(details["cached_tokens"]))
-            if hits and "prompt_cache_miss_tokens" in value:
-                miss = counter(value["prompt_cache_miss_tokens"])
-                if miss is None or hits[0] != result["input_tokens"] - miss:
-                    hits.clear()
-        if hits and len(set(hits)) == 1 and hits[0] is not None and hits[0] <= result["input_tokens"]:
-            result["cached_input_tokens"] = hits[0]
+    hits = counter(value.get("cachedInputTokens"))
+    if hits is not None and hits <= result.get("input_tokens", -1):
+        result["cached_input_tokens"] = hits
     return result
 
 
@@ -173,7 +170,7 @@ def read(path, sid, provider, *, epoch=None):
             api = meta.get("api")
             message_id = None
             if meta.get("source") == "api_generation" and isinstance(api, dict):
-                result["usage"] = usage_fields(api.get("usage"))
+                result["usage"] = usage_fields(api.get("usage"), meter=api.get("meter_v2"))
                 if api.get("usage_complete", True) is not True or api.get("cache_complete", True) is not True:
                     result["usage"].pop("cached_input_tokens", None)
                 result["observed_at"] = row["ts"] if result["usage"] else None

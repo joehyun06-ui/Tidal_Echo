@@ -127,8 +127,10 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
         count = roll_history(messages, evidence["history_messages"], text)
         if count:
             evidence["history_excerpted"] = count
-        if len(messages) > 2 and messages[0]["role"] == "system":
+        if messages and messages[0]["role"] == "system":
+            # Keep the first turn's boundary identical when history arrives.
             messages.insert(1, {"role": "user", "content": fixed})
+            evidence["fixed_block"] = True
         else:
             tail = fixed + "\n" + tail
     if not world:
@@ -295,7 +297,7 @@ class Store:
                 return True
             return False
 
-    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None, diary=None):
+    def finish(self, sid, mid, *, status, text='', api=None, error=None, unknown=False, evidence=None, diary=None, turn=None):
         from . import pencil_case
         if status not in TERMINAL or not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiGenerationError("generation_response_invalid", 502)
@@ -338,14 +340,17 @@ class Store:
                     if unknown:
                         facts["upstream_unknown"] = True
                 attach_drawing(conn, meta, quiet or row["status"] != "running")
-                reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
                 if status == "completed" and not unknown:
-                    from . import api_stations, usage_ledger
+                    from . import api_stations, usage_ledger, cache_monitor
+                    conn.execute("SAVEPOINT reply_meter")
                     try:
                         api_stations.tally(conn, meta["api"])
-                    except (sqlite3.Error, ValueError, TypeError, ArithmeticError, usage_ledger.LedgerError):
+                        cache_monitor.record(conn, meta["api"], turn, sid)
+                    except (sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError, usage_ledger.LedgerError):
                         # Statistics must never discard an already generated reply.
-                        pass
+                        conn.execute("ROLLBACK TO reply_meter")
+                    conn.execute("RELEASE reply_meter")
+                reply_id = conn.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES (?,'out','reply',?,?)", (stamp(now), text, json.dumps(meta, ensure_ascii=False))).lastrowid
                 from .inline_cards import publish
                 publish(conn, reply_id, meta, quiet)
                 from .thought_store import seal
@@ -560,6 +565,8 @@ class ApiWebRuntime:
                                       any(m.get("role") == "developer" for m in messages))
             from .api_mcp_model import generate
             from .usage_ledger_capture import capture_scope, reply_accounting
+            from . import cache_monitor
+            turn = cache_monitor.Turn(evidence)
             receipts = []
 
             async def writer(instruction, material, limit):
@@ -596,7 +603,7 @@ class ApiWebRuntime:
             if hint:
                 messages.insert(len(messages) - 1, {"role": "user", "content": hint})
             while True:
-                with capture_scope(self.usage_collector, sid, gid, receipts=receipts):
+                with capture_scope(self.usage_collector, sid, gid, receipts=receipts), cache_monitor.capture(turn):
                     from .web_handoff import api_input
                     current_messages = await asyncio.to_thread(api_input, self.legacy.RELAY_DB, sid, mid, messages)
                     if correction.directions:
@@ -634,15 +641,17 @@ class ApiWebRuntime:
                         api.update(await asyncio.to_thread(reply_accounting, self.usage_collector, sid, gid, receipts))
                     if out.get("cache_complete") is False:
                         api["cache_complete"] = False
-                    api_stations.annotate(api, selected, receipts)
+                    api_stations.annotate(api, selected, receipts, turn)
                     answer = (out.get("text") or '') if success else partial
                     if success:
                         answer = await asyncio.to_thread(inline.finish, answer) if inline else public_reply(answer)
                         if not answer.strip():
                             success = False
                             answer = partial
+                    if not success:
+                        api.pop("reply_cost", None)
                     self.store.finish(sid, mid, status="completed" if success else "failed",
-                        text=answer, api=api, diary=diary,
+                        text=answer, api=api, diary=diary, turn=turn,
                         evidence={**evidence, "corrections": len(correction.directions)},
                         error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
                         unknown=out.get("outcome") == "dispatch_uncertain")

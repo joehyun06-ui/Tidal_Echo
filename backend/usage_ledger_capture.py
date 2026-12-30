@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from .usage_ledger import LedgerError, estimate, identifier, model_name, normalize, raw_json, stable_prefix
 from .usage_ledger_journal import CollectionJournal
+from . import cache_monitor
 
 _binding = contextvars.ContextVar('ledger_binding', default=None)
 _attempt = contextvars.ContextVar('ledger_attempt', default=None)
@@ -213,7 +214,14 @@ class Attempt:
         except LedgerError: return
         self.record.update(model=value, model_source='provider')
         # A price for the requested model cannot silently price a rerouted model.
-        if value != self.profile.model: self.record['price'] = None
+        price = self.record['price'] or {}
+        if value != self.profile.model and 'per_call' not in price:
+            # Preserve a manually configured counter convention, never the token rates.
+            if price.get('price_id') == 'station' and price.get('input_mode', 'auto') != 'auto':
+                self.record['price'] = dict(price_id='station', currency=price['currency'],
+                                            input_mode=price['input_mode'], per_million={})
+            else:
+                self.record['price'] = None
 
 
 @contextmanager
@@ -239,6 +247,12 @@ def observe_api(*, protocol=None, route_index=0):
     def decorate(fn):
         @functools.wraps(fn)
         async def wrapped(*args, **kwargs):
+            route = args[route_index] if len(args) > route_index else kwargs.get("route")
+            kind = protocol or ("responses" if kwargs.get("responses") else "chat")
+            with cache_monitor.request(route, kind):
+                return await instrumented(*args, **kwargs)
+
+        async def instrumented(*args, **kwargs):
             binding = _binding.get()
             if binding is None: return await fn(*args, **kwargs)
             collector, sid, turn = binding
@@ -267,11 +281,13 @@ def observe_api(*, protocol=None, route_index=0):
 
 
 def prepare_body(body, *, responses=False):
+    cache_monitor.observe("body", body, responses)
     attempt = _attempt.get()
     return attempt.body(body, responses) if attempt else body
 
 
 def usage(value):
+    cache_monitor.observe("counters", value)
     attempt = _attempt.get()
     if attempt: attempt.usage(value)
 
@@ -286,7 +302,8 @@ def transport_error(exc):
     if attempt: attempt.transport_error(exc)
 
 
-def reported_model(value):
+def reported_model(value, version=None):
+    cache_monitor.observe("report", value, version)
     attempt = _attempt.get()
     if attempt: attempt.model(value)
 
@@ -300,6 +317,8 @@ def reply_accounting(collector, sid, turn, receipts):
     try:
         totals = {}
         priced = 0
+        fixed = False
+        unsuccessful = 0
         seen = set()
         result = {}
         with closing(collector.ledger.connect()) as db, localcontext() as decimal:
@@ -319,15 +338,19 @@ def reply_accounting(collector, sid, turn, receipts):
                 if identity == receipts[-1] and data.get("model_source") == "provider":
                     result["reported_model"] = data["model"]
                 cost = data["cost"]
-                if (data["status"] != "completed" or not data["usage_complete"]
+                if data["status"] != "completed":
+                    unsuccessful += 1
+                    continue
+                if ((not data["usage_complete"] and cost["scope"] != "per_call")
                         or cost["basis"] != "estimated_price_snapshot" or cost["amount"] is None):
                     continue
+                fixed |= cost["scope"] == "per_call"
                 unit = cost["currency"]
                 totals[unit] = totals.get(unit, Decimal(0)) + Decimal(cost["amount"])
                 priced += 1
         if totals:
-            result["reply_cost"] = {"basis": "estimated_price_snapshot", "scope": "reply_tokens",
-                "requests": len(receipts), "priced": priced,
+            result["reply_cost"] = {"basis": "estimated_price_snapshot", "scope": "reply_calls" if fixed else "reply_tokens",
+                "requests": len(receipts) - (unsuccessful if fixed else 0), "priced": priced,
                 "amounts": [{"currency": key, "amount": format(val, "f")} for key, val in sorted(totals.items())]}
         return result
     except Exception:
