@@ -82,8 +82,15 @@ def recover(relay_db, path, only_request=None):
         with closing(versions.connect(relay_db)) as relay:
             for row in rows:
                 rid, sid = row["request_id"], row["session_id"]
-                receipts = relay.execute("SELECT 1 FROM sqlite_master WHERE name='web_message_delete_receipts'").fetchone()
-                committed = receipts and relay.execute("SELECT 1 FROM web_message_delete_receipts WHERE request_id=?", (rid,)).fetchone()
+                if rid.startswith("recall-"):
+                    # Older deployments have no column until the first recall commits.
+                    receipts = any(c[1] == "native_request" for c in relay.execute("PRAGMA table_info(web_message_recalls)"))
+                    committed = receipts and relay.execute(
+                        "SELECT 1 FROM web_message_recalls WHERE session_id=? AND native_request=?", (sid, rid)).fetchone()
+                else:
+                    receipts = relay.execute("SELECT 1 FROM sqlite_master WHERE name='web_message_delete_receipts'").fetchone()
+                    committed = receipts and relay.execute(
+                        "SELECT 1 FROM web_message_delete_receipts WHERE request_id=?", (rid,)).fetchone()
                 if committed:
                     changed = conn.execute("""UPDATE codex_sessions SET thread_id=?,cwd=?,thread_attempt_id=?,updated_at=?
                         WHERE api_session=? AND status='active' AND thread_id IS ?""",

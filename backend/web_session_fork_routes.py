@@ -127,21 +127,29 @@ def install(app, legacy, authority, lock, *, runtime=None, usage_ledger=None, re
 
         @app.post("/loop/sessions/{session_id}/messages/{message_id}/recall")
         async def recall_message(session_id: str, message_id: int, request: Request):
-            from .web_message_recall import recall
+            from .web_message_recall import recall, recall_codex
             legacy.check_internal_auth(request)
             body = await legacy.read_internal_json(request)
             async with fork_lock:
-                def apply():
-                    return recall(authority, legacy.RELAY_DB, session_id, message_id, body,
-                                  store_path=runtime.config.store_path if runtime else None)
                 provider = version_call(lambda: authority.provider_for_session(session_id))
-                if provider == "codex" and runtime is not None:
-                    try:
-                        async with runtime.foundation.activity_gate.control():
-                            return version_call(apply)
-                    except CodexGenerationError:
+                if isinstance(provider, JSONResponse):
+                    return provider
+                args = authority, legacy.RELAY_DB, session_id, message_id, body
+                if provider != "codex":
+                    return version_call(lambda: recall(*args))
+                try:
+                    return await recall_codex(*args, runtime=runtime, lock=lock)
+                except (ForkError, CodexGenerationError) as error:
+                    if error.category == "codex_generation_busy":
                         return JSONResponse({"ok": False, "error": "message_delete_busy"}, status_code=409)
-                return version_call(apply)
+                    if error.category in {"fork_history_attachment_unavailable", "rewrite_voice_recording_unavailable",
+                                          "rewrite_voice_transcript_unavailable"}:
+                        return JSONResponse({"ok": False, "error": "message_delete_attachment_unavailable"}, status_code=409)
+                    if isinstance(error, ForkError):
+                        return JSONResponse({"ok": False, "error": error.category}, status_code=error.status)
+                    return JSONResponse({"ok": False, "error": "message_delete_native_unavailable"}, status_code=503)
+                except (CodexGenerationStoreError, WebSessionProviderAuthorityError, OSError, sqlite3.Error, ValueError, TypeError):
+                    return JSONResponse({"ok": False, "error": "message_delete_unavailable"}, status_code=503)
 
         @app.get("/loop/sessions/{session_id}/messages/{message_id}/delete-plan")
         async def deletion_plan(session_id: str, message_id: int, request: Request):

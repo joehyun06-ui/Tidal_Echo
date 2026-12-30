@@ -553,8 +553,11 @@ class CodexGenerationProtocol:
 
         batch, size = [], 0
         for question, answer in exchanges:
-            pair = [{"type": "message", "role": "user",
-                     "content": [{"type": "input_text", "text": question}]}]
+            # A retained answer may no longer have a corresponding prompt.
+            pair = []
+            if question is not None:
+                pair.append({"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": question}]})
             if answer is not None:
                 pair.append({"type": "message", "role": "assistant",
                              "content": [{"type": "output_text", "text": answer}]})

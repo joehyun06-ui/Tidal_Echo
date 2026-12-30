@@ -801,3 +801,83 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(list(self.runtime.upload_dir.iterdir())), 2)
             alternatives.append((target, observed[-1], copied[-1]['text']))
         return alternatives
+
+    async def test_recall_rebuilds_without_inference_and_next_request_preserves_unpaired_answers(self):
+        from backend import web_message_recall
+        sid = 'codex-recall-fixture'
+        self.authority.publish_row(self.authority.new_row(session_id=sid, provider='codex'), activate=True)
+        foundation, _, observed, dispatch = await self.start_web_chat(sid)
+        first = await dispatch('before-001')
+        middle = await dispatch('remove-002')
+        await dispatch('after-003')
+        self.assertEqual(len(observed), 3)
+        original = store.get_session(self.db, sid)
+        async def withdraw(mid):
+            return await web_message_recall.recall_codex(self.authority, self.relay, sid, mid,
+                {'confirm': True}, runtime=self.runtime, lock=RLock())
+
+        await withdraw(middle)
+        pin = store.get_session(self.db, sid)
+        self.assertNotEqual(original['thread_id'], pin['thread_id'])
+        self.assertEqual(pin['model_provider'], original['model_provider'])
+        self.assertEqual(pin['model'], original['model'])
+        await withdraw(middle)
+        self.assertEqual(pin, store.get_session(self.db, sid))
+        self.assertEqual(len(observed), 3)
+        await dispatch('continue-004')
+        self.assertEqual(len(observed), 4)
+        def items():
+            # The app server prepends its own environment message on a fresh thread.
+            return [(role, parts[0][1]) for role, parts in observed[-1]
+                    if not parts[0][1].startswith('<environment_context>')]
+        self.assertNotIn('remove-002', str(observed[-1]))
+        self.assertNotIn(web_message_recall.NOTICE, str(observed[-1]))
+        self.assertEqual(items()[:-1], [('user','before-001'), ('assistant','answer1'),
+            ('assistant','answer2'), ('user','after-003'), ('assistant','answer3')])
+        self.assertIn('continue-004', items()[-1][1])
+        await withdraw(first)
+        self.assertEqual(len(observed), 4)
+        await dispatch('continue-005')
+        self.assertEqual(len(observed), 5)
+        self.assertEqual(items()[:-1], [('assistant','answer1'), ('assistant','answer2'),
+            ('user','after-003'), ('assistant','answer3'), ('user','continue-004'), ('assistant','answer4')])
+        self.assertNotIn('before-001', str(observed[-1]))
+        self.assertNotIn('remove-002', str(observed[-1]))
+        self.assertNotIn(web_message_recall.NOTICE, str(observed[-1]))
+
+    async def test_recall_survives_native_restart_with_images_and_a_standalone_reply(self):
+        from backend import web_message_recall
+        observed, uploads, start, turn, resume, selection = await self.native_fixture()
+        foundation, scope = start()
+        original = await foundation.generation.start_thread(api_session='source', attempt_id='old',
+                                                           persona='persona', selection=selection)
+        for value in ('first', 'typo', 'later'):
+            await turn(foundation.generation, original.thread_id, value)
+        with closing(store.connect(self.db)) as jobs:
+            jobs.execute("UPDATE codex_sessions SET thread_id=?,cwd=?,model_provider=? WHERE api_session='source'",
+                         (original.thread_id, str(original.cwd), original.model_provider))
+        photo = uploads / "att-abcdefghijklmn.png"
+        photo.write_bytes(PNG)
+        item = {'kind':'image', 'mime':'image/png', 'url':'/uploads/'+photo.name, 'size':len(PNG)}
+        with sqlite3.connect(self.relay) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.attachments',json(?)) WHERE id=1",
+                       (json.dumps([item]),))
+            # Missing media on the withdrawn message must not be read.
+            item['url'] = '/uploads/att-abcdefghijklmo.png'
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.attachments',json(?)) WHERE id=3",
+                       (json.dumps([item]),))
+        await web_message_recall.recall_codex(self.authority, self.relay, 'source', 3,
+            {'confirm':True}, runtime=self.runtime, lock=RLock())
+        pin = store.get_session(self.db,'source')
+        self.assertNotEqual(pin['thread_id'],original.thread_id)
+        self.assertEqual(len(observed),3)
+        await scope.close()
+        await foundation.close()
+        foundation, _ = start(listed=False)
+        await resume(foundation.generation,pin)
+        await turn(foundation.generation,pin['thread_id'],'new-question')
+        self.assertNotIn('typo',str(observed[-1]))
+        self.assertNotIn(web_message_recall.NOTICE,str(observed[-1]))
+        self.assertIn(('user',[('input_text','first'), ('input_image',hashlib.sha256(PNG).hexdigest())]), observed[-1])
+        self.assertIn(('assistant',[('output_text','answer2')]),observed[-1])
+        self.assertIn(('user',[('input_text','later')]),observed[-1])

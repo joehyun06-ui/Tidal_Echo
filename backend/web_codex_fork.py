@@ -118,12 +118,14 @@ def _prefix(conn, store_path, session_id, body, *, edit_version=False):
     if not rows or rows[-1]["id"] != (retained or body["message_id"]):
         raise ForkError("fork_message_not_found", 404)
     selected, mode = rows[-1], body["mode"]
+    if json.loads(selected["meta"]).get("web_recalled"):
+        raise ForkError("fork_message_not_found", 404)
     if (mode == "edit" and selected["direction"] != "in"
             or mode == "regenerate" and retained is None and selected["direction"] != "out"):
         raise ForkError("fork_message_role_invalid")
     if mode == "regenerate":
         prompt = next((r for r in reversed(rows) if r["direction"] == "in"), None)
-        if not prompt:
+        if not prompt or json.loads(prompt["meta"]).get("web_recalled"):
             raise ForkError("fork_prompt_missing")
     else:
         prompt = selected
@@ -134,7 +136,7 @@ def _prefix(conn, store_path, session_id, body, *, edit_version=False):
     else:
         kept = rows
     bindings, voice_metadata = prefix_bindings(conn, store_path, session_id, rows, edit_version=edit_version)
-    if mode == "regenerate" and bindings.get(selected["id"], "").startswith("wake:"):
+    if mode == "regenerate" and bindings.get(selected["id"], "").startswith(("wake:", "replay:wake:")):
         raise ForkError("fork_prompt_missing")
     validate_prefix(rows if mode == "regenerate" and retained is None else kept, bindings)
     draft = _branch_draft(selected, body) if mode == "branch" else {}
@@ -191,6 +193,14 @@ def history_units(rows, bindings):
     while offset < len(rows):
         question = rows[offset]
         bound = bindings.get(question["id"], "")
+        if json.loads(question["meta"]).get("web_recalled"):
+            offset += 1
+            continue
+        if bound.startswith("replay:"):
+            # Individually injected items retain their role even without a pair.
+            yield question, None, bound
+            offset += 1
+            continue
         if question["direction"] == "out" and bound.startswith("wake:"):
             # A standalone wake is a visible message, not a question/answer pair.
             offset += 1
@@ -258,20 +268,24 @@ def _native_plan(rows, bindings, target, rewritten):
     units = list(history_units(native_rows, bindings))
     if rewritten is not None:
         question, reply = rows[-2:]
+        if question["direction"] != "in" or json.loads(question["meta"]).get("web_recalled"):
+            raise ForkError("rewrite_source_unavailable")
         units.append((question, reply, "rewrite:" + target))
     boundary = next((i for i in range(len(units)-1, -1, -1)
-                     if not units[i][2].startswith(("rewrite:", "prompt:"))), -1)
+                     if not units[i][2].startswith(("rewrite:", "prompt:", "replay:"))), -1)
     return units[boundary][2] if boundary >= 0 else None, units[boundary+1:]
 
 
 async def prepare_voice_history(runtime, plan, voice_metadata):
     texts = {}
-    for question, _, _ in plan[1]:
+    for question, _, binding in plan[1]:
         meta = json.loads(question["meta"])
         if voice.is_voice(question, meta):
             evidence = voice_metadata.get(question["id"], {})
-            texts[question["id"]] = await asyncio.to_thread(voice.history_text, question, {**meta, **evidence},
+            original, transcript, _ = await asyncio.to_thread(voice.verified_recording, question, {**meta, **evidence},
                 evidence.get(voice.DIGEST_KEY), getattr(runtime, "upload_dir", None), getattr(runtime, "relay_db", None))
+            # Rebuilt chats restore visible speech, never old hidden context snapshots.
+            texts[question["id"]] = transcript if binding.startswith("replay:") else original
     return texts
 
 
@@ -301,7 +315,7 @@ async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, vo
     try:
         await _append_suffix(runtime, thread, suffix, rewritten, voice_texts, rewritten_images, ephemeral)
     except BaseException:
-        if ephemeral:
+        if ephemeral or attempt.startswith("recall-"):
             from contextlib import suppress
             with suppress(Exception):
                 await generation.unsubscribe(thread_id=thread.thread_id)
@@ -309,17 +323,26 @@ async def _copy_native_prefix(runtime, pin, target, persona, plan, rewritten, vo
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd)}
 
 
+def _exchange(row, reply, text):
+    if row["direction"] == "out":
+        return None, text
+    return text, reply["text"] if reply is not None else None
+
+
 async def _append_suffix(runtime, thread, suffix, rewritten, voice_texts, rewritten_images, ephemeral):
     generation = runtime.foundation.generation
-    if ephemeral and all(not json.loads(q["meta"]).get("attachments") and q["id"] not in voice_texts
-                         for q, _, _ in suffix):
-        if suffix:
-            await generation.append_text_history(thread.thread_id, (
-                (q["text"], a["text"] if a is not None else None) for q, a, _ in suffix))
-        return
-    for i, (question, reply, _) in enumerate(suffix):
+    pending = []
+    for i, (question, reply, binding) in enumerate(suffix):
         replaced = rewritten is not None and i == len(suffix)-1
         user_text = voice_texts.get(question["id"], question["text"])
+        if (not replaced and (ephemeral or binding.startswith("replay:"))
+                and (question["direction"] == "out" or question["id"] in voice_texts
+                     or not json.loads(question["meta"]).get("attachments"))):
+            pending.append(_exchange(question, reply, user_text))
+            continue
+        if pending:
+            await generation.append_text_history(thread.thread_id, pending)
+            pending = []
         if question["id"] in voice_texts:
             images = []
         elif replaced and rewritten_images is not None:
@@ -335,6 +358,8 @@ async def _append_suffix(runtime, thread, suffix, rewritten, voice_texts, rewrit
             text = rewritten["text"] if replaced else reply["text"]
             await generation.append_exchange(thread.thread_id, user_text, text, **media)
         del images, media
+    if pending:
+        await generation.append_text_history(thread.thread_id, pending)
 
 
 def _text_edit(rows):
@@ -358,7 +383,7 @@ async def _restore_text_edit(runtime, pin, target, persona, rows, bindings, sele
     if thread.model_provider != pin["model_provider"] or thread.thread_id == pin["thread_id"]:
         raise ForkError("fork_provider_mismatch")
     await generation.append_text_history(thread.thread_id, (
-        (q["text"], a["text"] if a is not None else None) for q, a, _ in units))
+        _exchange(q, a, q["text"]) for q, a, _ in units))
     return {"thread_id": thread.thread_id, "cwd": str(thread.cwd), "edit_attempt": attempt}
 
 
@@ -530,7 +555,7 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             meta = {"api_session": target, "source": "web_fork", "provider": "codex",
                                     "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
                             text, binding = row["text"], bindings[row["id"]]
-                            if binding.startswith("wake:"):
+                            if binding.startswith(("wake:", "replay:wake:")):
                                 meta.update(autonomous=True,wake_provider="codex")
                             source_meta = json.loads(row["meta"])
                             if source_meta.get("web_recalled") is True:

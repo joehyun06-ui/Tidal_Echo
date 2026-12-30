@@ -309,8 +309,10 @@ class ModelTests(Fixture, unittest.IsolatedAsyncioTestCase):
         async def provider(req):
             data = json.loads(req.content)
             calls.append(data)
-            fn = data["tools"][0] if responses else data["tools"][0]["function"]
-            self.assertEqual(fn["name"], tool.NAME)
+            # The cache-stable catalog is sorted by name, not by feature.
+            definitions = [entry if responses else entry["function"] for entry in data["tools"]]
+            self.assertEqual([fn["name"] for fn in definitions].count(tool.NAME), 1)
+            fn = next(fn for fn in definitions if fn["name"] == tool.NAME)
             self.assertEqual(fn["parameters"]["properties"]["relationship_id"]["enum"], [self.scope])
             self.assertTrue(fn["strict"])
             self.assertNotIn("allow_ai_change_user_remark", fn["parameters"]["properties"])
