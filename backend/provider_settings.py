@@ -16,6 +16,9 @@ ERRORS = {
     "station_bound": 409,
     "station_limit": 409,
     "provider_key_required": 400,
+    "probe_expired": 409,
+    "probe_cooldown": 409,
+    "probe_price_required": 400,
     "provider_settings_unavailable": 503,
     "provider_auth_rejected": 400,
     "provider_models_unavailable": 503,
@@ -149,6 +152,10 @@ def install_loop(app, legacy):
         if request.method == "POST" and not isinstance(body, dict):
             fail("provider_settings_invalid")
         try:
+            if body:
+                from . import cache_probe_jobs
+                if body.get("action") in cache_probe_jobs.ACTIONS:
+                    return await cache_probe_jobs.operation(legacy, body)
             if body and body.get("action") == "preview_models":
                 if set(body) != {"action", "url", "key"}:
                     fail("provider_settings_invalid")

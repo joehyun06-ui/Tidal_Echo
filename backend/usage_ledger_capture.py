@@ -286,8 +286,8 @@ def prepare_body(body, *, responses=False):
     return attempt.body(body, responses) if attempt else body
 
 
-def usage(value):
-    cache_monitor.observe("counters", value)
+def usage(value, envelope=None):
+    cache_monitor.observe("counters", value, envelope)
     attempt = _attempt.get()
     if attempt: attempt.usage(value)
 

@@ -167,6 +167,9 @@ def manage(legacy, body=None):
                 db.execute("DELETE FROM web_cache_baselines WHERE group_id IN "
                            "(SELECT group_id FROM web_cache_groups WHERE station=?)", (sid,))
                 db.execute("DELETE FROM web_cache_groups WHERE station=?", (sid,))
+            for table in ("web_cache_charges", "web_cache_probes"):
+                if _exists(db, table):
+                    db.execute(f"DELETE FROM {table} WHERE station=?", (sid,))
             db.execute("DELETE FROM web_api_stations WHERE id=?", (sid,))
             return _list(db, legacy)
         _check(op == "save")

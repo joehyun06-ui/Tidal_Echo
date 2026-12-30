@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 
-from . import usage_ledger as ledger
+from . import cache_window, usage_ledger as ledger
 from .web_model_routing import endpoint, valid_model
 
 _turn = ContextVar("cache_turn", default=None)
@@ -56,7 +56,8 @@ class Request:
         self.stream = None
         self.model = self.version = None
         self.invalid = False
-        self.usage = self.prefix = None
+        self.usage = self.prefix = self.bill = None
+        self.billing_conflict = False
         self.scope = endpoint(route) if route.get("url") else ""
         self.price = route.get("station_price") or {}
         self.requested = route.get("model")
@@ -93,9 +94,17 @@ class Request:
                 self.invalid = True
             self.version = version
 
-    def counters(self, raw):
+    def counters(self, raw, envelope=None):
         if raw is not None:
             self.usage = normalize(raw, self.price)
+        for value in (raw, envelope):
+            bill = ledger.charge(value)
+            if bill and not self.billing_conflict:
+                if self.bill and self.bill != bill:
+                    self.billing_conflict = True
+                    self.bill = None
+                else:
+                    self.bill = bill
 
 
 def normalize(raw, price=None):
@@ -197,6 +206,7 @@ def record(db, api, turn, session):
     row = db.execute("SELECT summary FROM web_cache_groups WHERE group_id=?", (key,)).fetchone()
     summary = json.loads(row[0]) if row else dict(**labels, hit=0, miss=0, missing=0, review=0,
                                               input=0, cached=0, comparisons=0, changes={})
+    cache_window.add(db, summary, api, turn)
     state = meter["state"]
     summary[state] += 1
     if state in ("hit", "miss"):
@@ -220,6 +230,6 @@ def record(db, api, turn, session):
 def groups(db, station, scope):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_cache_groups'").fetchone():
         return []
-    return [json.loads(row[0]) for row in db.execute(
+    return [cache_window.public(json.loads(row[0])) for row in db.execute(
         "SELECT summary FROM web_cache_groups WHERE station=? AND endpoint=? ORDER BY rowid DESC LIMIT 100",
         (station, scope))]

@@ -101,7 +101,7 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                     data = json.loads(raw)
                     usage_ledger_capture.reported_model(data.get('model'), data.get('model_version'))
                     usage = data.get('usage') or {}
-                    usage_ledger_capture.usage(data.get('usage'))
+                    usage_ledger_capture.usage(data.get('usage'), data)
                     if responses:
                         if data.get('status') != 'completed':
                             raise McpError('incomplete_model_response')
@@ -143,18 +143,18 @@ async def round_trip(legacy, route, messages, definitions, sink, *, responses):
                                 if data.get('status') not in (None, 'completed'):
                                     raise McpError('incomplete_model_response')
                                 output, usage = data.get('output', []), data.get('usage') or {}
-                                usage_ledger_capture.usage(data.get('usage'))
+                                usage_ledger_capture.usage(data.get('usage'), data)
                                 if not text:
                                     await emit(legacy._responses_text(data))
                                 finished = done = True
                                 break
                             elif kind in ('response.failed', 'response.incomplete', 'error'):
                                 data = event.get('response')
-                                if isinstance(data, dict): usage_ledger_capture.usage(data.get('usage'))
+                                if isinstance(data, dict): usage_ledger_capture.usage(data.get('usage'), data)
                                 raise McpError('incomplete_model_response')
                         else:
                             usage_ledger_capture.reported_model(event.get('model'), event.get('model_version'))
-                            usage_ledger_capture.usage(event.get('usage'))
+                            usage_ledger_capture.usage(event.get('usage'), event)
                             if isinstance(event.get('usage'), dict):
                                 usage = event['usage']
                             choices = event.get('choices')
