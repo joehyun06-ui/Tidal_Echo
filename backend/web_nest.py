@@ -59,6 +59,9 @@ def connect(path, write=False):
         c.execute("""CREATE TABLE IF NOT EXISTS web_nest_giving(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rev INTEGER NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS web_nest_diary(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rev INTEGER NOT NULL)""")
         yield c
         c.commit()
     finally:
@@ -122,7 +125,7 @@ def unpack(row):
     d = dict(row)
     d.update(json.loads(d.pop("detail")))
     fields, memo = d.pop("fields", None), d.pop("memo", None)
-    if d.get("creator") == "ai":
+    if d["kind"] == "note" and d.get("creator") == "ai":
         if not d["viewed"]:
             # A refresh returns only the envelope, including after undo.
             d.update(title="", text="", url="")
@@ -144,6 +147,13 @@ def at(c, key, shelf):
 def giving(c):
     row = c.execute("SELECT enabled,rev FROM web_nest_giving WHERE singleton=1").fetchone()
     return {"enabled": bool(row and row[0]), "rev": row[1] if row else 0}
+
+
+def diary_setting(c):
+    # Separate from the sealed inbox and the private room. Older nests have
+    # no preference row until the first change. No entry needs rewriting.
+    row = c.execute("SELECT enabled,rev FROM web_nest_diary WHERE singleton=1").fetchone()
+    return {"enabled": bool(row[0]) if row else True, "rev": row[1] if row else 0}
 
 
 def read(path, tab, cursor):
@@ -181,6 +191,8 @@ def read(path, tab, cursor):
             return out
         if tab in ("home", "note"):
             out["giving"] = giving(c)
+        if tab == "diary" and not cursor:
+            out["diary"] = diary_setting(c)
         if tab == "note" and not cursor:
             # A home pin is independent. Never reinsert a hidden inbox entry via the pin.
             pinned = c.execute(LISTING + "SELECT * FROM listing WHERE pinned=1 AND kind='note'", (tab,)).fetchone()
@@ -359,6 +371,12 @@ def place(c, row, b):
 def save(path, b):
     op = b.get("op")
     with connect(path, True) as c:
+        if op == "diary":
+            keys(b, "op", "rev", "value")
+            check(type(b["value"]) is bool)
+            check(number(b["rev"]) == diary_setting(c)["rev"], "changed", 409)
+            c.execute("INSERT OR REPLACE INTO web_nest_diary VALUES(1,?,?)", (b["value"], b["rev"]+1))
+            return {"diary": diary_setting(c)}
         if op == "giving":
             keys(b, "op", "rev", "value")
             check(type(b["value"]) is bool)
@@ -377,7 +395,7 @@ def save(path, b):
         check(number(b.get("rev")) == row["rev"], "changed", 409)
         if op == "view":
             keys(b, "op", "id", "rev")
-            check(row.get("creator") == "ai")
+            check(row["kind"] == "note" and row.get("creator") == "ai")
             at(c, key, "note")
             # Monotonic receipt. It never invalidates a concurrent star or pin.
             c.execute("UPDATE web_nest SET detail=json_set(detail,'$.viewed',json('true')) WHERE id=?", (key,))

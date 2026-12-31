@@ -60,6 +60,7 @@ class Api(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(compat, "_active_api_session", return_value="s"))
         self.enterContext(patch.object(worker, "_bridge", compat._canonical_delivery_bridge))
         self.legacy = SimpleNamespace(
+            RELAY_DB=self.path,
             PERSONA="fixture",
             run_model=AsyncMock(return_value={"outcome": "success", "text": "颜色很好看。"}),
         )

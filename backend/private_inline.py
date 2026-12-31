@@ -1,4 +1,4 @@
-"""Optional pending thought, shared note and private diary, in one answer.
+"""Optional pending thought, shared note, shared diary and private diary, in one answer.
 
 Split before processing public heart cards. Once a private boundary is seen,
 nothing after it can become public, even after a bad close or a second tag.
@@ -18,18 +18,19 @@ BUBBLE, END_BUBBLE = "<gt-bubble>", "</gt-bubble>"
 BOX, END_BOX = "<gt-box>", "</gt-box>"
 LATER, END_LATER = "<gt-later>", "</gt-later>"
 NOTE, END_NOTE = "<gt-note>", "</gt-note>"
+DIARY, END_DIARY = "<gt-diary>", "</gt-diary>"
 OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:au|now|pick|song|sound|privat|note|later|box|bubble|chat|life|wake)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_au|gt_now|gt_pick|gt_song|gt_sound|gt_wake|gt_life|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:au|now|pick|song|sound|privat|diar|note|later|box|bubble|chat|life|wake)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_au|gt_now|gt_pick|gt_song|gt_sound|gt_wake|gt_life|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_diary|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-au>", "gtau>", "gt-now>", "gtnow>", "gt-pick>", "gtpick>", "gt-song>", "gtsong>", "gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-life>", "gtlife>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_au", "gt_now", "gt_pick", "gt_song", "gt_sound", "gt_wake", "gt_life", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-au>", "gtau>", "gt-now>", "gtnow>", "gt-pick>", "gtpick>", "gt-song>", "gtsong>", "gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-life>", "gtlife>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-diary>", "gtdiary>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_au", "gt_now", "gt_pick", "gt_song", "gt_sound", "gt_wake", "gt_life", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_diary", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=None, chats=None, lives=None, wakes=None, sounds=None, songs=None, stories=None, living=None, picks=None):
+def project(raw, *, live=False, notes=None, diaries=None, thoughts=None, boxes=None, keeps=None, chats=None, lives=None, wakes=None, sounds=None, songs=None, stories=None, living=None, picks=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -41,7 +42,7 @@ def project(raw, *, live=False, notes=None, thoughts=None, boxes=None, keeps=Non
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in (("<gt-au>", "</gt-au>", 2000, stories), ("<gt-now>", "</gt-now>", 1800, living), ("<gt-pick>", "</gt-pick>", 240, picks), ("<gt-song>", "</gt-song>", 2050, songs), ("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-life>", "</gt-life>", 800, lives), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes)):
+        for start, close, size, dest in (("<gt-au>", "</gt-au>", 2000, stories), ("<gt-now>", "</gt-now>", 1800, living), ("<gt-pick>", "</gt-pick>", 240, picks), ("<gt-song>", "</gt-song>", 2050, songs), ("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-life>", "</gt-life>", 800, lives), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes), (DIARY, END_DIARY, 25000, diaries)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -154,6 +155,8 @@ class Joint:
     night: web_overnight.Turn | None = None
     pick: tuple | None = None
     write_attempt: bool = False
+    diary_offer: gifts.Offer | None = None
+    entry: dict | None = None
 
     @property
     def muted(self):
@@ -222,9 +225,18 @@ class Joint:
             parts.append(self.pending.instruction)
         if self.offer:
             parts.append(self.offer.instruction)
+        if self.diary_offer:
+            parts.append(self.diary_offer.instruction)
         if isinstance(self.plan, room.Plan):
             parts.append(self.plan.instruction)
-        if self.bubble:
+        if self.diary_offer:
+            order = [tag for tag, enabled in (
+                ("gt-box", self.box), ("gt-bubble", self.bubble), ("gt-later", self.pending),
+                ("gt-note", self.offer), ("gt-diary", True), ("gt-private", isinstance(self.plan, room.Plan))
+            ) if enabled]
+            if len(order) > 1:
+                parts.append("只用本轮获准的标记，各自单独一行，依次为" + "、".join(order) + "。各自独立创作，不得互相抄录。")
+        elif self.bubble:
             parts.append("只用本轮获准的标记。各自单独一行，依次为 gt-box、gt-bubble、gt-later、gt-note、gt-private，不得互相抄录。")
         elif self.box:
             parts.append("可选标记只出现在最终正文后的独立行，按 gt-box、gt-later、gt-note、gt-private 排列。不可互相复制。")
@@ -254,7 +266,8 @@ class Joint:
         notes, thoughts, boxes, keeps = [], [], [], []
         box_reason = ""
         self.change = self.keep = None
-        self.shared = self.action = None
+        self.entry = self.shared = self.action = None
+        diaries = []
         chats, wakes, sounds = [], [], []
         self.sound = self.song = None
         songs, lives, facts, picks = [], [], [], []
@@ -262,7 +275,10 @@ class Joint:
         self.changes = self.update = None
         if self.book and self.book.writing:
             raw = self.book.frame(raw, self.guard)
-        safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, lives=lives, wakes=wakes, sounds=sounds, songs=songs, living=facts, picks=picks)
+        safe, self.candidate = project(raw, notes=notes, diaries=diaries, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, lives=lives, wakes=wakes, sounds=sounds, songs=songs, living=facts, picks=picks)
+        # A later guard can veto the private write. Still compare against its
+        # original candidate when deciding whether a shared entry is safe.
+        private_source = self.candidate
         # Retain one bit even if the suffix was truncated or a privacy guard
         # drops the command. Never keep a rejected draft for a second attempt.
         if isinstance(self.plan, room.Plan):
@@ -356,12 +372,30 @@ class Joint:
                     self.shared = separate_note(data, self.candidate, self.offer.nonce)
             except Exception:
                 pass
+        if diaries and self.diary_offer:
+            try:
+                data = json.loads(diaries[0], object_pairs_hook=room.distinct)
+                nonce = self.diary_offer.nonce
+                if data.pop("gt_diary") == nonce:
+                    entry = gifts.diary_fields(data)
+                    # Check decoded text, including escaped characters and bold spans.
+                    plain = entry["text"].replace("**", "")
+                    blocked = [nonce, *box_reason.splitlines()]
+                    if isinstance(self.tool_guard, tuple):
+                        blocked.extend(self.tool_guard)
+                    if (not any(p and p in plain for p in blocked)
+                            and separate({"text":plain}, private_source, nonce)):
+                        self.entry = entry
+            except Exception:
+                self.entry = None
         if thoughts and self.pending:
             try:
                 command = json.loads(thoughts[0], object_pairs_hook=room.distinct)
                 data = later.fields(command, self.pending)
                 if separate(data, self.candidate, self.pending.nonce):
                     self.action = command
+                if self.entry and data.get("text") and later.norm(data["text"]) in later.norm(self.entry["text"]):
+                    self.entry = None
                 if self.shared and data.get("text") and later.norm(data["text"]) in later.norm(self.shared["text"]):
                     self.shared = self.action = None
             except Exception:
@@ -397,6 +431,7 @@ class Joint:
             self.wake.chat_commit(update, reply, db)
         candidate, self.candidate = self.candidate, None
         shared, self.shared = self.shared, None
+        entry, self.entry = self.entry, None
         action, self.action = self.action, None
         outcome = None
         if isinstance(self.plan, room.Plan):
@@ -405,6 +440,8 @@ class Joint:
             outcome = room.commit(self.plan, reply, candidate, db, rejected=rejected)
         if self.offer and shared:
             gifts.commit(self.offer, shared, reply, db)
+        if self.diary_offer and entry:
+            gifts.commit(self.diary_offer, entry, reply, db)
         if self.pending and action:
             later.commit(self.pending, action, reply, db)
         change, self.change = self.change, None
@@ -421,7 +458,7 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
     if story:
         return Joint(story, "", story=story)
     from .inner_trace import prepare as heart
-    plan = offer = pending = box = bubble = chat = wake = book = scene = record = clock = living = night = None
+    plan = offer = diary_offer = pending = box = bubble = chat = wake = book = scene = record = clock = living = night = None
     if provider == "api" or native:
         chat = await asyncio.to_thread(choices.offer, path, sid, mid, native)
         if chat and chat.prefs["muted"]:
@@ -429,10 +466,13 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         plan = await room.prepare(path, sid, mid, native)
         offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native, nonce=plan.nonce if plan else None)
         existing = plan or offer
+        diary_offer = await asyncio.to_thread(gifts.offer, path, sid, mid, native,
+                                             nonce=existing.nonce if existing else None, diary=True)
+        existing = existing or diary_offer
         pending = await asyncio.to_thread(later.offer, path, sid, mid, native, existing.nonce if existing else None)
         existing = existing or pending
         box = await asyncio.to_thread(mood.offer, path, sid, mid, native, existing.nonce if existing else None)
-    joint = plan or offer or pending or box
+    joint = plan or offer or diary_offer or pending or box
     if provider == "api" or native:
         bubble = await asyncio.to_thread(bubbles.offer, path, sid, mid, native, joint.nonce if joint else None)
         joint = joint or bubble
@@ -463,5 +503,5 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
             hint.book = book
         else:
             book.writing = False
-    return Joint(joint, hint, offer=offer, pending=pending, box=box, bubble=bubble, chat=chat,
+    return Joint(joint, hint, offer=offer, diary_offer=diary_offer, pending=pending, box=box, bubble=bubble, chat=chat,
                  wake=wake, book=book, scene=scene, record=record, clock=clock, living=living, night=night) if joint else hint

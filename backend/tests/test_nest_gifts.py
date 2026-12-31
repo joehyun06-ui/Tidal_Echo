@@ -25,6 +25,22 @@ def frame(prompt, note=NOTE, body="正文"):
     return body+'\n<gt-note>'+json.dumps(dict(gt_note=nonce, **note))+'</gt-note>'
 
 
+PROSE = "窗台上留了一滴雨。**我记住了它。**\n\n它等到了太阳。"
+
+
+def journal(prompt, text=PROSE, body="正文", **extra):
+    nonce, = re.findall(r'"gt_diary":"([0-9a-f]{16})"', prompt)
+    return body + '\n<gt-diary>' + json.dumps(dict(gt_diary=nonce, text=text, **extra)) + '</gt-diary>'
+
+
+def diary(path):
+    return nest.read(path, "diary", "")
+
+
+def toggle_diary(path, rev, value):
+    return nest.save(path, dict(op="diary", rev=rev, value=value))["diary"]
+
+
 def switch(path, value=True, rev=0):
     return nest.save(path, dict(op="giving", value=value, rev=rev))["giving"]
 
@@ -48,6 +64,23 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gifts.fields(dict(NOTE, **invalid))
         self.assertEqual(len(gifts.fields(dict(tag="短信", text="字"*3000))["text"]), 3000)
+
+    def test_diary_protocol_and_partial_streams(self):
+        raw = journal('{"gt_diary":"1234567890abcdef"}')
+        for i in range(2,len(raw)+1):
+            self.assertEqual(private_inline.project(raw[:i], live=True)[0], "正文")
+        for malformed in (raw[:-1], raw+raw, raw+"extra", raw.replace('gt-diary','GT-DIARY'),
+                          raw.replace('<gt-diary>',''), raw+'\n<gt-private>broken'):
+            entries = []
+            self.assertEqual(private_inline.project(malformed, diaries=entries), ("正文",None))
+            self.assertFalse(entries)
+        self.assertTrue(private_inline.private_arguments(dict(call=raw), "different"))
+        for invalid in (dict(text=" "), dict(text="日记正文"), dict(text="x"*4001),
+                        dict(text="a",creator="human"), dict(text="a",day="2000-01-01"),
+                        dict(text="a",url="x"), dict(text="<gt-private>SECRET")):
+            with self.assertRaises(ValueError):
+                gifts.diary_fields(invalid)
+        self.assertEqual(gifts.diary_fields(dict(text="绒绒：\n\n"+PROSE+"\n\n——哥哥")), {"text":PROSE})
 
     def test_stream_boundaries_and_invalid_suffixes(self):
         raw=frame('{"gt_note":"1234567890abcdef"}')
@@ -212,6 +245,120 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(room.web(self.path)["entries"]),1)
         self.assertEqual(inbox(self.path)["items"],[])
 
+    async def test_shared_diary_only_separate_authors_and_no_prompt_history(self):
+        self.pause()
+        human = nest.save(self.path, new(kind="diary", text="MY-OLD-DIARY"))["item"]
+        self.assertEqual(diary(self.path)["diary"], {"enabled":True,"rev":0})
+        self.assertFalse(inbox(self.path)["giving"]["enabled"])
+        self.reply = journal
+        self.assertEqual((await self.send())["text"], "正文")
+        self.assertEqual(self.runtime.legacy.run_model.await_count, 1)
+        self.assertIn("共享日记", str(self.calls))
+        self.assertNotIn("gt_private", str(self.calls))
+        self.assertNotIn("gt_note", str(self.calls))
+        entries = diary(self.path)["items"]
+        self.assertEqual(len(entries), 2)
+        page, = [r for r in entries if r["id"] != human["id"]]
+        self.assertEqual((page["kind"],page["creator"],page["origin"]), ("diary","ai","api"))
+        self.assertEqual(page["title"], page["day"].replace("-", ".")+"｜哥哥的日记")
+        self.assertEqual(page["text"], "绒绒：\n\n"+PROSE+"\n\n——哥哥")
+        for k in ("home","note","timeline","shells","star"):
+            self.assertEqual(nest.read(self.path,k,"")["items"],[])
+        self.assertFalse(room.web(self.path)["entries"])
+        self.assertFalse(self.confirmations)
+        self.reply = lambda _: "下一轮"
+        await self.send()
+        for x in ("MY-OLD-DIARY", PROSE):
+            self.assertNotIn(x, str(self.calls)+str(self.events))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertNotIn("窗台上",str(db.execute("SELECT * FROM messages").fetchall()))
+        for op in ("edit", "view", "memo"):
+            with self.assertRaises(Error):
+                nest.save(self.path,dict(op=op,id=page["id"],rev=1))
+        with self.assertRaises(Error):
+            nest.save(self.path,new(k="f"*32, kind="diary", creator="ai"))
+        edit = dict(op="edit", id=human["id"], rev=1, day=human["day"], tag="日记", text="新的一页",title="",url="")
+        self.assertEqual(nest.save(self.path,edit)["item"]["text"], "新的一页")
+        nest.save(self.path,dict(op="delete",id=page["id"],rev=1))
+        self.assertEqual([item["id"] for item in diary(self.path)["items"]],[human["id"]])
+
+    async def test_shared_diary_inbox_and_private_can_coexist_and_block_copies(self):
+        switch(self.path)
+        self.reply = lambda p: f.frame(p, f.draft(), journal(p, body=frame(p)))
+        self.assertEqual((await self.send())["text"],"正文")
+        self.assertEqual(len(self.confirmations),1)
+        self.assertNotIn("窗台上", str(self.confirmations))
+        self.assertEqual(len(inbox(self.path)["items"]),1)
+        self.assertEqual(len(diary(self.path)["items"]),1)
+        self.assertEqual(len(room.web(self.path)["entries"]),1)
+        self.reply = lambda p: f.frame(p,f.draft(),journal(p,"今天 **only- alpha**。"))
+        await self.send()
+        self.assertEqual(len(diary(self.path)["items"]),1)
+        self.assertEqual(len(room.web(self.path)["entries"]),2)
+        self.assertEqual(len(self.confirmations),2)
+        self.assertNotIn(f.SECRET,str(diary(self.path)))
+        self.assertNotIn("窗台上",str(self.events)+str(self.calls))
+
+    async def test_diary_revocation_does_not_change_inbox_or_private(self):
+        switch(self.path)
+        def revoke(p):
+            toggle_diary(self.path,0,False)
+            toggle_diary(self.path,1,True)
+            return f.frame(p,f.draft(),journal(p,body=frame(p)))
+        self.reply = revoke
+        await self.send()
+        self.assertFalse(diary(self.path)["items"])
+        self.assertEqual(len(inbox(self.path)["items"]),1)
+        self.assertEqual(len(room.web(self.path)["entries"]),1)
+        with self.assertRaises(Error):
+            toggle_diary(self.path,0,False)
+        with self.assertRaises(Error):
+            toggle_diary(self.path,2,1)
+        toggle_diary(self.path,2,False)
+        self.reply = lambda p: "正文"
+        await self.send()
+        self.assertNotIn("gt_diary",str(self.calls[-1]))
+        self.assertIn("gt_note",str(self.calls[-1]))
+        self.assertIn("gt_private",str(self.calls[-1]))
+        nest.save(self.path,new(kind="diary"))
+        self.assertEqual(len(diary(self.path)["items"]),1)
+
+    async def test_diary_upgrade_and_replay_after_delete(self):
+        old = nest.save(self.path, new(kind="diary"))["item"]
+        with nest.connect(self.path, True) as db:
+            db.execute("DROP TABLE web_nest_diary")
+        # A normal sign-in loads the home view and upgrades an existing nest.
+        nest.read(self.path, "home", "")
+        self.assertEqual(diary(self.path)["items"], [old])
+        self.reply = journal
+        with patch.object(gifts, "insert", wraps=gifts.insert) as insert:
+            await self.send()
+        _,ticket,item,reply = insert.call_args.args
+        self.assertTrue(ticket.diary)
+        self.assertFalse(gifts.commit(ticket,item,reply))
+        self.assertEqual(len(diary(self.path)["items"]),2)
+        nest.save(self.path,dict(op="delete",id=ticket.key,rev=1))
+        self.assertFalse(gifts.commit(ticket,item,reply))
+        self.assertEqual(diary(self.path)["items"],[old])
+
+    async def test_diary_bad_command_and_cancel_keep_public_answer(self):
+        diary(self.path)
+        for reply in (lambda p:journal(p)[:-2], lambda p:journal(p,creator="ai"),
+                      lambda p:journal(p).replace('"gt_diary": "', '"gt_diary": "bad'),
+                      lambda p:journal(p).replace('"text":', '"text":"dup","text":')):
+            self.reply=reply
+            self.assertEqual((await self.send())["text"], "正文")
+        self.reply=journal
+        self.block=asyncio.Event()
+        mid,gid,task=await self.start()
+        await asyncio.wait_for(self.block.wait(),3)
+        self.assertEqual(self.runtime.status("s")["snapshot"]["text"],"正文")
+        await self.runtime.stop("s",gid)
+        await task
+        self.assertFalse(diary(self.path)["items"])
+        self.assertFalse(self.confirmations)
+        self.assertNotIn("gt-diary",str(self.events))
+
     async def test_wake_replay_revoke_and_changed_input(self):
         switch(self.path)
         self.reply=lambda p:"普通聊天"
@@ -283,6 +430,27 @@ class Native(unittest.IsolatedAsyncioTestCase):
     native_fixture = f.NativeTests.native_fixture
     start_web_chat = f.NativeTests.start_web_chat
     start_companion = f.NativeTests.start_companion
+
+    async def test_codex_shared_diary_never_enters_parent_history(self):
+        prompts=[]
+        def respond(request,n,reply):
+            p=str(request["input"])
+            prompts.append(p)
+            reply["phase"]="final_answer"
+            reply["content"][0]["text"]=journal(p) if n==1 else "下一回"
+            return reply
+        diary(self.relay)
+        foundation,_,send=await self.start_companion("diary-native",respond)
+        await send("请写一篇共享日记")
+        await send("明天见")
+        await foundation.close()
+        self.assertEqual(len(prompts),2)
+        self.assertNotIn("窗台上", str(prompts)+str(self.runtime.progress.turns))
+        self.assertNotIn("gt_private",str(prompts))
+        page,=diary(self.relay)["items"]
+        self.assertEqual(page["origin"],"codex")
+        self.assertIn(PROSE,page["text"])
+        self.assertFalse(inbox(self.relay)["items"])
 
     async def test_codex_notes_only_no_replay_or_history(self):
         prompts=[]
