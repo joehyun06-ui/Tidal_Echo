@@ -509,15 +509,18 @@ class NativePrivateRoom(unittest.IsolatedAsyncioTestCase):
         def respond(request, n, reply):
             requests.append(request)
             reply["phase"] = "final_answer"
-            reply["content"][0]["text"] = frame(str(request["input"]), draft()) if n == 1 else "public reply"
+            reply["content"][0]["text"] = frame(str(request["input"]), draft()) if n == 1 else ("SAVED" if n == 2 else "public reply")
             return reply
         from backend.tests import test_codex_image_deletion_native as fixture
         from backend.codex_generation_live_reliability import ReliableSharedCodexProviderFoundation
         self.enterContext(patch.object(fixture, "SharedCodexProviderFoundation", ReliableSharedCodexProviderFoundation))
         foundation, _, _, send = await self.start_web_chat("private-native", respond)
         await send("synthetic turn")
-        await send("next turn")
         self.assertEqual(len(requests), 2)
+        self.assertNotIn("synthetic turn", str(requests[1]))
+        await send("next turn")
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("SAVED", str(requests[2]))
         self.assertIn("私室写入回执：已保存", str(requests[1]["input"]))
         self.assertEqual(len(room.web(self.relay)["entries"]), 1)
         self.assertNotIn("ONLY-ALPHA", json.dumps(requests[1:]))
@@ -528,7 +531,7 @@ class NativePrivateRoom(unittest.IsolatedAsyncioTestCase):
 
 class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
     @patch.dict('os.environ', GUITING_INNER_TRACE='0')
-    async def test_api_writer_uses_reply_no_second_call_or_history_leak(self):
+    async def test_api_writer_has_one_isolated_receipt_and_no_history_leak(self):
         from backend import api_web_generation as api
         import httpx
         td = tempfile.TemporaryDirectory()
@@ -542,7 +545,7 @@ class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
             requests.append(json.loads(req.content))
             answer = frame(str(requests[-1]["messages"]), draft()) if len(requests)==1 else "public reply"
             return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":answer}}]})
-        writer = AsyncMock(side_effect=AssertionError("unexpected model call"))
+        writer = AsyncMock(return_value=dict(outcome="success",text="SAVED"))
         legacy = SimpleNamespace(RELAY_DB=path, STREAM_OUTPUT=False, PERSONA='fixture', LOOP_ASSISTANT_MAX_CHARS=16384,
             LOOP_MODEL_TOTAL_TIMEOUT_SECONDS=4, _uses_responses_api=lambda r:False,
             main_chain=lambda:[dict(model="demo",url="https://local.invalid",key="synthetic")],
@@ -558,7 +561,10 @@ class ApiPrivateRoom(unittest.IsolatedAsyncioTestCase):
             await runtime.ingest({"api_session":"session","id":m["id"],"text":text})
             await runtime.tasks[m["id"]]
             self.assertEqual(runtime.store.get("session", m["id"])["status"],"completed")
-        writer.assert_not_awaited()
+            writer.assert_awaited_once()
+        self.assertEqual(writer.await_args.kwargs["selected_route"]["model"], "demo")
+        self.assertEqual(writer.await_args.args[0][-1]["content"], "本轮私室写入回执：已保存。")
+        self.assertNotIn("ONLY-ALPHA", str(writer.await_args))
         self.assertIn("私室写入回执：已保存", str(requests[1]))
         self.assertEqual(len(room.web(path)["entries"]), 1)
         self.assertEqual(len(requests),2)

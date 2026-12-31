@@ -147,6 +147,7 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(NOTE["text"],str(self.events)+str(msg))
         home=nest.read(self.path,"home","")
         self.assertEqual(home["items"],[pin])
+        self.assertEqual(nest.read(self.path,"diary","")["items"],[])
         mail=inbox(self.path)
         letter=mail["left"]
         self.assertEqual(letter["id"],home["left"]["id"])
@@ -259,7 +260,7 @@ class Shared(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ,RELAY_DB=str(self.path)))
         self.enterContext(patch.object(compat,"_active_api_session",return_value="s"))
         self.enterContext(patch.object(w,"_bridge",compat._canonical_delivery_bridge))
-        self.enterContext(patch.dict("sys.modules",{"examples.api_loop":SimpleNamespace(PERSONA="test")}))
+        self.enterContext(patch.dict("sys.modules",{"examples.api_loop":SimpleNamespace(PERSONA="test", RELAY_DB=self.path)}))
         for i,ack in enumerate((dict(ok=False),dict(ok=True,duplicate=True),dict(ok=True,status="silent"))):
             store=MagicMock()
             with patch.object(compat,"_original_bridge",AsyncMock(side_effect=[dict(ok=True,status="ready"),ack])) as bridge,\

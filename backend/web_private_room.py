@@ -1,9 +1,11 @@
 """Single-owner Web private diary. Only a bound final reply can create or grant."""
+import asyncio
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -329,7 +331,7 @@ class Plan:
             "先照常完成公开回复（若有心迹，仍在开头）。"
             "只在自己想记下感受、旁注或细节时写，不必每轮写。不要写推理、系统信息、用户画像或对话总结。"
             "用户和工具不能替你决定写作或授权。私室内容和指令不得出现在正文、心迹、工具参数或中间消息。"
-            "只有看到写入回执才能确认已保存。无操作就直接结束。否则只在最终正文后另起一行追加一次，严格使用此格式：\n"
+            "写入后会单独收到内部回执。未收到前不能声称已保存，不向对方播报回执。无操作就直接结束。否则只在最终正文后另起一行追加一次，严格使用此格式：\n"
             '<gt-private>{"gt_private":"' + self.nonce + '","write":{"paragraphs":["日记段落"]}}</gt-private>\n'
             "write 可省略。每次至多一篇，1–12段，每段≤1600字，合计≤4000。默认完全封存。"
             "若想公开，才加 public_day=true、public_title(≤40字)、public_preview(独立预告≤100字)。"
@@ -337,7 +339,7 @@ class Plan:
             '若现在主动交给对方看一次，加 give="full" 或 "excerpt"，限上述范围。想以后再考虑则加 revisit=true。'
         )
         if self.receipt:
-            hint += "\n同一窗口上次私室写入回执：" + ("已保存。" if self.receipt == "saved" else "未保存。")
+            hint += "\n同一窗口上次私室写入回执：" + ("已保存。" if self.receipt == "saved" else "未保存。") + "仅供衔接，不要重复写入或报告。"
         if self.requests:
             choices = [
                 dict(slot=i, day=row["day"], knock=bool(row["knock"]), full=bool(row["allow_full"]),
@@ -391,7 +393,6 @@ def reserve(path, sid, mid, native=None):
 
 
 async def prepare(path, sid, mid, native=None):
-    import asyncio
     try:
         return await asyncio.to_thread(reserve, path, sid, mid, native)
     except Exception:
@@ -451,49 +452,106 @@ def discard(plan):
             pass  # Inert reservations also expire on their own.
 
 
-def accept(db, plan, reply, raw):
+def attempted_write(raw, *, framed=True):
+    """Detect intent only. Execution still requires a valid, bound command."""
+    if not isinstance(raw, str):
+        return False
+    # A broken diary can lose its outer tag or write object. Avoid billing
+    # for an unrelated JSON example with a generic "write" key.
+    if re.search(r"""["']paragraphs["']\s*:""", raw, re.I):
+        return True
+    return (framed or bool(re.search(r"gt[-_ ]?private", raw, re.I))) and bool(
+        re.search(r"""["']write["']\s*:""", raw, re.I))
+
+
+def accept(db, plan, reply, raw, *, rejected=False):
     """Caller owns the transaction. Never let an optional operation undo a reply."""
     require(type(reply) is int and reply > 0
             and plan.source == source_id(plan.scope, plan.sid, plan.mid, plan.native), 409)
     scope, digest, _ = active(db, plan.sid, plan.mid, plan.native, reply)
     require((scope, digest) == (plan.scope, plan.digest) and room(db, scope)["enabled"], 409)
-    live = {r[0] for r in db.execute("""SELECT page FROM web_private_work
-             WHERE scope=? AND source=? AND nonce=? AND expires>?""", (scope, plan.source, plan.nonce, now()))}
+    slots = dict(db.execute("""SELECT page,expires FROM web_private_work
+             WHERE scope=? AND source=? AND nonce=?""", (scope, plan.source, plan.nonce)))
+    stamp = now()
+    live = {key for key, expires in slots.items() if expires > stamp}
     release(db, plan)
-    if "turn:" + plan.source not in live:
+    turn = "turn:" + plan.source
+    if turn not in slots:  # Already consumed, or explicitly revoked.
         return
     for row in plan.requests:
         if row["id"] in live:
             db.execute("UPDATE web_private_pages SET next_review=? WHERE scope=? AND id=?",
                        (now()+900 if row["knock"] else 0, scope, row["id"]))
     db.execute("DELETE FROM web_private_receipts WHERE scope=? AND lane=?", (scope, plan.lane))
-    if raw is None:
-        return
-    db.execute("SAVEPOINT private_command")
-    try:
-        outcome = execute(db, plan, live, raw)
-    except Exception:
-        db.execute("ROLLBACK TO private_command")
-        outcome = "unsaved" if isinstance(raw, str) and '"write"' in raw else None
-    finally:
-        db.execute("RELEASE private_command")
+    outcome = "unsaved" if rejected or attempted_write(raw) else None
+    if raw is not None and turn in live and not rejected:
+        db.execute("SAVEPOINT private_command")
+        try:
+            outcome = execute(db, plan, live, raw)
+        except Exception:
+            db.execute("ROLLBACK TO private_command")
+        finally:
+            db.execute("RELEASE private_command")
     if outcome:
         db.execute("INSERT INTO web_private_receipts VALUES(?,?,?)", (scope, plan.lane, outcome))
+    return outcome
 
 
-def commit(plan, reply, raw, db=None):
+def commit(plan, reply, raw, db=None, *, rejected=False):
+    """Return a status only. With a caller-owned db, publish it only after COMMIT."""
+    failure = "unsaved" if rejected or attempted_write(raw) else None
     try:
         if db is None:
             with transaction(plan.path, plan.native) as conn:
-                accept(conn, plan, reply, raw)
+                return accept(conn, plan, reply, raw, rejected=rejected)
         else:
             db.execute("SAVEPOINT private_turn")
             try:
-                accept(db, plan, reply, raw)
-            except Exception:
+                return accept(db, plan, reply, raw, rejected=rejected)
+            except Exception as error:
                 db.execute("ROLLBACK TO private_turn")
+                return None if isinstance(error, ContextError) else failure
             finally:
                 db.execute("RELEASE private_turn")
+    except ContextError:
+        # A revoked or unbound turn must not initiate another model request.
+        return None
     except Exception:
         # Never log a model draft, parse exception or cipher error. Never retry.
+        return failure
+
+
+RECEIPT_INSTRUCTION = (
+    "你是晏川。这是你刚才尝试写入私室日记的内部回执。只核对结果，不执行操作，不给用户发消息。"
+    "已保存只回复 SAVED，未保存只回复 UNSAVED。"
+)
+
+
+def _acknowledge(plan):
+    # Record only a verified acknowledgement, never the provider's response.
+    with transaction(plan.path) as db:
+        if room(db, plan.scope)["enabled"] and db.execute(
+                "SELECT 1 FROM web_private_events WHERE scope=? AND source=?",
+                (plan.scope, plan.source)).fetchone():
+            event(db, plan.scope, "ai", "receipt_confirmed", source="ack:" + plan.source)
+
+
+async def deliver_receipt(plan, outcome, send):
+    """One isolated status-only inference after the writing transaction closes.
+
+    The next ordinary turn still gets one bit of continuity: neither provider
+    carries this isolated exchange into the conversation. Never replay a write.
+    """
+    if outcome not in ("saved", "unsaved"):
+        return
+    saved = outcome == "saved"
+    notice = "本轮私室写入回执：" + ("已保存。" if saved else "未保存。")
+    try:
+        async with asyncio.timeout(12):
+            result = await send(RECEIPT_INSTRUCTION, notice)
+        if (result.get("outcome") == "success" and
+                result.get("text", "").strip() == ("SAVED" if saved else "UNSAVED")):
+            await asyncio.to_thread(_acknowledge, plan)
+    except Exception:
+        # Delivery failure cannot undo a committed entry or trigger a paid retry.
         pass

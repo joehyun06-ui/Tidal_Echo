@@ -153,6 +153,7 @@ class Joint:
     facts: tuple | None = None
     night: web_overnight.Turn | None = None
     pick: tuple | None = None
+    write_attempt: bool = False
 
     @property
     def muted(self):
@@ -262,6 +263,11 @@ class Joint:
         if self.book and self.book.writing:
             raw = self.book.frame(raw, self.guard)
         safe, self.candidate = project(raw, notes=notes, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, lives=lives, wakes=wakes, sounds=sounds, songs=songs, living=facts, picks=picks)
+        # Retain one bit even if the suffix was truncated or a privacy guard
+        # drops the command. Never keep a rejected draft for a second attempt.
+        if isinstance(self.plan, room.Plan):
+            suffix = raw[len(safe):]
+            self.write_attempt = room.attempted_write(suffix, framed=self.candidate is not None)
         self.pick = self.night.parse(picks[0]) if self.night and len(picks)==1 else None
         self.decision = self.chat.parse(chats[0]) if self.chat and len(chats)==1 else None
         if self.muted or self.decision == "禁言":
@@ -392,8 +398,11 @@ class Joint:
         candidate, self.candidate = self.candidate, None
         shared, self.shared = self.shared, None
         action, self.action = self.action, None
+        outcome = None
         if isinstance(self.plan, room.Plan):
-            room.commit(self.plan, reply, candidate, db)
+            rejected = self.write_attempt and candidate is None
+            self.write_attempt = False
+            outcome = room.commit(self.plan, reply, candidate, db, rejected=rejected)
         if self.offer and shared:
             gifts.commit(self.offer, shared, reply, db)
         if self.pending and action:
@@ -404,6 +413,7 @@ class Joint:
         keep, self.keep = self.keep, None
         if self.bubble and keep:
             bubbles.commit(self.bubble, keep, reply, db)
+        return outcome
 
 
 async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=None):

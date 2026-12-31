@@ -9,7 +9,7 @@ from .web_session_fork import ForkError
 
 
 async def generate(runtime, sid, request_id, instruction, passage, *, owned_session=None, wake=False,
-                   wake_active=None):
+                   wake_active=None, receipt=False):
     foundation = runtime.foundation
     if not runtime.generation_enabled:
         raise ForkError("rewrite_unavailable", 503)
@@ -40,17 +40,20 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
         protocol = CodexGenerationProtocol(foundation.generation.config, CodexGenerationHardeningTransport(scope))
         reader = None
         try:
-            if wake:
+            if receipt and (owned_session is None or wake):
+                raise ForkError("rewrite_provider_unavailable")
+            if wake or receipt:
                 from .codex_generation_protocol import ModelSelection
                 selection = ModelSelection(pin["model"], pin["reasoning_effort"], pin["model_provider"])
+            else:
+                selection = await protocol.qualify(pin["model"], pin["reasoning_effort"])
+            if wake:
                 manager = getattr(runtime, "chat_mcp", None)
                 if manager and callable(wake_active) and manager.wake_reader is None:
                     from .engawa_wake import NativeReader
                     reader = NativeReader(wake_active)
                     protocol.install_chat_mcp(reader)
                     manager.wake_reader = reader
-            else:
-                selection = await protocol.qualify(pin["model"], pin["reasoning_effort"])
             thread = await protocol.start_thread(api_session=sid, attempt_id=request_id, persona=instruction,
                                                  selection=selection, ephemeral=True)
             if thread.model_provider != pin["model_provider"]:
@@ -90,7 +93,7 @@ async def generate(runtime, sid, request_id, instruction, passage, *, owned_sess
             except TimeoutError:
                 pass
             finally:
-                if wake and thread and getattr(runtime, "progress", None):
+                if (wake or receipt) and thread and getattr(runtime, "progress", None):
                     for key in tuple(runtime.progress.turns):
                         if key[0] == thread.thread_id:
                             runtime.progress.turns.pop(key, None)

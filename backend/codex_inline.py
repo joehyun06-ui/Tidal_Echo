@@ -182,7 +182,18 @@ async def _terminal(worker, job, session, inline, question, images):
     await worker.protocol.append_exchange(session["thread_id"], question, answer, image_content=images)
     store.mark_completed(worker.store_path, job_id=job["id"], assistant_message_id=receipt)
     if status == "completed" and isinstance(inline, Joint) and not worker.chat_mcp.stopping:
-        await asyncio.to_thread(inline.commit, receipt)
+        outcome = await asyncio.to_thread(inline.commit, receipt)
+        if outcome:
+            from .web_private_room import deliver_receipt
+            from .web_codex_rewrite import generate
+
+            async def confirm(instruction, notice):
+                # Use a fresh tool-free thread. Neither the original draft nor
+                # the acknowledgement may enter the durable parent thread.
+                return await generate(worker.runtime, inline.sid, f"ack-{inline.mid}",
+                                      instruction, notice, owned_session=session, receipt=True)
+
+            await deliver_receipt(inline.plan, outcome, confirm)
 
 
 async def dispatch(worker, job_id, session, text, persona, inline):

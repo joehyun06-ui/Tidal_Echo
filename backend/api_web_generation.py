@@ -368,7 +368,7 @@ class Store:
             conn.execute("UPDATE api_web_generations SET status=?,ended_at=?,reply_id=?,error=?,upstream_unknown=max(upstream_unknown,?) WHERE message_id=?", (status, now, reply_id, error, int(unknown), mid))
 
             if diary and reply_id and row["status"] == "running" and status == "completed":
-                diary.commit(reply_id, conn)
+                return diary.commit(reply_id, conn)
 
     def notification(self, sid, mid):
         with self.db() as conn:
@@ -519,6 +519,7 @@ class ApiWebRuntime:
         from .trace_inline import Inline, public_reply, split
         from .private_inline import Joint, project, prepare
         inline = diary = None
+        receipt_route = outcome = None
         raw_stream = ''
         partial = ''
         correction = self.corrections[mid] = Correction()
@@ -545,10 +546,14 @@ class ApiWebRuntime:
             await publish(chunk)
 
         def on_tool_route(route):
+            nonlocal receipt_route
+            receipt_route = dict(route)
             correction.route = None
             self.store.route(mid, route.get("model"))
 
         def on_plain_route(route):
+            nonlocal receipt_route
+            receipt_route = dict(route)
             correction.route = dict(route)
             self.store.route(mid, route.get("model"))
 
@@ -658,7 +663,7 @@ class ApiWebRuntime:
                             answer = partial
                     if not success:
                         api.pop("reply_cost", None)
-                    self.store.finish(sid, mid, status="completed" if success else "failed",
+                    outcome = self.store.finish(sid, mid, status="completed" if success else "failed",
                         text=answer, api=api, diary=diary, turn=turn,
                         evidence={**evidence, "corrections": len(correction.directions)},
                         error=None if success else (out.get("error") if out.get("error") in {"api_mcp_incomplete", "api_mcp_unavailable"} else "api_provider_incomplete"),
@@ -667,7 +672,22 @@ class ApiWebRuntime:
             job = self.store.get(sid, mid)
             if job and job["reply_id"]:
                 # Persistence is authoritative. Failed/lost fan-out is repaired by history GET, never inference.
-                await self.legacy.relay_out({"type": "reply", "source": "api_generation", "provider": "api", "channel": "web", "api_session": sid, "generation_id": gid})
+                notify = self.legacy.relay_out({"type": "reply", "source": "api_generation", "provider": "api", "channel": "web", "api_session": sid, "generation_id": gid})
+                if outcome and receipt_route and not self.closing:
+                    from .web_private_room import deliver_receipt
+
+                    async def confirm(instruction, notice):
+                        # Follow the route that actually produced the answer, even
+                        # after fallback or a tool round. No history or MCP tools.
+                        with capture_scope(self.usage_collector, sid, f"ack-{mid}"):
+                            return await self.legacy.run_model(
+                                [{"role": "system", "content": instruction}, {"role": "user", "content": notice}],
+                                session_id=sid, selected_route=receipt_route, allow_fallback=False,
+                                emit_stream=False, max_tokens=128, rewrite=True)
+
+                    await asyncio.gather(notify, deliver_receipt(diary.plan, outcome, confirm), return_exceptions=True)
+                else:
+                    await notify
         except Exception:
             self.store.finish(sid, mid, status="failed", error="api_generation_unavailable", unknown=True)
         finally:
