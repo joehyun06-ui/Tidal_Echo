@@ -88,6 +88,8 @@ def _replay(rows, mid):
             continue
         if row["direction"] not in ("in", "out"):
             raise ForkError("codex_fork_history_unavailable")
+        if meta.get("web_correction"):
+            row = {**row, "text": meta["web_correction"]["text"]}
         units.append((row, None, binding))
     return bindings, (None, units)
 

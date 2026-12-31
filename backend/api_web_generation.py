@@ -29,7 +29,7 @@ def stamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
 
 
-def _web_history_content(sid, upload_dir, evidence):
+def _web_history_content(sid, upload_dir, evidence, corrections=None):
     """Only read images referenced by the selected, non-deleted local history.
 
     Reserve a separate four-image budget for history. Never split one question's
@@ -49,6 +49,9 @@ def _web_history_content(sid, upload_dir, evidence):
                 or not (meta.get("source") == "web_fork" or
                         (meta.get("source") == "relay" and meta.get("channel") == "web"))):
             return text
+        if corrections:
+            from .web_message_correction import with_note
+            text = with_note(text, corrections.get(row["id"]))
         attachments = meta.get("attachments")
         if not isinstance(attachments, list) or not any(
                 isinstance(item, dict) and item.get("kind") == "image" for item in attachments):
@@ -91,7 +94,9 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
     from .web_elsewhere import PERSONA
     _, meta = read_web_message(legacy.RELAY_DB, canonical_message_id=mid, api_session=sid)
     world = (meta.get("web_context_v1") or {}).get("world")
-    history = _web_history_content(sid, upload_dir, evidence)
+    from .web_message_correction import notes, with_note
+    corrections = notes(legacy.RELAY_DB, sid, mid)
+    history = _web_history_content(sid, upload_dir, evidence, corrections)
     if world and hasattr(legacy, "build_messages"):
         messages = legacy.build_messages(text, before_id=mid, session_id=sid, history_content=history)
     else:
@@ -100,8 +105,9 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
         messages = [{"role": "system", "content": PERSONA}] + [
             item for item in messages if item["role"] in ("user", "assistant")]
 
+    current = with_note(text, corrections.get(mid))
     if isinstance(value, ImageMessageInput):
-        parts = [{'type':'text','text':text}] if text else []
+        parts = [{'type':'text','text':current}] if current else []
         for image in value.images:
             fd = os.open(image.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as handle:
@@ -113,6 +119,8 @@ def input_messages(legacy, sid, mid, text, *, evidence=None):
                 raise ApiGenerationError('api_image_unavailable')
             parts.append({'type':'image_url','image_url':{'url':f'data:{image.mime};base64,'+base64.b64encode(data).decode('ascii')}})
         messages[-1] = {'role':'user','content':parts}
+    elif current != text:
+        messages[-1] = {'role':'user','content':current}
     fixed, tail = prompt_parts(meta, legacy.RELAY_DB)
     # Questions about voice delivery are text-only, but still need the app
     # capability to answer accurately. Leave frozen prompts and history intact.

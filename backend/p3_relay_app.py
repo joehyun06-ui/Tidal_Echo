@@ -508,6 +508,26 @@ async def app_message_delete_plan(session_id: str, message_id: int, request: Req
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/app/sessions/{session_id}/messages/{message_id}/correct")
+async def app_correct_message(session_id: str, message_id: int, request: Request):
+    from .web_message_correction import parse, ForkError
+    path = _message_delete_path(session_id, message_id, request)
+    raw = bytearray()
+    async for part in request.stream():
+        if len(raw) + len(part) > 65536:
+            raise HTTPException(status_code=413, detail="message_correct_invalid")
+        raw.extend(part)
+    try:
+        text, revision = parse(json.loads(raw))
+    except (ForkError, ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="message_correct_invalid") from None
+    result = await _message_delete_proxy(f"{path}/correct", method="POST", body=dict(text=text, revision=revision))
+    if result != dict(ok=True, api_session=session_id, message_id=message_id, text=text, revision=revision+1):
+        raise HTTPException(status_code=502, detail="message_correct_unavailable")
+    await relay_app.broadcast(relay_app.app_subs, {"type": "message_corrected", **result})
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/app/sessions/{session_id}/messages/{message_id}/recall")
 async def app_recall_message(session_id: str, message_id: int, request: Request):
     path = _message_delete_path(session_id, message_id, request)

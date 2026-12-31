@@ -101,7 +101,8 @@ def _branch_draft(question, body):
     if attachments:
         # An older client can only restore the text portion of a draft.
         raise ForkError("fork_attachment_resend_unavailable")
-    return {"draft": question["text"]}
+    correction = json.loads(question["meta"]).get("web_correction")
+    return {"draft": correction["text"] if correction else question["text"]}
 
 
 def _prefix(conn, store_path, session_id, body, *, edit_version=False):
@@ -558,6 +559,10 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                             if binding.startswith(("wake:", "replay:wake:")):
                                 meta.update(autonomous=True,wake_provider="codex")
                             source_meta = json.loads(row["meta"])
+                            if source_meta.get("web_correction"):
+                                # A fork may end before its first corrected turn. The
+                                # new branch carries a local copy with no parent ID.
+                                meta["web_correction"] = {**source_meta["web_correction"], "after_id": 0}
                             if source_meta.get("web_recalled") is True:
                                 meta["web_recalled"] = True
                             if voice.is_voice(row, source_meta):

@@ -97,6 +97,20 @@ class CodexRecall(unittest.IsolatedAsyncioTestCase):
         return await recall.recall_codex(self.authority, self.relay, "source", mid,
                                          {"confirm":True}, runtime=self.runtime, lock=RLock())
 
+    async def test_corrections_are_visible_on_rebuild_and_removed_on_source_recall(self):
+        from backend.web_message_correction import correct, notes
+        with sqlite3.connect(self.relay) as db:
+            db.execute("""UPDATE messages SET meta=json_set(meta,'$.channel','web','$.source','relay')
+                          WHERE id IN (1,3)""")
+        for mid, text in ((1,"first fixed"), (3,"withdrawn typo")):
+            correct(self.authority, self.relay, "source", mid, {"text":text,"revision":0}, "codex", self.runtime)
+        self.assertFalse(self.calls)
+        await self.withdraw()
+        self.assertEqual(self.restored[0][1], [("first fixed",None), (None,"answer1"),
+                          (None,"answer2"), ("later",None), (None,"answer3")])
+        self.assertNotIn("withdrawn typo", str(self.rows("source")))
+        self.assertFalse(notes(self.relay,"source",6))
+
     async def test_single_selection_legacy_table_and_branch_after_recall(self):
         with sqlite3.connect(self.relay) as db:
             db.execute("""CREATE TABLE web_message_recalls(session_id TEXT NOT NULL, message_id INTEGER NOT NULL,

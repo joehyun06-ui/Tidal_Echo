@@ -37,6 +37,10 @@ def _snapshot(conn, sid, mid):
     reference = f"【本轮上下文】沿用上方设置#{value['revision']}。"
     if resident:
         reference += "沿用常驻核心设定，按需资料仅以本轮提供的为准。"
+    from .web_message_correction import notes
+    notice = notes(conn, sid, mid).get(mid)
+    if notice:
+        tail = (tail + "\n" + notice).strip()
     return fixed, tail + BOUNDARY + row["text"], reference
 
 

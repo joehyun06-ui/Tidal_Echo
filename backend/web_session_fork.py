@@ -142,7 +142,7 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             for row in rows:
                 original = json.loads(row["meta"])
                 meta = {"api_session": target, "source": "web_fork", "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
-                text, ts = row["text"], row["ts"]
+                text, ts = (original.get("web_correction") or {}).get("text", row["text"]), row["ts"]
                 if rewritten_reply is not None and row["id"] == message_id:
                     text, ts = rewritten_reply["text"], new["created_at"]
                     meta = {"api_session": target, "source": "web_rewrite",

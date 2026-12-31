@@ -371,6 +371,35 @@ class P3SessionDeleteRelayTests(NoNetworkMixin, unittest.IsolatedAsyncioTestCase
         self.addCleanup(sys.modules.pop, "backend.p3_relay_app", None)
         self.addCleanup(sys.modules.pop, "backend.legacy_chat_bridge_app", None)
 
+    async def test_correction_validates_scope_and_only_projects_visible_text(self):
+        relay = self.module.relay_app
+        path = "/app/sessions/api-test/messages/7/correct"
+        body = {"revision":0,"text":"更正内容"}
+        result = dict(ok=True, api_session="api-test", message_id=7, text=body["text"], revision=1)
+        self.assertEqual((await request(self.module,"POST",path,json=body)).status_code,401)
+        headers = {"Authorization":"Bearer test-relay-secret"}
+        with mock.patch.object(relay,"_API_GENERATION_CONTROLS_INSTALLED",True,create=True), \
+             mock.patch.object(relay,"brain_target",return_value="loop"), \
+             mock.patch.object(relay,"loop_json",return_value=result) as proxy, \
+             mock.patch.object(relay,"broadcast",new_callable=mock.AsyncMock) as publish:
+            invalid = await request(self.module,"POST",path,json={**body,"id":1},headers=headers)
+            self.assertEqual(invalid.status_code,400)
+            proxy.assert_not_called()
+            response = await request(self.module,"POST",path,json=body,headers=headers)
+            self.assertEqual(response.json(),result)
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            proxy.assert_called_once_with("/loop/sessions/api-test/messages/7/correct",method="POST",body=body)
+            publish.assert_awaited_once_with(relay.app_subs,dict(type="message_corrected",**result))
+            proxy.return_value = {**result,"api_session":"other"}
+            self.assertEqual((await request(self.module,"POST",path,json=body,headers=headers)).status_code,502)
+            self.assertEqual(publish.await_count,1)
+        raw = dict(id=7,ts="t",direction="in",kind="user",text="旧文字",
+                   meta=dict(api_session="api-test",web_correction=dict(text=body["text"],revision=1,after_id=9)))
+        shown = relay.app_payload(raw)
+        self.assertEqual(shown["text"],body["text"])
+        self.assertEqual(shown["meta"],dict(api_session="api-test",correction_revision=1))
+        self.assertEqual(raw["text"],"旧文字")
+
     async def test_delete_route_requires_existing_relay_auth(self):
         response = await request(self.module, "DELETE", "/app/sessions/api-test")
         self.assertEqual(response.status_code, 401)

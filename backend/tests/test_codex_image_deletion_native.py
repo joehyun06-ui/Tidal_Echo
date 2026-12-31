@@ -224,6 +224,29 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('沿用常驻' in latest, n in (2,3,4))
             self.assertEqual('读书资料' in latest, '共读' in text)
 
+    async def test_correct_typo_resumes_thread_and_injects_only_on_next_web_turn(self):
+        from backend.web_message_correction import correct
+        from types import SimpleNamespace
+        sid = "typo-fixture"
+        _, _, observed, dispatch = await self.start_web_chat(sid)
+        authority = SimpleNamespace(row_for_session=lambda key: {"provider":"codex"} if key == sid else None)
+        mid = await dispatch("周五见")
+        thread = store.get_session(self.db, sid)["thread_id"]
+        async with self.runtime.foundation.activity_gate.control():
+            for index, text in enumerate(("周六见", "改成周日见")):
+                correct(authority, self.relay, sid, mid, dict(text=text, revision=index), "codex", self.runtime)
+        self.assertEqual(len(observed), 1)
+        await dispatch("几点见？")
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(store.get_session(self.db, sid)["thread_id"], thread)
+        latest = observed[-1][-1][1][0][1]
+        self.assertIn("改成周日见", latest)
+        self.assertNotIn("周六见", latest)
+        self.assertTrue(latest.endswith("几点见？"))
+        await dispatch("好呀")
+        self.assertNotIn("改成周日见", observed[-1][-1][1][0][1])
+        self.assertEqual(store.get_session(self.db, sid)["thread_id"], thread)
+
     async def test_resumed_web_context_reuses_only_recent_matching_settings(self):
         from backend import web_session_context as ctx
         from backend.web_context_budget import CodexBudgetObserver, NOTIFICATIONS

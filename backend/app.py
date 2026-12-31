@@ -840,6 +840,12 @@ def _summary_meta(meta: dict) -> dict:
 def app_payload(msg: dict) -> dict:
     """Shape the PWA renders: from = 'human' | 'ai', plus kind for styling."""
     text, meta = msg["text"], msg["meta"]
+    if isinstance(meta, dict) and "web_correction" in meta:
+        meta = dict(meta)
+        correction = meta.pop("web_correction")
+        if msg["direction"] == "in" and msg["kind"] == "user" and not meta.get("web_recalled"):
+            text = correction["text"]
+            meta["correction_revision"] = correction["revision"]
     hidden = {"pending_eligible", "time_sense", "_time_request"}
     if isinstance(meta, dict) and not hidden.isdisjoint(meta):
         meta = {k:v for k,v in meta.items() if k not in hidden}
@@ -3157,11 +3163,14 @@ async def app_history(request: Request, since: int = 0, limit: int = 200, sessio
         deletion = state(conn, sid)
         from .web_message_recall import ids as recalled_ids
         recalled = recalled_ids(conn, sid)
+        from .web_message_correction import changes
+        corrections = changes(conn, sid, since) if since else []
         from .chat_choices import history_status
         choices = history_status(conn, sid)
         from .web_public_process import trace_outcomes
         trace_outcomes(conn, sid, rows)
     return {"messages": [app_payload(m) for m in rows], **choices, **({"message_recalls": recalled} if recalled else {}),
+            **({"message_corrections": corrections} if corrections else {}),
             **({"message_deletion": deletion} if deletion else {})}
 
 

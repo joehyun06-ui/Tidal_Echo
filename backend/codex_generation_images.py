@@ -199,6 +199,10 @@ def load_image_web_message(
             background = prompt(meta, relay_db)
         except ContextError:
             raise CodexCanaryIngressError("codex_canary_input_contract_changed") from None
+        from .web_message_correction import notes
+        notice = notes(relay_db, api_session, canonical_message_id).get(canonical_message_id)
+        if notice:
+            background = (background + "\n" + notice).strip()
         if background:
             text = background + "\n\n【当前用户消息】\n" + text
     value = ImageMessageInput(text, tuple(image for image, _ in _image_uploads(attachments, upload_dir))) if attachments else text
