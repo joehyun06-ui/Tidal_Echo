@@ -259,6 +259,9 @@ def finalize_documents(conn, sid, text, meta):
     Two devices can otherwise prepare snapshots concurrently against the same
     last message. Nothing is consumed by an uncommitted input or a replay.
     """
+    if "_quote_id" in meta:
+        from .web_message_quote import admit as admit_quote
+        meta = admit_quote(conn, sid, meta)
     if "_keepsake" in meta:
         from .web_keepsakes import admit as admit_citation
         meta = admit_citation(conn, sid, text, meta)

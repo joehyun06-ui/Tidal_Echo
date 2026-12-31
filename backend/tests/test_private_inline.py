@@ -3,6 +3,9 @@ import asyncio
 from contextlib import closing
 import json
 import os
+import re
+from fastapi import HTTPException
+from backend import web_message_quote as quotes
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -20,6 +23,11 @@ HEART = '<gt-heart>{"voice":"我把那一刻的光收进掌心。","summary":"�
 SECRET = "ONLY-ALPHA"
 
 
+def with_quote(prompt, slot=1):
+    nonce, = re.findall(r'"gt_quote":"([0-9a-f]{16})"', prompt)
+    return '正文\n<gt-quote>' + json.dumps(dict(gt_quote=nonce, slot=slot)) + '</gt-quote>'
+
+
 class Projection(unittest.TestCase):
     def test_native_every_delta_and_bad_frames(self):
         progress = ReplyProgress()
@@ -28,7 +36,8 @@ class Projection(unittest.TestCase):
                    api_session="session", generation_id="gen", canonical_message_id=1, created_at="now")
         base = dict(threadId="child", turnId="turn")
         candidate = json.dumps(draft())
-        for suffix in ("<gt-private>"+candidate+"</gt-private>", "<gt-private>"+candidate,
+        for suffix in ('<gt-quote>{"gt_quote":"abc","slot":1}</gt-quote>',
+                       '<gt-quote>{"gt_quote":"abc","slot":', "<gt-private>"+candidate+"</gt-private>", "<gt-private>"+candidate,
                        "<GT-PRIVATE >"+candidate, "</gt-private>"+candidate,
                        "&lt;gt-private&gt;"+candidate, candidate, '{"paragraphs":["ONLY-ALPHA"]}'):
             raw = HEART + "正文\n" + suffix
@@ -95,7 +104,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, sid="s"):
         snap = context.snapshot(self.path, sid, "Asia/Singapore")
         msg = self.runtime.store.accept(sid, "有点想你", dict(api_session=sid,channel="web",
-                                  source="relay",web_context_v1=snap))
+                                  source="relay",web_context_v1=snap, **getattr(self, "quote_meta", {})))
         ack = await self.runtime.ingest(dict(id=msg["id"], session_id=sid, text=msg["text"]))
         return msg["id"], ack["generation_id"], self.runtime.tasks[msg["id"]]
 
@@ -113,6 +122,46 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(SECRET, str(self.calls) + str(self.confirmations))
         for marker in ("SAVED", "私室写入回执"):
             self.assertNotIn(marker, str(self.events) + dump)
+
+    async def test_bidirectional_quotes_and_private_receipt(self):
+        self.reply = lambda _: "给你的一朵花"
+        first = await self.send()
+        self.quote_meta = dict(web_quote_enabled=True, _quote_id=first["id"])
+        self.reply = lambda p: frame(p, draft(), with_quote(p))
+        second = await self.send()
+        self.assertIn("【用户引用的消息】", str(self.calls[-1]))
+        self.assertIn("给你的一朵花", str(self.calls[-1]))
+        self.assertEqual(second["text"], "正文")
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = [(i, json.loads(m)) for i,m in db.execute("SELECT id,meta FROM messages ORDER BY id")]
+            self.assertEqual(rows[-2][1]["web_quote_id"], first["id"])
+            self.assertNotIn("_quote_id", rows[-2][1])
+            self.assertEqual(rows[-1][1]["web_quote_id"], rows[-2][0])
+            self.assertNotIn("gt-quote", str(self.events)+"".join(db.iterdump()))
+        self.assertEqual(len(self.confirmations), 1)
+        self.assert_clean()
+
+    async def test_quote_visibility_and_forged_slot(self):
+        self.reply = lambda _: "一段原文"
+        first = await self.send()
+        for sid,target in (("other", first["id"]), ("s", True), ("s", 9999)):
+            self.quote_meta = dict(web_quote_enabled=True, _quote_id=target)
+            with self.assertRaises(HTTPException) as e:
+                await self.start(sid)
+            self.assertEqual(e.exception.status_code, 409)
+        self.quote_meta = dict(web_quote_enabled=True, _quote_id=first["id"])
+        self.reply = lambda p: with_quote(p, 99)
+        second = await self.send()
+        self.assertEqual(second["text"], "正文")
+        self.assertNotIn("web_quote_id", str(second))
+        with closing(sqlite3.connect(self.path)) as db:
+            mid = db.execute("SELECT MAX(id) FROM messages WHERE direction='in'").fetchone()[0]
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_recalled',1) WHERE id=?", (first["id"],))
+            db.commit()
+        self.assertNotIn("一段原文", quotes.attachment(self.path, "s", mid))
+        self.assertEqual("", quotes.attachment(self.path, "other", mid))
+        with self.assertRaises(HTTPException):
+            await self.start()
 
     async def test_together_with_heart_review_and_next_turn_confirmation(self):
         trace_preferences.preference(self.path, dict(mode="companion", revision=0))
@@ -261,6 +310,28 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
     native_fixture = native.NativeCompanionTests.native_fixture
     start_web_chat = native.NativeCompanionTests.start_web_chat
     start_companion = native.NativeCompanionTests.start_companion
+
+    async def test_codex_bidirectional_quote(self):
+        prompts = []
+        def respond(request, n, reply):
+            prompts.append(str(request["input"]))
+            reply["phase"] = "final_answer"
+            reply["content"][0]["text"] = "给你的花" if n == 1 else with_quote(prompts[-1], 2)
+            return reply
+        _, _, send = await self.start_companion("quote-native", respond)
+        previous = await send("记得回家")
+        with closing(sqlite3.connect(self.relay)) as db:
+            original = db.execute("SELECT id FROM messages WHERE direction='out' ORDER BY id DESC").fetchone()[0]
+        mid = await send("记得我刚才说的吗", quote=original)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("【用户引用的消息】", prompts[-1])
+        self.assertIn("给你的花", prompts[-1])
+        with closing(sqlite3.connect(self.relay)) as db:
+            self.assertEqual(json.loads(db.execute("SELECT meta FROM messages WHERE id=?", (mid,)).fetchone()[0])["web_quote_id"],original)
+            text,data = db.execute("SELECT text,meta FROM messages WHERE direction='out' ORDER BY id DESC").fetchone()
+            self.assertEqual(text, "正文")
+            self.assertEqual(json.loads(data)["web_quote_id"],previous)
+        self.assertNotIn("gt-quote", str(self.runtime.progress.turns))
 
     async def test_one_pass_lost_ack_restart_and_no_replay(self):
         requests = []

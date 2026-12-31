@@ -97,6 +97,18 @@ class WebCodexForkTests(unittest.IsolatedAsyncioTestCase):
         self.authority.publish_row=inspect
         result=await self.fork()
         self.assertEqual(context.get(self.relay,result['created']['id'])['config']['tone'],'codex tone')
+    async def test_branch_remaps_both_sides_of_quotes(self):
+        with sqlite3.connect(self.relay) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_quote_id',id-1) WHERE id IN (3,4)")
+        result = await self.fork()
+        with sqlite3.connect(self.relay) as db:
+            rows = db.execute("SELECT id,json_extract(meta,'$.web_quote_id') FROM messages "
+                              "WHERE json_extract(meta,'$.api_session')=? ORDER BY id",
+                              (result["created"]["id"],)).fetchall()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[2][1], rows[1][0])
+        self.assertEqual(rows[3][1], rows[2][0])
+
     async def test_branch_native_boundary_provider_model_usage_and_original_preserved(self):
         result=await self.fork(); sid=result['created']['id']
         self.assertEqual(self.native_calls()[0]['last_turn_id'],'turn-3')

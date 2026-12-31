@@ -552,6 +552,8 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                         if draft.get("draft_attachments"):
                             from .web_session_delete import retain_branch_uploads
                             retain_branch_uploads(conn, target, draft["draft_attachments"])
+                        from .web_message_quote import copy_id
+                        copied_ids = {}
                         for row in rows:
                             meta = {"api_session": target, "source": "web_fork", "provider": "codex",
                                     "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
@@ -576,8 +578,10 @@ async def fork_codex_conversation(authority, session_id, body, *, relay_db, runt
                                     text = rewritten["text"]
                                     meta = {"api_session": target, "provider": "codex", "source": "web_rewrite",
                                             "version_key": rewritten["version_key"], "version_usage": None}
+                            copy_id(copied_ids, source_meta, meta)
                             copied = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",
                                 (row["ts"], row["direction"], row["kind"], text, json.dumps(meta, ensure_ascii=False)))
+                            copied_ids[row["id"]] = copied.lastrowid
                             if source_meta.get("interactive_cards"):
                                 from .inline_cards import copy_cards
                                 copy_cards(conn, row["id"], copied.lastrowid, source_meta, meta, rows[-1]["id"])

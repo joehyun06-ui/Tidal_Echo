@@ -131,6 +131,29 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
         with self.a.db() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM messages").fetchone()[0],2)
 
+    async def test_send_quote_roundtrip(self):
+        for sid in self.sessions:
+            self.sid = sid
+            rid = self.finish(await self.send())
+            q = dict(session_id=sid, text="用户原话", quote_id=rid, client_request_id=str(uuid.uuid4()),
+                     still_true=True, pending_windows=list(self.sessions))
+            posted = await request(self.a, "POST", "/app/send", headers=AUTH, json=q)
+            self.assertEqual(posted.status_code, 200, posted.text)
+            history = await request(self.a, "GET", "/app/history?session_id="+sid, headers=AUTH)
+            msg = history.json()["messages"][-1]
+            self.assertEqual(msg["text"], q["text"])
+            self.assertEqual(msg["meta"]["web_quote_id"], rid)
+            self.assertNotIn("_quote_id", msg["meta"])
+            with sqlite3.connect(self.db) as c:
+                meta = json.loads(c.execute("SELECT meta FROM messages WHERE id=?", (msg["id"],)).fetchone()[0])
+                self.assertTrue(meta["web_quote_enabled"])
+            self.finish(msg["id"])
+            for target in (True, 0, rid+10000, "1"):
+                res = await request(self.a, "POST", "/app/send", headers=AUTH,
+                                    json=dict(q, quote_id=target, client_request_id=str(uuid.uuid4())))
+                self.assertEqual(res.status_code, 409, res.text)
+                self.assertIn("quote_unavailable", res.text)
+
     async def test_api(self):
         await self.roundtrip()
 

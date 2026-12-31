@@ -139,6 +139,8 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
             if mode == "branch" and rewritten_reply is None:
                 from .web_branch_map import record
                 record(conn, target, session_id, message_id, fingerprint)
+            from .web_message_quote import copy_id
+            copied_ids = {}
             for row in rows:
                 original = json.loads(row["meta"])
                 meta = {"api_session": target, "source": "web_fork", "branch_origin": {"session_id": session_id, "message_id": row["id"]}}
@@ -151,8 +153,10 @@ def fork_conversation(authority, session_id: str, body: object, *, relay_db: str
                     meta["web_recalled"] = True
                 if isinstance(original.get("attachments"), list):
                     meta["attachments"] = original["attachments"]
+                copy_id(copied_ids, original, meta)
                 copied = conn.execute("INSERT INTO messages (ts,direction,kind,text,meta) VALUES (?,?,?,?,?)",
                     (ts, row["direction"], row["kind"], text, json.dumps(meta, ensure_ascii=False)))
+                copied_ids[row["id"]] = copied.lastrowid
                 if original.get("interactive_cards"):
                     from .inline_cards import copy_cards
                     copy_cards(conn, row["id"], copied.lastrowid, original, meta, rows[-1]["id"])

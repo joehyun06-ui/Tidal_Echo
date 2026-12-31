@@ -338,6 +338,9 @@ class Store:
                     text = chat_choices.rhythm.format_reply(conn, sid, source_meta, meta, text)
                     from .web_voice_reply import mark
                     mark(conn, source_meta, meta, text)
+                    if diary and getattr(diary, "quote_id", None):
+                        from .web_message_quote import attach_reply
+                        attach_reply(conn, meta, diary.quote_id)
                 route_receipt = receipt(source_meta)
                 if route_receipt:
                     meta["model_route"] = route_receipt
@@ -624,7 +627,7 @@ class ApiWebRuntime:
                             session_id=sid, emit_stream=True, progress_sink=sink, allow_fallback=False,
                             selected_route=correction.route)
                     elif diary and diary.story:
-                        provider = self.legacy.run_model(messages, stream_id=gid, session_id=sid,
+                        provider = self.legacy.run_model(current_messages, stream_id=gid, session_id=sid,
                             emit_stream=True, progress_sink=sink, on_route=on_plain_route,
                             **({"allow_fallback": False, **options} if selected else {}))
                     else:

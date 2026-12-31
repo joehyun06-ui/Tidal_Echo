@@ -159,7 +159,7 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             return codex_web_completion.complete_codex_web_generation(self.relay,
                 api_session=sid, generation_id=job["generation_id"], reply_to=job["canonical_message_id"],
                 client_message_id=job["client_message_id"], callback_identity=job["callback_identity"],
-                text=text, ts=store.now_iso(), usage=usage)["message"]["id"]
+                text=text, ts=store.now_iso(), usage=usage, web_quote_id=job.get("web_quote_id"))["message"]["id"]
 
         self.runtime.event_inbox = inbox
         self.runtime.worker = SimpleNamespace(store_path=self.db, protocol=foundation.generation,
@@ -168,16 +168,22 @@ class NativeImageDeletionTests(unittest.IsolatedAsyncioTestCase):
             canonical_message_loader=lambda job: StreamingCodexGenerationRuntime._load_canonical_message(self.runtime, job))
         codex_mcp_chat.install(self.runtime)
 
-        async def dispatch(text, *, time_sense=None, still_allowed=None):
+        async def dispatch(text, *, time_sense=None, still_allowed=None, quote=None):
             snapshot = ctx.snapshot(self.relay, sid, "Asia/Singapore", text=text)
             meta = dict(api_session=sid, provider="codex", channel="web", source="relay", **{ctx.META_KEY: snapshot})
             if still_allowed is not None:
                 meta["still_allowed"] = still_allowed
             with sqlite3.connect(self.relay) as db:
-                if time_sense:
+                if time_sense or quote is not None:
                     from backend.web_model_routing import attach
                     db.execute("BEGIN IMMEDIATE")
-                    meta.update(client_request_id=str(uuid.uuid4()), _time_request=time_sense)
+                    meta.update(client_request_id=str(uuid.uuid4()))
+                    if time_sense:
+                        meta["_time_request"] = time_sense
+                    if quote is not None:
+                        meta["web_quote_enabled"] = True
+                        if quote:
+                            meta["_quote_id"] = quote
                     meta = attach(db, sid, text, meta, "codex")
                 mid = db.execute("INSERT INTO messages(ts,direction,kind,text,meta) VALUES(?,'in','user',?,?)",
                                  (store.now_iso(), text, json.dumps(meta))).lastrowid

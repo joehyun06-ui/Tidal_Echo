@@ -424,15 +424,20 @@ def attachment(path, sid, mid, provider):
         return ""
 
 
+def _turn_attachments(path, sid, mid, provider):
+    from .web_message_quote import attachment as quote
+    return "\n\n".join(filter(None, (attachment(path, sid, mid, provider), quote(path, sid, mid))))
+
+
 def codex_input(path, sid, mid, text):
     if not isinstance(text, str):
         return text
-    extra = attachment(path, sid, mid, "codex")
+    extra = _turn_attachments(path, sid, mid, "codex")
     return extra + "\n\n" + text if extra and len(text)+len(extra)+2 <= 1_048_576 else text
 
 
 def api_input(path, sid, mid, messages):
-    extra = attachment(path, sid, mid, "api")
+    extra = _turn_attachments(path, sid, mid, "api")
     if not extra:
         return messages
     return [*messages[:-1], {"role": "user", "content": extra}, messages[-1]]

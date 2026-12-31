@@ -846,7 +846,7 @@ def app_payload(msg: dict) -> dict:
         if msg["direction"] == "in" and msg["kind"] == "user" and not meta.get("web_recalled"):
             text = correction["text"]
             meta["correction_revision"] = correction["revision"]
-    hidden = {"pending_eligible", "time_sense", "_time_request"}
+    hidden = {"web_quote_enabled", "pending_eligible", "time_sense", "_time_request"}
     if isinstance(meta, dict) and not hidden.isdisjoint(meta):
         meta = {k:v for k,v in meta.items() if k not in hidden}
     # Relationship snapshots belong to the generation receipt. Never copy them
@@ -2822,6 +2822,15 @@ async def app_send(request: Request):
     # Correlation only: a history receipt must never cause another dispatch.
     from backend.web_send_receipt import request_meta
     receipt_meta = request_meta(body)
+    quotable = (api_session and bool(receipt_meta) and (text or attachments)
+                and not any(k in body for k in ("call", "handoff", "song_gift", "night_pickup", "keepsake"))
+                and brain_target() == "loop" and globals().get("_WEB_SESSION_CONTEXT_INSTALLED"))
+    if quotable:
+        receipt_meta["web_quote_enabled"] = True
+    if "quote_id" in body:
+        if not quotable or type(body["quote_id"]) is not int or body["quote_id"] <= 0:
+            raise HTTPException(409, detail="quote_unavailable")
+        receipt_meta["_quote_id"] = body["quote_id"]
     if "keepsake" in body:
         if (not request.headers.get("authorization", "").startswith("Bearer ") or request.query_params
                 or not isinstance(body["keepsake"], dict) or not api_session or attachments or not receipt_meta

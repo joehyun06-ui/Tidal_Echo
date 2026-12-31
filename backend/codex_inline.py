@@ -167,6 +167,8 @@ async def _terminal(worker, job, session, inline, question, images):
         if session.get("thread_attempt_id") == f"attempt-{job['id']}-{job['attempt_count']}":
             await worker.protocol.append_user_message(session["thread_id"], question, image_content=images)
         return
+    if status == "completed" and isinstance(inline, Joint) and inline.quote_id:
+        updated = {**updated, "web_quote_id": inline.quote_id}
     try:
         receipt = await _maybe_await(worker.completion_callback(
             {**updated, "model": session.get("model")}, answer, usage))

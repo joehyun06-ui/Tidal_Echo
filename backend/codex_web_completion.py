@@ -104,6 +104,7 @@ def complete_codex_web_generation(
     timeout_seconds: float = 30.0,
     turn_timing: dict | None = None,
     web_sources: list | None = None,
+    web_quote_id: int | None = None,
 ) -> dict:
     callback_identity = _safe_id(callback_identity, "codex_web_callback_identity_invalid")
     generation_id = _safe_id(generation_id, "codex_web_generation_id_invalid")
@@ -195,6 +196,9 @@ def complete_codex_web_generation(
             if not quiet:
                 text = chat_choices.rhythm.format_reply(conn, api_session, source_meta, meta, text)
                 mark(conn, source_meta, meta, text)
+                if web_quote_id:
+                    from .web_message_quote import attach_reply
+                    attach_reply(conn, meta, web_quote_id)
             route_receipt = receipt(source_meta)
             if finish_reason == "completed" and not quiet and isinstance(web_sources, list):
                 from .public_web import validated_sources

@@ -43,6 +43,18 @@ class WebSessionForkTests(unittest.TestCase):
         context.save(self.path,sid,{'revision':1,'config':{**config,'tone':'branch tone'}})
         self.fork()
         self.assertEqual(context.get(self.path,sid)['config']['tone'],'branch tone')
+    def test_branch_remaps_both_sides_of_quotes(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE messages SET meta=json_set(meta,'$.web_quote_id',id-1) WHERE id IN (3,4)")
+        result = self.fork()
+        with sqlite3.connect(self.path) as db:
+            rows = db.execute("SELECT id,json_extract(meta,'$.web_quote_id') FROM messages "
+                              "WHERE json_extract(meta,'$.api_session')=? ORDER BY id",
+                              (result["created"]["id"],)).fetchall()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[2][1], rows[1][0])
+        self.assertEqual(rows[3][1], rows[2][0])
+
     def test_branch_copies_prefix_only_without_usage_generation_or_active_mutation(self):
         result=self.fork();sid=result['created']['id']
         self.assertEqual([r[0] for r in self.rows(sid)],['before','old answer','typo','answer'])

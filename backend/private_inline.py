@@ -9,6 +9,7 @@ import json
 import re
 
 from . import call_scene, scent_book, web_records, web_elsewhere, web_life_time, still_true, web_overnight
+from . import web_message_quote as quotes
 from . import trace_inline, web_private_room as room, web_nest_gifts as gifts, pending_thoughts as later
 
 from . import web_blackbox as mood, bubble_inline as bubbles, chat_choices as choices, wake_attention as attention
@@ -23,14 +24,14 @@ OPEN = "<gt-private>"
 CLOSE = "</gt-private>"
 # Be permissive only when hiding. Execution requires the exact terminal frame,
 # the current ticket, a valid command and a durable public delivery.
-TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:au|now|pick|song|sound|privat|diar|note|later|box|bubble|chat|life|wake)", re.I)
-BARE = re.compile(r"""[{,]\s*["'](?:gt_au|gt_now|gt_pick|gt_song|gt_sound|gt_wake|gt_life|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_diary|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
+TAG = re.compile(r"(?:<|&lt;|＜)\s*/?\s*gt[-_ ]?(?:quote|au|now|pick|song|sound|privat|diar|note|later|box|bubble|chat|life|wake)", re.I)
+BARE = re.compile(r"""[{,]\s*["'](?:gt_quote|gt_au|gt_now|gt_pick|gt_song|gt_sound|gt_wake|gt_life|gt_chat|gt_bubble|gt_box|gt_tone|gt_later|gt_note|gt_diary|gt_private|room_choice|paragraphs|write|decisions|allow_full|public_preview)["']\s*:""", re.I)
 STARTS = tuple(prefix + close + name for prefix in ("<", "&lt;", "＜")
-               for close in ("", "/") for name in ("gt-au>", "gtau>", "gt-now>", "gtnow>", "gt-pick>", "gtpick>", "gt-song>", "gtsong>", "gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-life>", "gtlife>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-diary>", "gtdiary>", "gt-later>", "gtlater>"))
-FIELDS = ("gt_au", "gt_now", "gt_pick", "gt_song", "gt_sound", "gt_wake", "gt_life", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_diary", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
+               for close in ("", "/") for name in ("gt-quote>", "gtquote>", "gt-au>", "gtau>", "gt-now>", "gtnow>", "gt-pick>", "gtpick>", "gt-song>", "gtsong>", "gt-sound>", "gtsound>", "gt-wake>", "gtwake>", "gt-life>", "gtlife>", "gt-chat>", "gtchat>", "gt-bubble>", "gtbubble>", "gt-box>", "gtbox>", "gt-private>", "gtprivate>", "gt-note>", "gtnote>", "gt-diary>", "gtdiary>", "gt-later>", "gtlater>"))
+FIELDS = ("gt_quote", "gt_au", "gt_now", "gt_pick", "gt_song", "gt_sound", "gt_wake", "gt_life", "gt_chat", "gt_bubble", "gt_box", "gt_tone", "gt_later", "gt_note", "gt_diary", "gt_private", "room_choice", "paragraphs", "write", "decisions", "allow_full", "public_preview")
 
 
-def project(raw, *, live=False, notes=None, diaries=None, thoughts=None, boxes=None, keeps=None, chats=None, lives=None, wakes=None, sounds=None, songs=None, stories=None, living=None, picks=None):
+def project(raw, *, live=False, notes=None, diaries=None, thoughts=None, boxes=None, keeps=None, chats=None, lives=None, wakes=None, sounds=None, songs=None, stories=None, living=None, picks=None, references=None):
     """Return a safe prefix and at most one complete private JSON string."""
     tag, bare = TAG.search(raw), BARE.search(raw)
     if bare and (not tag or bare.start() < tag.start()):
@@ -42,7 +43,7 @@ def project(raw, *, live=False, notes=None, diaries=None, thoughts=None, boxes=N
             return body, None
         # Only release complete, ordered frames after checking the entire suffix.
         outputs = []
-        for start, close, size, dest in (("<gt-au>", "</gt-au>", 2000, stories), ("<gt-now>", "</gt-now>", 1800, living), ("<gt-pick>", "</gt-pick>", 240, picks), ("<gt-song>", "</gt-song>", 2050, songs), ("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-life>", "</gt-life>", 800, lives), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes), (DIARY, END_DIARY, 25000, diaries)):
+        for start, close, size, dest in (("<gt-quote>", "</gt-quote>", 180, references), ("<gt-au>", "</gt-au>", 2000, stories), ("<gt-now>", "</gt-now>", 1800, living), ("<gt-pick>", "</gt-pick>", 240, picks), ("<gt-song>", "</gt-song>", 2050, songs), ("<gt-sound>", "</gt-sound>", 500, sounds), ("<gt-chat>", "</gt-chat>", 180, chats), ("<gt-life>", "</gt-life>", 800, lives), ("<gt-wake>", "</gt-wake>", 1200, wakes), (BOX, END_BOX, 1200, boxes), (BUBBLE, END_BUBBLE, 3200, keeps), (LATER, END_LATER, 2400, thoughts), (NOTE, END_NOTE, 6000, notes), (DIARY, END_DIARY, 25000, diaries)):
             if not tail.startswith(start):
                 continue
             value, end, rest = tail[len(start):].partition(close)
@@ -157,6 +158,8 @@ class Joint:
     write_attempt: bool = False
     diary_offer: gifts.Offer | None = None
     entry: dict | None = None
+    reference: quotes.Offer | None = None
+    quote_id: int | None = None
 
     @property
     def muted(self):
@@ -231,7 +234,7 @@ class Joint:
             parts.append(self.plan.instruction)
         if self.diary_offer:
             order = [tag for tag, enabled in (
-                ("gt-box", self.box), ("gt-bubble", self.bubble), ("gt-later", self.pending),
+                ("gt-quote", self.reference), ("gt-box", self.box), ("gt-bubble", self.bubble), ("gt-later", self.pending),
                 ("gt-note", self.offer), ("gt-diary", True), ("gt-private", isinstance(self.plan, room.Plan))
             ) if enabled]
             if len(order) > 1:
@@ -255,6 +258,8 @@ class Joint:
             parts.append(self.night.instruction)
         if self.living:
             parts.append(self.living.instruction)
+        if self.reference:
+            parts.append(self.reference.instruction)
         return "\n".join(p for p in parts if p)
 
     def finish(self, raw):
@@ -267,7 +272,8 @@ class Joint:
         box_reason = ""
         self.change = self.keep = None
         self.entry = self.shared = self.action = None
-        diaries = []
+        diaries, references = [], []
+        self.quote_id = None
         chats, wakes, sounds = [], [], []
         self.sound = self.song = None
         songs, lives, facts, picks = [], [], [], []
@@ -275,7 +281,7 @@ class Joint:
         self.changes = self.update = None
         if self.book and self.book.writing:
             raw = self.book.frame(raw, self.guard)
-        safe, self.candidate = project(raw, notes=notes, diaries=diaries, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, lives=lives, wakes=wakes, sounds=sounds, songs=songs, living=facts, picks=picks)
+        safe, self.candidate = project(raw, references=references, notes=notes, diaries=diaries, thoughts=thoughts, boxes=boxes, keeps=keeps, chats=chats, lives=lives, wakes=wakes, sounds=sounds, songs=songs, living=facts, picks=picks)
         # A later guard can veto the private write. Still compare against its
         # original candidate when deciding whether a shared entry is safe.
         private_source = self.candidate
@@ -293,6 +299,8 @@ class Joint:
             self.decision = None
             if self.muted:
                 return "🤐"
+        if self.reference and len(references) == 1:
+            self.quote_id = self.reference.parse(references[0])
         if self.living:
             safe = self.public(safe)
             self.facts = tuple(facts)
@@ -458,7 +466,7 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
     if story:
         return Joint(story, "", story=story)
     from .inner_trace import prepare as heart
-    plan = offer = diary_offer = pending = box = bubble = chat = wake = book = scene = record = clock = living = night = None
+    reference = plan = offer = diary_offer = pending = box = bubble = chat = wake = book = scene = record = clock = living = night = None
     if provider == "api" or native:
         chat = await asyncio.to_thread(choices.offer, path, sid, mid, native)
         if chat and chat.prefs["muted"]:
@@ -497,11 +505,13 @@ async def prepare(path, sid, mid, provider, persona, writer, scorer, *, native=N
         if (not scene or night) and not (book and book.writing):
             living = await asyncio.to_thread(still_true.offer, path, sid, mid, native, joint.nonce if joint else None)
             joint = joint or living
+        reference = await asyncio.to_thread(quotes.offer, path, sid, mid, joint.nonce if joint else None)
+        joint = joint or reference
     hint = await heart(path, sid, mid, provider, persona, writer, scorer=scorer, single_pass=bool(joint))
     if book:
         if book.writing and hasattr(hint, "book"):
             hint.book = book
         else:
             book.writing = False
-    return Joint(joint, hint, offer=offer, diary_offer=diary_offer, pending=pending, box=box, bubble=bubble, chat=chat,
+    return Joint(joint, hint, reference=reference, offer=offer, diary_offer=diary_offer, pending=pending, box=box, bubble=bubble, chat=chat,
                  wake=wake, book=book, scene=scene, record=record, clock=clock, living=living, night=night) if joint else hint
